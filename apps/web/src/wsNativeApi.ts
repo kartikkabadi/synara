@@ -1182,6 +1182,17 @@ export function createWsNativeApi(): NativeApi {
       delete: (input) => executionRequest(WS_METHODS.todoDelete, input),
       onEvent: todoEventListeners.subscribe,
     },
+    mind: {
+      list: (input) => transport.request(WS_METHODS.mindList, input),
+      search: (input) => transport.request(WS_METHODS.mindSearch, input),
+      forget: (input) => transport.request(WS_METHODS.mindForget, input),
+      setPinned: (input) => transport.request(WS_METHODS.mindSetPinned, input),
+      affirm: (input) => transport.request(WS_METHODS.mindAffirm, input),
+      update: (input) => transport.request(WS_METHODS.mindUpdate, input),
+      history: (input) => transport.request(WS_METHODS.mindHistory, input),
+      profileGet: (input) => transport.request(WS_METHODS.mindProfileGet, input),
+      profileSet: (input) => transport.request(WS_METHODS.mindProfileSet, input),
+    },
     device: {
       list: (input) => executionRequest(DEVICE_WS_METHODS.list, input),
       // Booting a cold simulator routinely outruns the default RPC deadline.

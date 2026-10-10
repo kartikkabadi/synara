@@ -56,6 +56,7 @@ import { Effect, Layer, Option } from "effect";
 import { GitCore } from "../../git/Services/GitCore.ts";
 import { GitManager } from "../../git/Services/GitManager.ts";
 import { ServerConfig } from "../../config.ts";
+import { MindService } from "../../mind/Services/MindService.ts";
 import { COMMAND_PRODUCED_NO_EVENTS } from "../../orchestration/Errors.ts";
 import { OrchestrationEngineService } from "../../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -117,6 +118,7 @@ import { cloneDelegatedAttachments } from "../delegatedAttachments";
 import { LOCAL_LOOPBACK_ATTACHMENT_PRINCIPAL } from "../../managedAttachmentPrincipal";
 
 import { makeAgentGatewayAutomationTools } from "../automationTools.ts";
+import { makeAgentGatewayMemoryTools } from "../memoryTools.ts";
 import { makeConnectorTools } from "../connectorTools.ts";
 import { McpConnectors } from "../../mcpConnectors/Services/McpConnectors.ts";
 import { makeAgentGatewayBrowserTools } from "../browserTools.ts";
@@ -205,6 +207,7 @@ export const makeAgentGateway = Effect.gen(function* () {
   const automationService = yield* AutomationService;
   const mcpConnectors = Option.getOrUndefined(yield* Effect.serviceOption(McpConnectors));
   const projectAgentService = yield* ProjectAgentService;
+  const mindService = yield* MindService;
   const todoService = yield* TodoService;
   const git = yield* GitCore;
   const gitManager = yield* GitManager;
@@ -1280,6 +1283,7 @@ export const makeAgentGateway = Effect.gen(function* () {
         }) ?? null
       );
     }).pipe(Effect.orElseSucceed(() => null));
+  const memoryTools = makeAgentGatewayMemoryTools({ mindService, requireThreadShell });
   const browserTools = makeAgentGatewayBrowserTools(browserAutomationHost, {
     resolveWorkspaceRoot,
   });
@@ -1855,6 +1859,7 @@ export const makeAgentGateway = Effect.gen(function* () {
       setThreadArchived,
       setThreadGoal,
       ...automationTools,
+      ...memoryTools,
       ...connectorTools,
       ...browserTools,
       ...kanbanTools,

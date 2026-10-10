@@ -169,6 +169,11 @@ import Migration0143 from "./Migrations/143_UsageAnalyticsDeletedTokens.ts";
 import Migration0144 from "./Migrations/144_ProjectionThreadsPullRequestLinks.ts";
 import Migration0145 from "./Migrations/145_ProjectionThreadSessionSteering.ts";
 import Migration0146 from "./Migrations/146_AgentGatewayOperationWaves.ts";
+import Migration0147 from "./Migrations/147_Mind.ts";
+import Migration0148 from "./Migrations/148_MindRuntimeIntegrity.ts";
+import Migration0149 from "./Migrations/149_MindTextRevisions.ts";
+import Migration0150 from "./Migrations/150_MindProfiles.ts";
+import Migration0151 from "./Migrations/151_MindProjectionDecoupling.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -331,6 +336,11 @@ export const migrationEntries = [
   [144, "ProjectionThreadsPullRequestLinks", Migration0144],
   [145, "ProjectionThreadSessionSteering", Migration0145],
   [146, "AgentGatewayOperationWaves", Migration0146],
+  [147, "Mind", Migration0147],
+  [148, "MindRuntimeIntegrity", Migration0148],
+  [149, "MindTextRevisions", Migration0149],
+  [150, "MindProfiles", Migration0150],
+  [151, "MindProjectionDecoupling", Migration0151],
 ] as const;
 
 export const makeMigrationLoader = (throughId?: number) =>

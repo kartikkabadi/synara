@@ -68,6 +68,9 @@ describe("Synara harness policy", () => {
     assert.include(policy, "notify-versus-silent criteria");
     assert.include(policy, 'later manual follow-up such as "continue"');
     assert.include(policy, "Never call this tool for a manual follow-up turn");
+    assert.include(policy, "proactively call synara_recall_memories");
+    assert.include(policy, "project conventions, preferences, prior decisions");
+    assert.include(policy, "no-query digest for broad memory questions");
   });
 
   it("asks agents to emit known absolute file URLs instead of invented relative links", () => {
@@ -160,11 +163,11 @@ describe("Synara harness policy", () => {
   });
 
   it("keeps the gateway policy below its prompt budget", () => {
-    // Role guidance adds one line; keep the optional visual guidance in its own budget.
-    assert.isAtMost(renderSynaraHarnessPolicy({ gatewayControlAvailable: true }).length, 6_250);
+    // Role and Mind guidance add lines; keep the optional visual guidance in its own budget.
+    assert.isAtMost(renderSynaraHarnessPolicy({ gatewayControlAvailable: true }).length, 6_450);
     assert.isAtMost(
       renderSynaraHarnessPolicy({ gatewayControlAvailable: true, inlineVisuals: true }).length,
-      6_380,
+      6_570,
     );
   });
 
@@ -256,4 +259,13 @@ it("adds Computer guidance only for an explicitly enabled scoped session across 
       "## Synara computer use",
     );
   }
+});
+
+it("withholds the memory contract from sessions with no gateway control", () => {
+  const policy = renderSynaraHarnessPolicy({ gatewayControlAvailable: false });
+
+  // The synara memory tools do not exist there; advertising them would send
+  // the agent hunting for tools it can never call.
+  assert.notInclude(policy, "synara_recall_memories");
+  assert.notInclude(policy, "synara_remember");
 });
