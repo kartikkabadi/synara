@@ -2375,6 +2375,8 @@ async function mountChatView(options: {
     router.loadRouteChunk(router.routesById["/_chat/$threadId"]),
   ]);
 
+  await router.load();
+
   const host = createFullscreenTestHost();
   const probeRoute = router.routesById["/_chat/$threadId"];
   const OriginalComponent = probeRoute.options.component;
