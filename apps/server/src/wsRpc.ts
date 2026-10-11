@@ -23,6 +23,7 @@ import { readAccountCredentials, accountApiIssuer } from "./accountAuth";
 import { EditorDebugService } from "./editor/debugService";
 import type { EditorLanguageService } from "./editor/languageService";
 import { requireNativeEditor } from "./editor/nativeEditorGate";
+import { resolveManagedWorktreeMergeCleanup } from "./managedWorktreeMergeCleanup";
 import { readEventLoopStatus } from "./eventLoopMonitor";
 import { makeGitActionRunner } from "./git/gitActionRunner";
 import {
@@ -1252,7 +1253,9 @@ const makeWsRpcHandlersLayer = () =>
           }
         });
 
+      const mergeCleanup = yield* resolveManagedWorktreeMergeCleanup;
       const pruneManagedWorktrees = pruneProjectedArchivedManagedWorktrees({
+        ...(mergeCleanup ? { mergeCleanup } : {}),
         homeDir: config.homeDir,
         worktreesDir: config.worktreesDir,
         snapshotQuery: projectionReadModelQuery,
