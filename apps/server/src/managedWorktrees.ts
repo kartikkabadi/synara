@@ -413,17 +413,54 @@ const ensureSnapshotsDir = (snapshotsDir: string) =>
     catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
   });
 
-const snapshotExists = (snapshotPath: string) =>
-  Effect.tryPromise({
-    try: () =>
-      fs
-        .stat(path.join(snapshotPath, SNAPSHOT_MANIFEST_FILENAME))
-        .then((entry) => entry.isFile())
-        .catch((cause: unknown) => {
-          if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false;
-          throw cause;
-        }),
-    catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+function parseNullSeparatedPaths(stdout: string): string[] {
+  return stdout.split("\0").filter((entry) => entry.length > 0);
+}
+
+/**
+ * Ignored files are not part of `snapshotWorktree` unless `.worktreeinclude`
+ * opts them in, and `git worktree remove` still deletes them. Return null when
+ * the list cannot be read safely, so the caller keeps the checkout.
+ */
+const listUnpreservedIgnoredPaths = (input: { readonly git: GitCoreShape; readonly cwd: string }) =>
+  Effect.gen(function* () {
+    const ignored = yield* input.git.execute({
+      operation: "ManagedWorktrees.ignoredPaths",
+      cwd: input.cwd,
+      args: ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+      timeoutMs: 10_000,
+      maxOutputBytes: 4 * 1024 * 1024,
+      outputMode: "truncate",
+    });
+    if (ignored.stdoutTruncated) return null;
+    const all = parseNullSeparatedPaths(ignored.stdout);
+    if (all.length === 0) return [];
+
+    const includePath = path.join(input.cwd, ".worktreeinclude");
+    const hasInclude = yield* Effect.tryPromise({
+      try: () =>
+        fs
+          .stat(includePath)
+          .then((entry) => entry.isFile())
+          .catch((cause: unknown) => {
+            if (isMissingPathError(cause)) return false;
+            throw cause;
+          }),
+      catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
+    });
+    if (!hasInclude) return all;
+
+    const included = yield* input.git.execute({
+      operation: "ManagedWorktrees.includedIgnoredPaths",
+      cwd: input.cwd,
+      args: ["ls-files", "--others", "--ignored", "--exclude-from=.worktreeinclude", "-z"],
+      timeoutMs: 10_000,
+      maxOutputBytes: 4 * 1024 * 1024,
+      outputMode: "truncate",
+    });
+    if (included.stdoutTruncated) return null;
+    const includedPaths = new Set(parseNullSeparatedPaths(included.stdout));
+    return all.filter((entry) => !includedPaths.has(entry));
   });
 
 function removeManagedWorktreeSafely(input: {
@@ -450,10 +487,26 @@ function removeManagedWorktreeSafely(input: {
       entry.workspaceRoot,
       Effect.gen(function* () {
         if (input.revalidate && !(yield* input.revalidate(input.candidate))) return false;
-        const alreadySnapshotted = yield* snapshotExists(snapshotPath);
-        if (!alreadySnapshotted) {
-          yield* input.git.snapshotWorktree({ cwd: entry.path, outputPath: snapshotPath });
+        const ignoredPaths = yield* listUnpreservedIgnoredPaths({
+          git: input.git,
+          cwd: entry.path,
+        });
+        if (ignoredPaths === null || ignoredPaths.length > 0) {
+          yield* Effect.logWarning(
+            "managed worktree cleanup kept ignored local files outside the snapshot",
+            {
+              threadId: thread.id,
+              worktreePath: entry.path,
+              reason,
+              ignoredPathCount: ignoredPaths?.length ?? null,
+            },
+          );
+          return false;
         }
+        // Always refresh: included ignored files can change without changing
+        // HEAD or showing up as working-tree changes, so a cached snapshot can
+        // be stale even when the path and commit match.
+        yield* input.git.snapshotWorktree({ cwd: entry.path, outputPath: snapshotPath });
 
         const removal = Effect.gen(function* () {
           const status = yield* input.git.statusDetails(entry.path).pipe(
@@ -481,6 +534,22 @@ function removeManagedWorktreeSafely(input: {
           }
 
           if (input.revalidate && !(yield* input.revalidate(input.candidate))) return false;
+          const ignoredPaths = yield* listUnpreservedIgnoredPaths({
+            git: input.git,
+            cwd: entry.path,
+          });
+          if (ignoredPaths === null || ignoredPaths.length > 0) {
+            yield* Effect.logWarning(
+              "managed worktree cleanup kept ignored local files outside the snapshot",
+              {
+                threadId: thread.id,
+                worktreePath: entry.path,
+                reason,
+                ignoredPathCount: ignoredPaths?.length ?? null,
+              },
+            );
+            return false;
+          }
           yield* input.git.removeWorktree({
             cwd: entry.workspaceRoot,
             path: entry.path,
