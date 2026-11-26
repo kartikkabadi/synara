@@ -126,6 +126,9 @@ function mergedWorktreeCandidate(input: {
 }): Effect.Effect<ManagedWorktreeRemovalCandidate | null, Error> {
   return Effect.gen(function* () {
     const owners = input.ownersByPath.get(input.entry.path) ?? [];
+    // Deleted owners still count: their provider work may be settling, and the
+    // lifecycle fence does not stop calls that are already running.
+    if (owners.some((thread) => thread.busy !== false)) return null;
     const liveOwners = owners.filter((thread) => !isDeletedManagedWorktreeThread(thread));
     if (
       liveOwners.length === 0 ||
@@ -515,6 +518,8 @@ export function pruneArchivedManagedWorktrees(input: {
   readonly git: GitCoreShape;
   readonly mergeCleanup?: ManagedWorktreeMergeCleanup;
   readonly readThreads?: () => Effect.Effect<ReadonlyArray<ManagedWorktreeThreadRef>, Error>;
+  /** Deletion cleanup runs before the owner row is purged. */
+  readonly onlyDeletedThreadId?: string;
 }): Effect.Effect<ReadonlyArray<ServerManagedWorktree>, Error> {
   return Effect.gen(function* () {
     const inventory = yield* listManagedWorktrees(input);
@@ -556,7 +561,13 @@ export function pruneArchivedManagedWorktrees(input: {
         canonicalByRecordedPath,
       }),
     ];
-    if (mergeCleanup && (yield* mergeCleanup.enabled)) {
+    const scopedCandidates = input.onlyDeletedThreadId
+      ? removalCandidates.filter(
+          (candidate) =>
+            candidate.reason === "deleted" && candidate.thread.id === input.onlyDeletedThreadId,
+        )
+      : removalCandidates;
+    if (!input.onlyDeletedThreadId && mergeCleanup && (yield* mergeCleanup.enabled)) {
       for (const entry of inventory) {
         if (removalCandidates.some((candidate) => candidate.entry.path === entry.path)) continue;
         const candidate = yield* mergedWorktreeCandidate({
@@ -568,35 +579,92 @@ export function pruneArchivedManagedWorktrees(input: {
         if (candidate) removalCandidates.push(candidate);
       }
     }
+    const guardedCandidates: ManagedWorktreeRemovalCandidate[] = [];
+    for (const candidate of scopedCandidates) {
+      if (candidate.thread.busy !== false) continue;
+      if (mergeCleanup && candidate.reason !== "deleted") {
+        const protectedThread = yield* mergeCleanup.isProtected(candidate.thread.id).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("managed worktree cleanup could not verify protection", {
+              threadId: candidate.thread.id,
+              error: error instanceof Error ? error.message : String(error),
+            }).pipe(Effect.as(true)),
+          ),
+        );
+        if (protectedThread) continue;
+      }
+      guardedCandidates.push(candidate);
+    }
+    const revalidateRemoval = (candidate: ManagedWorktreeRemovalCandidate) =>
+      Effect.gen(function* () {
+        const threads = input.readThreads ? yield* input.readThreads() : input.threads;
+        const canonical = yield* canonicalizeThreadWorktreePaths(threads);
+        const ownersByPath = indexWorktreeOwners(threads, canonical);
+        const owners = ownersByPath.get(candidate.entry.path) ?? [];
+        // Every owner, deleted included, must be explicitly idle before a shared
+        // checkout is removed. A busy deleted owner can still be running work.
+        if (owners.some((thread) => thread.busy !== false)) return false;
+        if (owners.some(isActiveManagedWorktreeThread)) return false;
+        const owner = threads.find((thread) => thread.id === candidate.thread.id);
+        if (!owner) return false;
+        const ownerPath = threadManagedWorktreePath(owner);
+        const canonicalOwnerPath = ownerPath ? (canonical.get(ownerPath) ?? null) : null;
+        if (canonicalOwnerPath !== candidate.entry.path) return false;
+        if (owner.busy !== false) return false;
+        if (candidate.reason === "deleted") {
+          if (!isDeletedManagedWorktreeThread(owner)) return false;
+          if (
+            owners.some((other) => other.id !== owner.id && !isDeletedManagedWorktreeThread(other))
+          )
+            return false;
+        } else {
+          if (!isArchivedOnlyManagedWorktreeThread(owner)) return false;
+          if (
+            owners.some((other) => !isDeletedManagedWorktreeThread(other) && other.busy !== false)
+          )
+            return false;
+        }
+        if (mergeCleanup) {
+          for (const other of owners) {
+            if (isDeletedManagedWorktreeThread(other)) continue;
+            const protectedOwner = yield* mergeCleanup.isProtected(other.id).pipe(
+              Effect.catch((error) =>
+                Effect.logWarning("managed worktree cleanup could not verify protection", {
+                  threadId: other.id,
+                  error: error instanceof Error ? error.message : String(error),
+                }).pipe(Effect.as(true)),
+              ),
+            );
+            if (protectedOwner) return false;
+          }
+        }
+        if (candidate.reason === "merged" && mergeCleanup) {
+          if (!(yield* mergeCleanup.enabled)) return false;
+          const fresh = yield* mergedWorktreeCandidate({
+            entry: candidate.entry,
+            ownersByPath,
+            git: input.git,
+            policy: mergeCleanup,
+          });
+          return fresh !== null && fresh.expectedHead === candidate.expectedHead;
+        }
+        return true;
+      });
     const removedPaths = new Set<string>();
-    if (removalCandidates.length > 0) {
+    if (guardedCandidates.length > 0) {
       yield* ensureSnapshotsDir(input.snapshotsDir);
       yield* Effect.forEach(
-        removalCandidates,
+        guardedCandidates,
         (candidate) =>
           removeManagedWorktreeSafely({
             worktreesDir: input.worktreesDir,
             snapshotsDir: input.snapshotsDir,
             candidate,
             git: input.git,
-            ...(candidate.reason === "merged" && mergeCleanup
+            ...(mergeCleanup
               ? {
                   withOwnership: mergeCleanup.withOwnership,
-                  revalidate: () =>
-                    Effect.gen(function* () {
-                      if (!(yield* mergeCleanup!.enabled)) return false;
-                      const threads = input.readThreads
-                        ? yield* input.readThreads()
-                        : input.threads;
-                      const canonical = yield* canonicalizeThreadWorktreePaths(threads);
-                      const fresh = yield* mergedWorktreeCandidate({
-                        entry: candidate.entry,
-                        ownersByPath: indexWorktreeOwners(threads, canonical),
-                        git: input.git,
-                        policy: mergeCleanup!,
-                      });
-                      return fresh !== null && fresh.expectedHead === candidate.expectedHead;
-                    }),
+                  revalidate: revalidateRemoval,
                 }
               : {}),
           }).pipe(
@@ -620,6 +688,7 @@ export function pruneProjectedArchivedManagedWorktrees(input: {
   readonly snapshotQuery: ProjectionSnapshotQueryShape;
   readonly git: GitCoreShape;
   readonly mergeCleanup?: ManagedWorktreeMergeCleanup;
+  readonly onlyDeletedThreadId?: string;
 }): Effect.Effect<ReadonlyArray<ServerManagedWorktree>, Error> {
   return Effect.gen(function* () {
     // Deliberately not the shell snapshot: it hides soft-deleted threads, and a
@@ -632,6 +701,7 @@ export function pruneProjectedArchivedManagedWorktrees(input: {
       git: input.git,
       readThreads: input.snapshotQuery.listManagedWorktreeThreads,
       ...(input.mergeCleanup ? { mergeCleanup: input.mergeCleanup } : {}),
+      ...(input.onlyDeletedThreadId ? { onlyDeletedThreadId: input.onlyDeletedThreadId } : {}),
     });
   });
 }

@@ -1279,6 +1279,17 @@ const makeWsRpcHandlersLayer = () =>
           ),
         ),
       );
+      const pruneInFlight = yield* Ref.make(false);
+      const startPruneManagedWorktrees = Effect.gen(function* () {
+        const shouldStart = yield* Ref.modify(pruneInFlight, (inFlight) => [!inFlight, true]);
+        if (!shouldStart) return false;
+        yield* pruneManagedWorktrees.pipe(
+          Effect.ensuring(Ref.set(pruneInFlight, false)),
+          Effect.forkDetach,
+          Effect.asVoid,
+        );
+        return true;
+      });
       const getOrchestrationHighWaterSequence = orchestrationEngine.getEventHighWaterSequence.pipe(
         Effect.mapError((cause) =>
           toWsRpcError(cause, "Failed to capture orchestration high-water sequence"),
@@ -2829,7 +2840,19 @@ const makeWsRpcHandlersLayer = () =>
         ...mcpConnectorRpcHandlers,
         [WS_METHODS.serverListWorktrees]: () =>
           rpcEffect(
-            pruneManagedWorktrees.pipe(Effect.map((worktrees) => ({ worktrees }))),
+            Effect.gen(function* () {
+              // Inventory reads stay fast: the merge sweep does GitHub lookups and
+              // runs detached so opening the panel never waits on the network.
+              const started = yield* startPruneManagedWorktrees;
+              const cleanupPending = started || (yield* Ref.get(pruneInFlight));
+              return {
+                worktrees: yield* listManagedWorktrees({
+                  worktreesDir: config.worktreesDir,
+                  git,
+                }),
+                ...(cleanupPending ? { cleanupPending: true } : {}),
+              };
+            }),
             "Failed to list managed worktrees",
           ),
         [WS_METHODS.serverListLocalServers]: () =>
