@@ -672,6 +672,15 @@ export class DeviceManager {
           await this.publish(threadId);
           return;
         }
+        // The viewer that woke this attempt may have closed, in which case
+        // starting now would cut off the device another pane is watching. The
+        // agent check above does not cover a user attach, so gate on the
+        // stream's own ownership rule before touching the demand.
+        if (this.wouldStealStream(udid)) {
+          attachment.attachLedger.transition("deferred");
+          await this.publish(threadId);
+          return;
+        }
       }
 
       try {

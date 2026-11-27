@@ -80,6 +80,48 @@ describe("a viewerless attach", () => {
     expect((await manager.getThreadState(THREAD_B)).attachPhase).toBeNull();
     await manager.dispose();
   });
+
+  it("does not take a watched device's stream when the waking viewer closes", async () => {
+    const { backend, manager } = makeManager();
+    backend.bootExternally(DEVICE_A);
+    backend.bootExternally(DEVICE_B);
+
+    // Device B has a pane open and owns the single native stream.
+    await manager.attach(THREAD_B, DEVICE_B);
+    const unwatchB = manager.subscribeFrames(DEVICE_B, viewer());
+    await until(() => backend.hasStream(DEVICE_B), "device B streaming");
+
+    // A user attach for A defers, because starting it would cut B off.
+    await manager.attach(THREAD_A, DEVICE_A);
+    await until(() => manager.deviceAttachmentState(THREAD_A) === "deferred", "deferred A");
+
+    // Park the publish that marks the woken attempt as connecting, then close
+    // the pane that woke it while that publication is still in flight.
+    const gate = deferred();
+    const listDevices = backend.listDevices.bind(backend);
+    let armed = true;
+    backend.listDevices = async (options) => {
+      if (armed) {
+        armed = false;
+        await gate.promise;
+      }
+      return listDevices(options);
+    };
+    const unwatchA = manager.subscribeFrames(DEVICE_A, viewer());
+    await until(() => manager.deviceAttachmentState(THREAD_A) === "connecting", "woken A");
+    unwatchA();
+    gate.resolve();
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // A user attach used to slip past the agent-only subscriber check and take
+    // the stream from the device the remaining viewer is watching.
+    expect(backend.hasStream(DEVICE_B)).toBe(true);
+    expect(backend.hasStream(DEVICE_A)).toBe(false);
+    expect(manager.deviceStreamState).toBe("active");
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("deferred");
+    unwatchB();
+    await manager.dispose();
+  });
 });
 
 describe("repeat detach", () => {
