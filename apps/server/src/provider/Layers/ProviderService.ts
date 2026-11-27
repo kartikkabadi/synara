@@ -5322,6 +5322,20 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               // An inactive runtime can retain an unreaped process tree. Keep
               // its generation current through both exit proof and text drain.
               if (!isExpectedIdleStopCurrent()) return;
+              // The sweep skips the timer pass, so claim cleanup here as well:
+              // a session.exited during teardown must find this pass owning the
+              // generation instead of retiring it mid-stop.
+              const idleOwner =
+                expectedIdleGeneration === undefined
+                  ? undefined
+                  : runtimeIdleOwners.get(input.threadId);
+              if (
+                idleOwner !== undefined &&
+                idleOwner.generation === expectedIdleGeneration &&
+                idleOwner.lifecycle.state === "stop-in-flight"
+              ) {
+                idleOwner.lifecycle.beginCleanup();
+              }
               yield* settleConcurrentTeardowns(
                 [adapter.stopSession(input.threadId), flushRuntimeText(input.threadId)],
                 (teardown) => teardown,
@@ -5358,11 +5372,18 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             }
             const displacedTimer = runtimeIdleTimers.has(rawInput.threadId);
             clearRuntimeIdleTimer(rawInput.threadId);
-            const generation = runtimeIdleOwners.get(rawInput.threadId)?.generation;
-            if (generation === undefined) return Effect.void;
+            const owner = runtimeIdleOwners.get(rawInput.threadId);
+            const generation = owner?.generation;
+            if (owner === undefined || generation === undefined) return Effect.void;
+            // The timer pass enters stop-in-flight before its probe; a sweep
+            // must do the same so late exit events and retries see one owner.
+            if (!isRuntimeIdleStopInProgress(owner.lifecycle.state)) {
+              owner.lifecycle.beginStop();
+            }
             return stopRuntimeSessionInternal(rawInput, generation).pipe(
               Effect.ensuring(
                 Effect.sync(() => {
+                  const current = runtimeIdleOwners.get(rawInput.threadId);
                   // Rejected stale sweeps must not cancel a freshly armed normal
                   // timeout. A newer owner or successful retirement needs no timer.
                   if (
@@ -5370,7 +5391,13 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                     isRuntimeIdleGenerationCurrent(rawInput.threadId, generation)
                   )
                     scheduleRuntimeIdleStop(rawInput.threadId);
-                  else retireRuntimeIdleGeneration(rawInput.threadId, generation);
+                  else if (
+                    current?.generation === generation &&
+                    current.lifecycle.state === "cleanup"
+                  ) {
+                    // Teardown failed after cleanup was claimed. Keep the owner
+                    // so the next sweep resumes proof instead of orphaning it.
+                  } else retireRuntimeIdleGeneration(rawInput.threadId, generation);
                 }),
               ),
             );

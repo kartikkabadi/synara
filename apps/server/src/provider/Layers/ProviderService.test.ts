@@ -50,6 +50,7 @@ import {
   Stream,
 } from "effect";
 import { TestClock } from "effect/testing";
+import { RuntimeIdleLifecycle } from "../providerRuntimeIdleLifecycle.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
   buildCodexProcessEnv,
@@ -11767,6 +11768,104 @@ routing.layer("ProviderServiceLive dispatch exit floor", (it) => {
       const payload = after.runtimePayload as Record<string, unknown>;
       assert.notEqual(payload.activeTurnId, lateTurnId);
       assert.notEqual(after.status, "running");
+    }),
+  );
+});
+
+const idleSweep = makeProviderServiceLayer({ runtimeIdleStopMs: 60_000 });
+idleSweep.layer("ProviderServiceLive idle sweep ownership", (it) => {
+  it.effect("claims stop-in-flight and cleanup before an idle sweep tears down", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      const threadId = asThreadId("idle-sweep-phases");
+      yield* provider.startSession(threadId, {
+        threadId,
+        provider: "codex",
+        runtimeMode: "full-access",
+      });
+      const binding = Option.getOrThrow(yield* directory.getBinding(threadId));
+      idleSweep.codex.emit({
+        type: "turn.completed",
+        eventId: asEventId("idle-sweep-phases-completed"),
+        provider: "codex",
+        threadId,
+        turnId: asTurnId("turn-idle-sweep-phases"),
+        lifecycleGeneration: binding.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { state: "completed" },
+      });
+      yield* sleep(50);
+      const beginStop = vi.spyOn(RuntimeIdleLifecycle.prototype, "beginStop");
+      const beginCleanup = vi.spyOn(RuntimeIdleLifecycle.prototype, "beginCleanup");
+      const stopsBefore = idleSweep.codex.stopSession.mock.calls.length;
+      try {
+        yield* provider.stopRuntimeSession!({
+          threadId,
+          onlyIfIdleSince: new Date().toISOString(),
+        });
+
+        assert.equal(beginStop.mock.calls.length, 1);
+        assert.equal(beginCleanup.mock.calls.length, 1);
+        assert.isBelow(
+          beginCleanup.mock.invocationCallOrder[0]!,
+          idleSweep.codex.stopSession.mock.invocationCallOrder[stopsBefore]!,
+        );
+      } finally {
+        beginCleanup.mockRestore();
+        beginStop.mockRestore();
+      }
+    }),
+  );
+
+  it.effect("retries an idle sweep on the same owner after a failed teardown", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      const threadId = asThreadId("idle-sweep-retry");
+      yield* provider.startSession(threadId, {
+        threadId,
+        provider: "codex",
+        runtimeMode: "full-access",
+      });
+      yield* idleSweep.codex.waitForRuntimeSubscribers();
+      const binding = Option.getOrThrow(yield* directory.getBinding(threadId));
+      idleSweep.codex.emit({
+        type: "turn.completed",
+        eventId: asEventId("idle-sweep-completed"),
+        provider: "codex",
+        threadId,
+        turnId: asTurnId("turn-idle-sweep"),
+        lifecycleGeneration: binding.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { state: "completed" },
+      });
+      yield* sleep(50);
+      const cutoff = new Date().toISOString();
+      const stopsBefore = idleSweep.codex.stopSession.mock.calls.length;
+      idleSweep.codex.stopSession.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapterProcessError({
+            provider: "codex",
+            threadId,
+            detail: "injected teardown failure",
+            cause: new Error("injected teardown failure"),
+          }),
+        ),
+      );
+
+      const first = yield* provider.stopRuntimeSession!({ threadId, onlyIfIdleSince: cutoff }).pipe(
+        Effect.result,
+      );
+      assert.equal(first._tag, "Failure");
+
+      const second = yield* provider.stopRuntimeSession!({
+        threadId,
+        onlyIfIdleSince: cutoff,
+      }).pipe(Effect.result);
+      assert.equal(second._tag, "Success");
+      assert.equal(idleSweep.codex.stopSession.mock.calls.length, stopsBefore + 2);
+      assert.equal(Option.getOrThrow(yield* directory.getBinding(threadId)).status, "stopped");
     }),
   );
 });
