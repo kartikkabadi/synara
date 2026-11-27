@@ -10,6 +10,10 @@ import {
   sidechatExpiryMs,
   type SidechatExpiryTimerClock,
 } from "@synara/shared/sidechatExpiry";
+import {
+  resolveSidechatState,
+  sidechatThreadRunningEvidence,
+} from "@synara/shared/sidechatState";
 import { isSidechatThread } from "@synara/shared/sidechatThread";
 import { Cause, Duration, Effect, Layer, Schedule, Stream } from "effect";
 
@@ -54,12 +58,15 @@ const lastActivityAtMs = (thread: OrchestrationThread, fallbackNowMs: number): n
   parseTimestamp(thread.createdAt) ??
   fallbackNowMs;
 
+const threadSidechatState = (thread: OrchestrationThread) =>
+  resolveSidechatState({
+    isSidechat: isSidechatThread(thread),
+    expiredAt: thread.sidechatExpiredAt,
+    running: sidechatThreadRunningEvidence(thread),
+  });
+
 const isThreadRunning = (thread: OrchestrationThread): boolean =>
-  thread.latestTurn?.state === "running" ||
-  thread.session?.status === "starting" ||
-  thread.session?.status === "running" ||
-  thread.hasPendingApprovals === true ||
-  thread.hasPendingUserInput === true;
+  threadSidechatState(thread) === "running";
 
 export const makeSidechatExpiryReactor = <TimerHandle>(
   runtime: SidechatExpiryReactorRuntime<TimerHandle>,

@@ -1,4 +1,5 @@
 import type { OrchestrationThread } from "@synara/contracts";
+import { resolveSidechatState } from "@synara/shared/sidechatState";
 
 export const SIDECHAT_EXPIRED_EXECUTION_MESSAGE =
   "This side chat expired after a period of inactivity. Start a new side chat.";
@@ -6,7 +7,10 @@ export const SIDECHAT_EXPIRED_EXECUTION_MESSAGE =
 type SidechatExpiryState = Pick<OrchestrationThread, "sidechatExpiredAt">;
 
 export function isExpiredSidechat(thread: SidechatExpiryState): boolean {
-  return thread.sidechatExpiredAt != null;
+  // Every caller holds a sidechat; `expired` is the machine's terminal state for it.
+  return (
+    resolveSidechatState({ isSidechat: true, expiredAt: thread.sidechatExpiredAt }) === "expired"
+  );
 }
 
 function parseTimestamp(value: string): number | null {

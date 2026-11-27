@@ -260,6 +260,10 @@
       "types": "./src/sidechatExpiry.ts",
       "import": "./src/sidechatExpiry.ts"
     },
+    "./sidechatState": {
+      "types": "./src/sidechatState.ts",
+      "import": "./src/sidechatState.ts"
+    },
     "./sidechatThread": {
       "types": "./src/sidechatThread.ts",
       "import": "./src/sidechatThread.ts"

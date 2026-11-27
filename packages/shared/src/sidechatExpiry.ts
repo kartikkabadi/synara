@@ -1,5 +1,7 @@
 import type { SidechatExpiry } from "@synara/contracts";
 
+import { isSidechatExpiryEligible, resolveSidechatState } from "./sidechatState";
+
 export const SIDECHAT_INACTIVITY_EXPIRY_MS = 3_600_000;
 export const SIDECHAT_VISIBLE_ACTIVITY_HEARTBEAT_MS = 5 * 60 * 1_000;
 
@@ -68,15 +70,26 @@ export function createSidechatExpiryTimer<TimerHandle>(
     state.timer = null;
   };
 
+  const isExpiryEligible = (state: SidechatExpiryState<TimerHandle>): boolean =>
+    !state.expiryPending &&
+    isSidechatExpiryEligible(
+      resolveSidechatState({
+        isSidechat: true,
+        expiredAt: null,
+        running: state.running,
+        viewing: state.viewerCount > 0,
+      }),
+    );
+
   const scheduleExpiry = (threadId: string, state: SidechatExpiryState<TimerHandle>) => {
     clearTimer(state);
-    if (expiryMs === null || state.running || state.viewerCount > 0 || state.expiryPending) return;
+    if (expiryMs === null || !isExpiryEligible(state)) return;
     const windowMs = expiryMs;
 
     const remainingMs = Math.max(0, state.lastActivityAtMs + windowMs - options.now());
     state.timer = options.schedule(() => {
       state.timer = null;
-      if (state.running || state.viewerCount > 0 || state.expiryPending) return;
+      if (!isExpiryEligible(state)) return;
       const remainingAtFireMs = state.lastActivityAtMs + windowMs - options.now();
       if (remainingAtFireMs > 0) {
         scheduleExpiry(threadId, state);
