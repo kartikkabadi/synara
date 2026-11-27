@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderApprovalDecision } from "@synara/contracts";
 
+import {
+  approvalStateAnswersRequest,
+  transitionComputerApproval,
+  type ComputerApprovalState,
+} from "./computerApprovalMachine.ts";
+
 interface PendingApproval {
   readonly threadId: string;
   readonly turnId?: string | undefined;
@@ -25,7 +31,7 @@ export type ComputerTaskApprovalOutcome = "accept" | "decline" | "cancel";
 
 interface TaskApproval {
   readonly turnId: string;
-  granted?: boolean;
+  state: ComputerApprovalState;
   pending?: Promise<ComputerTaskApprovalOutcome> | undefined;
 }
 
@@ -101,7 +107,7 @@ export class ComputerApprovalGate {
    */
   revokeTaskGrants(): void {
     for (const task of [...this.tasks.values(), ...this.foregroundTasks.values()]) {
-      if (task.granted === true) delete task.granted;
+      if (task.state === "granted") transitionComputerApproval(task, "revoked");
     }
   }
 
@@ -123,7 +129,17 @@ export class ComputerApprovalGate {
   /** Whether the user approved visible use for this exact turn. Never prompts. */
   hasForegroundGrant(threadId: string, turnId: string): boolean {
     const task = this.foregroundTasks.get(threadId);
-    return task?.turnId === turnId && task.granted === true;
+    return task?.turnId === turnId && task.state === "granted";
+  }
+
+  /** The routine consent's phase for a thread; `none` when no turn slot exists. */
+  taskApprovalState(threadId: string): ComputerApprovalState {
+    return this.tasks.get(threadId)?.state ?? "none";
+  }
+
+  /** The visible-use consent's phase for a thread; `none` when no turn slot exists. */
+  foregroundApprovalState(threadId: string): ComputerApprovalState {
+    return this.foregroundTasks.get(threadId)?.state ?? "none";
   }
 
   private async requestTaskIn(
@@ -136,20 +152,38 @@ export class ComputerApprovalGate {
       // A new turn ends every earlier turn's consent and prompts. The other
       // consent kind may already belong to this turn, so it is kept.
       this.cancelStaleTurns(input.threadId, input.turnId);
-      task = { turnId: input.turnId };
+      task = { turnId: input.turnId, state: "none" };
       tasks.set(input.threadId, task);
     }
-    if (task.granted !== undefined) return task.granted ? "accept" : "decline";
+    if (approvalStateAnswersRequest(task.state))
+      return task.state === "granted" ? "accept" : "decline";
     const current = task;
-    current.pending ??= this.requestDecision(input)
-      .then((decision) => {
-        if (tasks.get(input.threadId) !== current || input.signal.aborted) return "cancel";
-        current.granted = decision === "accept";
-        return current.granted ? "accept" : "decline";
-      })
-      .finally(() => {
-        current.pending = undefined;
-      });
+    if (!current.pending) {
+      transitionComputerApproval(current, "pending");
+      current.pending = this.requestDecision(input)
+        .then((decision) => {
+          if (tasks.get(input.threadId) !== current || input.signal.aborted) {
+            if (current.state === "pending") transitionComputerApproval(current, "cancelled");
+            return "cancel";
+          }
+          transitionComputerApproval(current, decision === "accept" ? "granted" : "declined");
+          return current.state === "granted" ? "accept" : "decline";
+        })
+        .catch((error: unknown) => {
+          // An unanswered card (expiry, abort, a refused publish) left no
+          // decision behind: the next request may publish a fresh card.
+          if (tasks.get(input.threadId) === current && current.state === "pending") {
+            transitionComputerApproval(
+              current,
+              error instanceof ComputerApprovalExpiredError ? "expired" : "cancelled",
+            );
+          }
+          throw error;
+        })
+        .finally(() => {
+          current.pending = undefined;
+        });
+    }
     // A concurrent follower can be cancelled independently of the first call
     // that published the shared prompt. Do not leave it waiting for user input.
     let cancel: (() => void) | undefined;
