@@ -1393,6 +1393,7 @@ function applyOrchestrationEvent(
                       providerName: thread.session.provider,
                       providerInstanceId: thread.session.providerInstanceId,
                       activeTurnId: thread.session.activeTurnId ?? null,
+                      updatedAt: thread.session.updatedAt,
                     },
             })
           ) {

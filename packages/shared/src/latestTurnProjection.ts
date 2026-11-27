@@ -164,7 +164,12 @@ export function isStaleSessionUpdate(input: {
   /** The latest turn the projection holds, or null when it holds none yet. */
   readonly latestTurn?: ProjectedLatestTurnView | null;
   /** The session row already projected for this thread, which names its runtime owner. */
-  readonly currentSession?: (SessionOwnership & { readonly activeTurnId?: string | null }) | null;
+  readonly currentSession?:
+    | (SessionOwnership & {
+        readonly activeTurnId?: string | null;
+        readonly updatedAt: string;
+      })
+    | null;
 }): boolean {
   const activeTurnId = input.session.activeTurnId ?? null;
   if (activeTurnId === null) return false;

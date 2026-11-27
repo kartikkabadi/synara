@@ -7,6 +7,7 @@ import {
   CommandId,
   type OrchestrationEvent,
   type ProjectionPendingInteractionStatus,
+  type TurnId,
 } from "@synara/contracts";
 import { resolveHumanMessageAt } from "@synara/shared/threadSummary";
 import { isSidechatThread } from "@synara/shared/sidechatThread";

@@ -108,7 +108,10 @@ describe("thread snooze", () => {
     // Another client snoozed the thread; this client's Done click arrives while the row is
     // snoozed. The command succeeds, so the stored settlement must change too, and the
     // snooze deadline must survive.
-    const thread = await apply(makeReadModel({ snoozedUntil: FUTURE }), metaCommand({ isSettled: true }));
+    const thread = await apply(
+      makeReadModel({ snoozedUntil: FUTURE }),
+      metaCommand({ isSettled: true }),
+    );
     expect(thread.settledAt).toBe(NOW);
     expect(thread.snoozedUntil).toBe(FUTURE);
   });

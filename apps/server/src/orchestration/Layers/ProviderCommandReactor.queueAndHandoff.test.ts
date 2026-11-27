@@ -194,9 +194,11 @@ describe("ProviderCommandReactor", () => {
     harness.sendTurn.mockImplementationOnce(() =>
       Effect.tryPromise({
         try: () =>
-          new Promise<{ readonly threadId: ThreadId; readonly turnId: TurnId }>((_resolve, reject) => {
-            promoted.reject = reject;
-          }),
+          new Promise<{ readonly threadId: ThreadId; readonly turnId: TurnId }>(
+            (_resolve, reject) => {
+              promoted.reject = reject;
+            },
+          ),
         catch: (error) => error as never,
       }),
     );

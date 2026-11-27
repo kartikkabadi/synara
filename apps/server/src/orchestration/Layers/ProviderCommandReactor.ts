@@ -297,9 +297,9 @@ export function classifyProviderAttemptOutcome(
     case "ProviderValidationError":
     case "ProviderUnsupportedError":
     case "ProviderSessionNotFoundError":
-      // The adapter accepted the dispatch but its session exited before the turn owned the
-      // binding. The dispatch is provably dropped, so this is a rejection, not uncertainty:
-      // quarantining the thread here would hide every later queued message.
+    // The adapter accepted the dispatch but its session exited before the turn owned the
+    // binding. The dispatch is provably dropped, so this is a rejection, not uncertainty:
+    // quarantining the thread here would hide every later queued message.
     case "ProviderTurnRetiredError":
       return { _tag: "rejected", detail };
     case "ProviderAdapterProcessError":
