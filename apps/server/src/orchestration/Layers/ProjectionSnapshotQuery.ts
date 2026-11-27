@@ -1822,7 +1822,14 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           SELECT row_id
           FROM projection_turns
           WHERE thread_id = threads.thread_id AND turn_id IS NOT NULL
-          ORDER BY requested_at DESC, turn_id DESC
+          -- The thread's latest-turn pointer is the projection's own answer to which turn is
+          -- current. Ordering by provider time would let a handed-off provider whose clock
+          -- runs behind put its first turn before the previous one. The pointer is null for
+          -- threads that never received a session update, which keeps the newest-row fallback.
+          ORDER BY
+            CASE WHEN turn_id = threads.latest_turn_id THEN 0 ELSE 1 END,
+            requested_at DESC,
+            turn_id DESC
           LIMIT 1
         )
         WHERE threads.deleted_at IS NULL

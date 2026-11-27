@@ -2874,6 +2874,52 @@ describe("usage-limit recovery metadata", () => {
     }
   });
 
+  it("takes the first turn of a provider that reports an older clock", () => {
+    // A handoff's provider reports its first turn before the previous provider's turn began
+    // by its own clock. The live view must move to it, exactly as the server does.
+    const completed = makeLatestTurn({
+      turnId: TurnId.makeUnsafe("turn-a"),
+      state: "completed",
+      requestedAt: "2026-02-27T02:00:00.000Z",
+      startedAt: "2026-02-27T02:00:00.000Z",
+      completedAt: "2026-02-27T03:00:00.000Z",
+    });
+    const initial = makeState(
+      makeThread({
+        latestTurn: completed,
+        session: {
+          provider: "codex",
+          status: "ready",
+          createdAt: "2026-02-27T00:00:00.000Z",
+          updatedAt: "2026-02-27T03:00:00.000Z",
+          orchestrationStatus: "ready",
+        },
+      }),
+    );
+    const handoffTurn = makeDomainEvent(
+      "thread.session-set",
+      {
+        threadId: ThreadId.makeUnsafe("thread-1"),
+        session: {
+          threadId: ThreadId.makeUnsafe("thread-1"),
+          providerName: "claudeAgent",
+          providerInstanceId: "claudeAgent" as never,
+          runtimeMode: "full-access",
+          status: "running",
+          activeTurnId: TurnId.makeUnsafe("turn-b"),
+          lastError: null,
+          updatedAt: "2026-02-27T01:00:00.000Z",
+        },
+      },
+      { occurredAt: "2026-02-27T01:00:00.000Z" },
+    );
+    for (const reduce of [applyOrchestrationEvents, applyOrchestrationEventsHotPath]) {
+      const thread = threadsOf(reduce(initial, [handoffTurn]))[0]!;
+      expect(thread.latestTurn).toMatchObject({ turnId: "turn-b", state: "running" });
+      expect(thread.session?.activeTurnId).toBe("turn-b");
+    }
+  });
+
   it("keeps an idle session idle when a stale running update arrives after the turn completed", () => {
     // The turn completed and its completion cleared the session's active turn id. The
     // latest turn is the only remaining comparison point, so the delayed update for the

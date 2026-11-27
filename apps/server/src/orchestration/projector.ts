@@ -54,10 +54,7 @@ import {
 } from "./Schemas.ts";
 import { resolveStableMessageTurnId } from "./messageTurnId.ts";
 import { deriveTurnStopActivity } from "@synara/shared/turnStopActivity";
-import {
-  isStaleSessionUpdate,
-  resolveLatestTurnSessionDecision,
-} from "@synara/shared/latestTurnProjection";
+import { decideSessionSet, type SessionSetDecision } from "@synara/shared/latestTurnProjection";
 import { canTransitionThreadSessionStatus } from "@synara/shared/threadLifecycle";
 import { isCheckpointRevertLifecycleActivityKind } from "./checkpointRevertLifecycle.ts";
 import { maxIso, toLatestTurnState } from "./turnLifecycle.ts";
@@ -93,10 +90,10 @@ function checkpointStatusToLatestTurnState(status: "ready" | "missing" | "error"
  */
 function latestTurnForSessionUpdate(
   latestTurn: OrchestrationThread["latestTurn"],
-  session: Pick<OrchestrationSession, "status" | "activeTurnId" | "updatedAt">,
+  decision: SessionSetDecision,
 ): OrchestrationThread["latestTurn"] {
-  const decision = resolveLatestTurnSessionDecision({ session, latestTurn });
   switch (decision.kind) {
+    case "refuse":
     case "keep":
       return latestTurn;
     case "reopen":
@@ -1310,15 +1307,14 @@ export function projectEvent(
           return nextBase;
         }
 
-        // A delayed session snapshot must not undo the live turn: the same rule guards the
-        // durable session row and latest-turn pointer, so a reload returns this model.
-        if (
-          isStaleSessionUpdate({
-            session,
-            latestTurn: thread.latestTurn,
-            currentSession: thread.session,
-          })
-        ) {
+        // The same decision guards the durable session row, turn row and latest-turn pointer,
+        // so a reload returns exactly this model.
+        const sessionDecision = decideSessionSet({
+          session,
+          latestTurn: thread.latestTurn,
+          currentSession: thread.session,
+        });
+        if (sessionDecision.kind === "refuse") {
           return nextBase;
         }
 
@@ -1329,7 +1325,7 @@ export function projectEvent(
             ...(isSidechatThread(thread) && !thread.sidechatExpiredAt
               ? { sidechatLastActivityAt: session.updatedAt }
               : {}),
-            latestTurn: latestTurnForSessionUpdate(thread.latestTurn, session),
+            latestTurn: latestTurnForSessionUpdate(thread.latestTurn, sessionDecision),
             updatedAt: maxIso(thread.updatedAt, event.occurredAt),
           }),
         };

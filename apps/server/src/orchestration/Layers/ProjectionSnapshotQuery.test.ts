@@ -644,9 +644,11 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           thread_id, project_id, title, model_selection_json, latest_turn_id, created_at, updated_at
         ) VALUES
           ('latest-a', 'latest-project', 'A', '{"provider":"pi","model":"openai/gpt-4o"}',
-            'turn-old', '2026-09-10T00:00:00.000Z', '2026-09-10T00:00:00.000Z'),
+            NULL, '2026-09-10T00:00:00.000Z', '2026-09-10T00:00:00.000Z'),
           ('latest-b', 'latest-project', 'B', '{"provider":"pi","model":"openai/gpt-4o"}',
-            NULL, '2026-09-10T00:00:00.000Z', '2026-09-10T00:00:00.000Z')
+            NULL, '2026-09-10T00:00:00.000Z', '2026-09-10T00:00:00.000Z'),
+          ('latest-c', 'latest-project', 'C', '{"provider":"pi","model":"openai/gpt-4o"}',
+            'turn-pointer', '2026-09-10T00:00:00.000Z', '2026-09-10T00:00:00.000Z')
       `;
         yield* sql`
         INSERT INTO projection_turns (
@@ -656,7 +658,9 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           ('latest-a', 'turn-a', 'completed', '2026-09-10T00:00:02.000Z', NULL, '[]'),
           ('latest-a', 'turn-z', 'running', '2026-09-10T00:00:02.000Z', NULL, '[]'),
           ('latest-a', NULL, 'pending', '2026-09-10T00:00:10.000Z', NULL, '[]'),
-          ('latest-b', 'turn-old', 'completed', '2026-09-10T00:00:03.000Z', NULL, '[]')
+          ('latest-b', 'turn-old', 'completed', '2026-09-10T00:00:03.000Z', NULL, '[]'),
+          ('latest-c', 'turn-pointer', 'completed', '2026-09-10T00:00:01.000Z', '2026-09-10T00:00:04.000Z', '[]'),
+          ('latest-c', 'turn-newer', 'running', '2026-09-10T00:00:05.000Z', NULL, '[]')
       `;
         for (const snapshot of [
           yield* query.getSnapshot(),
@@ -670,6 +674,12 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           assert.equal(
             snapshot.threads.find((thread) => thread.id === "latest-b")?.latestTurn?.turnId,
             "turn-old",
+          );
+          // The thread's own pointer wins over the newest row: a provider whose clock runs
+          // behind still owns the turn it reports as current.
+          assert.equal(
+            snapshot.threads.find((thread) => thread.id === "latest-c")?.latestTurn?.turnId,
+            "turn-pointer",
           );
           assert.equal(snapshot.updatedAt, "2026-09-10T00:00:09.000Z");
         }

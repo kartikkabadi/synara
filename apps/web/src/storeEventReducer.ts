@@ -29,10 +29,7 @@ import {
 
 import { advanceMessageTextSegments } from "./messageTextSegments";
 import { isBackgroundWorkActivity, isSessionRunningTurn } from "./session-logic";
-import {
-  isStaleSessionUpdate,
-  resolveLatestTurnSessionDecision,
-} from "@synara/shared/latestTurnProjection";
+import { decideSessionSet, type SessionSetDecision } from "@synara/shared/latestTurnProjection";
 import {
   MAX_THREAD_MESSAGES,
   arraysShallowEqual,
@@ -385,25 +382,13 @@ function isUnboundTurnRequest(message: Thread["messages"][number]): boolean {
   );
 }
 
-function reconcileLatestTurnFromSession(
+function latestTurnForSessionDecision(
   thread: Thread,
-  session: NonNullable<ReadModelThread["session"]>,
-  error: string | null,
+  decision: SessionSetDecision,
 ): Thread["latestTurn"] {
-  // The acceptance rule (terminal guard, stale-snapshot guard, settlement target) is
-  // shared with the server projector; a replayed `running` event must not reopen a
-  // finished turn here either.
-  const decision = resolveLatestTurnSessionDecision({
-    session: {
-      status: session.status,
-      activeTurnId: session.activeTurnId,
-      updatedAt: session.updatedAt,
-    },
-    latestTurn: thread.latestTurn,
-  });
   switch (decision.kind) {
+    case "refuse":
     case "keep":
-      void error;
       return thread.latestTurn;
     case "reopen":
       return buildLatestTurn({
@@ -1378,30 +1363,28 @@ function applyOrchestrationEvent(
         state,
         event.payload.threadId,
         (thread) => {
-          // The same decision the server makes before its writes: a running update for a turn
-          // the thread already finished must not mark the session busy again after the
-          // completion cleared its active turn id.
-          if (
-            isStaleSessionUpdate({
-              session: event.payload.session,
-              latestTurn: thread.latestTurn,
-              // The store's session names its runtime as `provider`, not `providerName`.
-              currentSession:
-                thread.session === null
-                  ? null
-                  : {
-                      providerName: thread.session.provider,
-                      providerInstanceId: thread.session.providerInstanceId,
-                      activeTurnId: thread.session.activeTurnId ?? null,
-                      updatedAt: thread.session.updatedAt,
-                    },
-            })
-          ) {
+          // The same decision the server makes before its writes: acceptance and the turn
+          // move come from one place, so the live view and a reload agree.
+          const decision = decideSessionSet({
+            session: event.payload.session,
+            latestTurn: thread.latestTurn,
+            // The store's session names its runtime as `provider`, not `providerName`.
+            currentSession:
+              thread.session === null
+                ? null
+                : {
+                    providerName: thread.session.provider,
+                    providerInstanceId: thread.session.providerInstanceId,
+                    activeTurnId: thread.session.activeTurnId ?? null,
+                    updatedAt: thread.session.updatedAt,
+                  },
+          });
+          if (decision.kind === "refuse") {
             return thread;
           }
           const session = normalizeThreadSession(event.payload.session, thread.session);
           const error = normalizeThreadErrorMessage(event.payload.session.lastError);
-          const latestTurn = reconcileLatestTurnFromSession(thread, event.payload.session, error);
+          const latestTurn = latestTurnForSessionDecision(thread, decision);
           const boundThread = bindPendingTurnStartMessage(thread, event.payload.session);
           if (
             boundThread === null &&

@@ -501,6 +501,83 @@ it.layer(
     }),
   );
 
+  it.effect("takes the first turn of a provider that reports an older clock", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.makeUnsafe("thread-provider-clock");
+      const createdAt = "2026-10-13T00:00:00.000Z";
+      const earlierTurnId = TurnId.makeUnsafe("turn-provider-clock-a");
+      const laterTurnId = TurnId.makeUnsafe("turn-provider-clock-b");
+      let readModel = createEmptyReadModel(createdAt);
+      const append = makeScenarioAppender(
+        (event) =>
+          Effect.gen(function* () {
+            const savedEvent = yield* eventStore.append(event);
+            readModel = yield* projectEvent(readModel, savedEvent).pipe(Effect.orDie);
+            yield* projectionPipeline.projectEvent(savedEvent);
+          }),
+        "provider-clock",
+      );
+      yield* append({
+        type: "thread.created",
+        ...threadCreated(
+          threadId,
+          ProjectId.makeUnsafe("project-provider-clock"),
+          "Provider clock",
+          { provider: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+      const sessionSet = (
+        provider: "codex" | "claudeAgent",
+        status: OrchestrationSession["status"],
+        activeTurnId: TurnId | null,
+        updatedAt: string,
+      ) =>
+        append({
+          type: "thread.session-set",
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: updatedAt,
+          payload: {
+            threadId,
+            session: {
+              ...codexSession(threadId, status, activeTurnId, updatedAt),
+              providerName: provider,
+              providerInstanceId: provider,
+            },
+          },
+        });
+
+      yield* sessionSet("codex", "running", earlierTurnId, "2026-10-13T00:02:00.000Z");
+      yield* sessionSet("codex", "ready", null, "2026-10-13T00:03:00.000Z");
+      // The handoff's provider starts its first turn before the previous provider's turn by
+      // its own clock. Both the live model and the stored pointer must take the new turn.
+      yield* sessionSet("claudeAgent", "running", laterTurnId, "2026-10-13T00:01:00.000Z");
+
+      const liveThread = readModel.threads.find((thread) => thread.id === threadId)!;
+      assert.equal(liveThread.latestTurn?.turnId, laterTurnId);
+      assert.equal(liveThread.latestTurn?.state, "running");
+      assert.equal(liveThread.session?.activeTurnId, laterTurnId);
+
+      const pointerRows = yield* sql<{ readonly latestTurnId: string | null }>`
+        SELECT latest_turn_id AS "latestTurnId"
+        FROM projection_threads
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(pointerRows, [{ latestTurnId: laterTurnId }]);
+
+      const snapshot = yield* snapshotQuery.getSnapshot();
+      const reloaded = snapshot.threads.find((thread) => thread.id === threadId)!;
+      assert.equal(reloaded.latestTurn?.turnId, laterTurnId);
+      assert.equal(reloaded.latestTurn?.state, "running");
+      assert.equal(reloaded.session?.activeTurnId, laterTurnId);
+    }),
+  );
+
   it.effect("keeps a running turn open when an older ready update arrives without a turn id", () =>
     Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;
