@@ -191,6 +191,20 @@ describe("pending turn dispatch lifecycle matrix", () => {
     vi.useRealTimers();
   });
 
+  it("clears a late dispatch failure after the watchdog expired without throwing", () => {
+    const threadId = "late-dispatch-failure" as ThreadId;
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    // Order: arm, the watchdog stops trusting the marker, the late dispatch
+    // failure rolls back and clears it.
+    markPendingTurnDispatch(threadId);
+    vi.setSystemTime(PENDING_TURN_DISPATCH_MAX_AGE_MS + 1);
+    expect(pendingTurnDispatchState(threadId)).toBe("expired");
+    expect(() => clearPendingTurnDispatch(threadId)).not.toThrow();
+    expect(pendingTurnDispatchState(threadId)).toBe("cleared");
+    expect(hasPendingTurnDispatch(threadId)).toBe(false);
+  });
+
   it("arms, clears and expires on the manager's clock", () => {
     const threadId = "pending-thread" as ThreadId;
     vi.useFakeTimers();

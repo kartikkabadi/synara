@@ -51,10 +51,11 @@ export function markPendingTurnDispatch(threadId: ThreadId): void {
 }
 
 export function clearPendingTurnDispatch(threadId: ThreadId): void {
-  const state = pendingTurnDispatchState(threadId);
-  if (pendingDispatchArmedAtByThreadId.delete(threadId)) {
-    assertPendingTurnDispatchTransition(state, "cleared");
-  }
+  // Deleting the marker is cleanup, not a lifecycle step. A late dispatch
+  // failure can arrive after the watchdog already stopped trusting the
+  // marker, and its rollback must still be able to drop it: an expired
+  // marker has no live transition left to take.
+  pendingDispatchArmedAtByThreadId.delete(threadId);
 }
 
 export function hasPendingTurnDispatch(threadId: ThreadId): boolean {
