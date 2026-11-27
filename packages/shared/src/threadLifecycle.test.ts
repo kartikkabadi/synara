@@ -41,15 +41,18 @@ describe("thread session machine", () => {
     for (const status of sessionStatuses) {
       expect(isTerminalThreadSessionStatus(status), status).toBe(status === "stopped");
       if (isTerminalThreadSessionStatus(status)) {
-        // A stopped runtime can only be re-observed or replaced by a new runtime.
+        // A stopped runtime can only be re-observed, replaced, or fail to be replaced.
+        // The replacement reports its first live status without passing through starting.
         for (const to of sessionStatuses) {
           expect(canTransitionThreadSessionStatus(status, to), `${status} -> ${to}`).toBe(
-            to === "stopped" || to === "starting",
+            to === "stopped" || to === "error" || isThreadSessionRestart(status, to),
           );
         }
         expect(isThreadSessionRestart(status, "starting")).toBe(true);
-        for (const to of sessionStatuses) {
-          if (to !== "starting") expect(isThreadSessionRestart(status, to)).toBe(false);
+        expect(isThreadSessionRestart(status, "ready")).toBe(true);
+        expect(isThreadSessionRestart(status, "running")).toBe(true);
+        for (const to of ["idle", "interrupted", "stopped"] as const) {
+          expect(isThreadSessionRestart(status, to), `${status} -> ${to}`).toBe(false);
         }
       } else {
         // Every non-terminal status must be able to reach at least one next state,

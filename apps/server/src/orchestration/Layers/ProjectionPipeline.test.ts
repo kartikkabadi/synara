@@ -303,6 +303,97 @@ it.layer(makeProjectionPipelinePrefixedTestLayer("synara-latest-turn-test-"))(
   },
 );
 
+it.layer(
+  Layer.merge(OrchestrationProjectionPipelineLive, OrchestrationProjectionSnapshotQueryLive).pipe(
+    Layer.provideMerge(OrchestrationEventStoreLive),
+    Layer.provideMerge(
+      ServerConfig.layerTest(process.cwd(), { prefix: "synara-session-snapshot-" }),
+    ),
+    Layer.provideMerge(ServerSettingsService.layerTest()),
+    Layer.provideMerge(SqlitePersistenceMemory),
+    Layer.provideMerge(NodeServices.layer),
+  ),
+)("session snapshot acceptance", (it) => {
+  it.effect("keeps a delayed older turn out of the session and the latest-turn pointer", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.makeUnsafe("thread-delayed-session-turn");
+      const createdAt = "2026-10-10T00:00:00.000Z";
+      let readModel = createEmptyReadModel(createdAt);
+      const append = makeScenarioAppender(
+        (event) =>
+          Effect.gen(function* () {
+            const savedEvent = yield* eventStore.append(event);
+            readModel = yield* projectEvent(readModel, savedEvent).pipe(Effect.orDie);
+            yield* projectionPipeline.projectEvent(savedEvent);
+          }),
+        "delayed-session-turn",
+      );
+      yield* append({
+        type: "thread.created",
+        ...threadCreated(
+          threadId,
+          ProjectId.makeUnsafe("project-delayed-session-turn"),
+          "Delayed session turn",
+          { provider: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+
+      const olderTurnId = TurnId.makeUnsafe("turn-delayed-older");
+      const currentTurnId = TurnId.makeUnsafe("turn-delayed-current");
+      const sessionSet = (
+        status: OrchestrationSession["status"],
+        activeTurnId: TurnId | null,
+        updatedAt: string,
+      ) =>
+        append({
+          type: "thread.session-set",
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: updatedAt,
+          payload: {
+            threadId,
+            session: codexSession(threadId, status, activeTurnId, updatedAt),
+          },
+        });
+
+      yield* sessionSet("running", olderTurnId, "2026-10-10T00:01:00.000Z");
+      yield* sessionSet("ready", null, "2026-10-10T00:01:30.000Z");
+      yield* sessionSet("running", currentTurnId, "2026-10-10T00:02:00.000Z");
+      // The runtime emitted this snapshot for the older turn before the current one began;
+      // it reached the journal later, so it carries a later sequence and an older instant.
+      yield* sessionSet("running", olderTurnId, "2026-10-10T00:01:10.000Z");
+
+      const liveThread = readModel.threads.find((thread) => thread.id === threadId)!;
+      assert.equal(liveThread.latestTurn?.turnId, currentTurnId);
+      assert.equal(liveThread.session?.activeTurnId, currentTurnId);
+
+      const pointerRows = yield* sql<{ readonly latestTurnId: string | null }>`
+        SELECT latest_turn_id AS "latestTurnId"
+        FROM projection_threads
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(pointerRows, [{ latestTurnId: currentTurnId }]);
+      const sessionRows = yield* sql<{ readonly activeTurnId: string | null }>`
+        SELECT active_turn_id AS "activeTurnId"
+        FROM projection_thread_sessions
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(sessionRows, [{ activeTurnId: currentTurnId }]);
+
+      // A reload reads the durable rows, so it must agree with the live model.
+      const snapshot = yield* snapshotQuery.getSnapshot();
+      const reloaded = snapshot.threads.find((thread) => thread.id === threadId)!;
+      assert.equal(reloaded.latestTurn?.turnId, currentTurnId);
+      assert.equal(reloaded.session?.activeTurnId, currentTurnId);
+    }),
+  );
+});
+
 it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
   it.effect("bootstraps all projection states and writes projection rows", () =>
     Effect.gen(function* () {

@@ -54,7 +54,11 @@ import {
 } from "./Schemas.ts";
 import { resolveStableMessageTurnId } from "./messageTurnId.ts";
 import { deriveTurnStopActivity } from "@synara/shared/turnStopActivity";
-import { resolveLatestTurnSessionDecision } from "@synara/shared/latestTurnProjection";
+import {
+  isStaleSessionUpdate,
+  isTerminalProjectedTurn,
+  resolveLatestTurnSessionDecision,
+} from "@synara/shared/latestTurnProjection";
 import { canTransitionThreadSessionStatus } from "@synara/shared/threadLifecycle";
 import { isCheckpointRevertLifecycleActivityKind } from "./checkpointRevertLifecycle.ts";
 import { maxIso, toLatestTurnState } from "./turnLifecycle.ts";
@@ -1303,6 +1307,21 @@ export function projectEvent(
         if (
           thread.session !== null &&
           !canTransitionThreadSessionStatus(thread.session.status, session.status)
+        ) {
+          return nextBase;
+        }
+
+        // A delayed session snapshot must not undo the live turn: the same rule guards the
+        // durable session row and latest-turn pointer, so a reload returns this model.
+        if (
+          isStaleSessionUpdate({
+            session,
+            currentTurnId: thread.latestTurn?.turnId ?? null,
+            currentTurnInstant: thread.latestTurn
+              ? (thread.latestTurn.startedAt ?? thread.latestTurn.requestedAt)
+              : null,
+            currentTurnIsTerminal: isTerminalProjectedTurn(thread.latestTurn),
+          })
         ) {
           return nextBase;
         }

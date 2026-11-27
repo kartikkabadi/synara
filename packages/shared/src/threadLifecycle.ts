@@ -21,9 +21,11 @@
 //
 //   stopped is terminal for the runtime it described: nothing that runtime launched
 //   survives it. It is not terminal for the thread, because the next prompt starts a new
-//   runtime under the same thread-keyed session row. That one edge is a replacement, not a
-//   status update, so it has its own predicate (`isThreadSessionRestart`) while
-//   `isTerminalThreadSessionStatus` still answers "the runtime ended" for liveness.
+//   runtime under the same thread-keyed session row. Those edges are replacements, not
+//   status updates, so they have their own predicate (`isThreadSessionRestart`) while
+//   `isTerminalThreadSessionStatus` still answers "the runtime ended" for liveness. A
+//   replacement reports its first live status directly: providers announce a restarted
+//   session as ready or as a running turn without passing through starting.
 //
 // TURN (pending | OrchestrationLatestTurnState)
 //   pending ─> running ─> completed | interrupted | error
@@ -65,8 +67,10 @@ export const THREAD_SESSION_TRANSITIONS = {
   ready: ["ready", "starting", "running", "interrupted", "stopped", "error"],
   // A wrongly settled session can be restored by live reconciliation.
   interrupted: ["interrupted", "starting", "running", "ready", "stopped", "error"],
-  // The runtime ended. Only a replacement runtime may start in its place.
-  stopped: ["stopped", "starting"],
+  // The runtime ended. Only a replacement runtime may start in its place, and it may
+  // report any first live status (starting, ready, a running turn, or a failed launch)
+  // under this row.
+  stopped: ["stopped", "starting", "ready", "running", "error"],
   // Reconnecting or retrying reuses the same row.
   error: ["error", "starting", "running", "ready", "interrupted", "stopped"],
 } as const satisfies Record<OrchestrationSessionStatus, ReadonlyArray<OrchestrationSessionStatus>>;
@@ -79,12 +83,16 @@ export function isTerminalThreadSessionStatus(status: OrchestrationSessionStatus
   return status === "stopped";
 }
 
-/** The one edge that starts a new runtime under the same thread-keyed session row. */
+/**
+ * The edges that start a new runtime under the same thread-keyed session row. The row
+ * outlives its runtime; the replacement may announce itself as starting, ready, or already
+ * running a turn, so all three are the same replacement.
+ */
 export function isThreadSessionRestart(
   from: OrchestrationSessionStatus,
   to: OrchestrationSessionStatus,
 ): boolean {
-  return from === "stopped" && to === "starting";
+  return from === "stopped" && (to === "starting" || to === "ready" || to === "running");
 }
 
 export function canTransitionThreadSessionStatus(

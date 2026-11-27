@@ -26,6 +26,11 @@ import {
   isPendingInteractionAwaitingResponse,
 } from "@synara/shared/pendingInteractions";
 import { resolveModelSelectionInstanceId } from "@synara/shared/providerInstances";
+import { isStaleSessionUpdate } from "@synara/shared/latestTurnProjection";
+import {
+  PROJECTION_TURN_PHASE_BY_STATE,
+  isTerminalProjectionTurnPhase,
+} from "../../persistence/Services/ProjectionTurns.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem, Layer, Option, Path, Stream } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -535,6 +540,62 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig;
+
+  /**
+   * One acceptance rule for a durable `thread.session-set`. The thread-shell write (the
+   * latest-turn pointer) and the session row each answer it against the one turn they already
+   * point at, so a delayed event cannot write a session the live model already moved past.
+   */
+  const acceptsLatestTurnMove = (
+    event: Extract<OrchestrationEvent, { type: "thread.session-set" }>,
+    existingRow: { readonly latestTurnId: TurnId | null },
+  ) =>
+    Effect.gen(function* () {
+      const latestTurnId = existingRow.latestTurnId;
+      const latestTurn =
+        latestTurnId === null
+          ? null
+          : Option.getOrNull(
+              yield* projectionTurnRepository.getByTurnId({
+                threadId: event.payload.threadId,
+                turnId: latestTurnId,
+              }),
+            );
+      return !isStaleSessionUpdate({
+        session: event.payload.session,
+        currentTurnId: latestTurnId,
+        currentTurnInstant:
+          latestTurn === null ? null : (latestTurn.startedAt ?? latestTurn.requestedAt),
+        currentTurnIsTerminal: isTerminalProjectionTurnPhase(
+          latestTurn === null ? "pending-start" : PROJECTION_TURN_PHASE_BY_STATE[latestTurn.state],
+        ),
+      });
+    });
+
+  const acceptsSessionRow = (event: Extract<OrchestrationEvent, { type: "thread.session-set" }>) =>
+    Effect.gen(function* () {
+      const sessionRow = yield* projectionThreadSessionRepository.getByThreadId({
+        threadId: event.payload.threadId,
+      });
+      const currentTurnId = Option.getOrNull(sessionRow)?.activeTurnId ?? null;
+      // Compare turn instants, never the session row's own clock: an optimistic
+      // server-written row and a provider runtime event do not share a clock.
+      const currentTurn =
+        currentTurnId === null
+          ? null
+          : Option.getOrNull(
+              yield* projectionTurnRepository.getByTurnId({
+                threadId: event.payload.threadId,
+                turnId: currentTurnId,
+              }),
+            );
+      return !isStaleSessionUpdate({
+        session: event.payload.session,
+        currentTurnId,
+        currentTurnInstant:
+          currentTurn === null ? null : (currentTurn.startedAt ?? currentTurn.requestedAt),
+      });
+    });
 
   const applyProjectsProjection: ProjectorDefinition["apply"] = (event, _attachmentSideEffects) => {
     switch (event.type) {
@@ -1061,6 +1122,12 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
           if (Option.isNone(existingRow)) {
             return;
           }
+          if (
+            event.type === "thread.session-set" &&
+            !(yield* acceptsLatestTurnMove(event, existingRow.value))
+          ) {
+            return;
+          }
           const nextRow = yield* withRefreshedActionablePlanSummary({
             thread: {
               ...existingRow.value,
@@ -1452,6 +1519,9 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
         }
 
         case "thread.session-set":
+          if (!(yield* acceptsSessionRow(event))) {
+            return;
+          }
           yield* projectionThreadSessionRepository.upsert({
             threadId: event.payload.threadId,
             status: event.payload.session.status,

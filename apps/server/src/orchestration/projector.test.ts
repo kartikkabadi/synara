@@ -1948,7 +1948,7 @@ describe("orchestration projector", () => {
     );
     expect(stopped.threads[0]?.session?.status).toBe("stopped");
 
-    // stopped has no edge to ready: a stale update must not rewrite the ended runtime.
+    // stopped has no edge back to idle: a stale update must not rewrite the ended runtime.
     const jumped = await Effect.runPromise(
       projectEvent(
         stopped,
@@ -1956,7 +1956,7 @@ describe("orchestration projector", () => {
           sequence: 3,
           commandId: "cmd-session-jump",
           occurredAt: "2026-02-27T00:02:00.000Z",
-          status: "ready",
+          status: "idle",
           activeTurnId: null,
           lastError: null,
           updatedAt: "2026-02-27T00:02:00.000Z",

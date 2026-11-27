@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  isStaleSessionUpdate,
   isTerminalProjectedTurn,
   resolveLatestTurnSessionDecision,
   type ProjectedLatestTurnView,
@@ -153,5 +154,58 @@ describe("latest turn session decision", () => {
         latestTurn: completedTurn,
       }),
     ).toEqual({ kind: "keep" });
+  });
+});
+
+describe("stale session update", () => {
+  it("applies an update that names the turn the projection already points at", () => {
+    expect(
+      isStaleSessionUpdate({
+        session: session("running", "turn-2"),
+        currentTurnId: "turn-2",
+        currentTurnInstant: AT,
+      }),
+    ).toBe(false);
+  });
+
+  it("refuses a delayed update for a turn the projection moved past", () => {
+    expect(
+      isStaleSessionUpdate({
+        session: session("running", "turn-1", EARLIER),
+        currentTurnId: "turn-2",
+        currentTurnInstant: AT,
+      }),
+    ).toBe(true);
+  });
+
+  it("refuses a running replay of a settled turn", () => {
+    expect(
+      isStaleSessionUpdate({
+        session: session("running", "turn-1", LATER),
+        currentTurnId: "turn-1",
+        currentTurnInstant: AT,
+        currentTurnIsTerminal: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("accepts a newer turn even when it is the first one projected", () => {
+    expect(
+      isStaleSessionUpdate({
+        session: session("running", "turn-2", LATER),
+        currentTurnId: null,
+        currentTurnInstant: null,
+      }),
+    ).toBe(false);
+  });
+
+  it("leaves updates with no active turn to the session and turn tables", () => {
+    expect(
+      isStaleSessionUpdate({
+        session: session("ready", null, EARLIER),
+        currentTurnId: "turn-2",
+        currentTurnInstant: AT,
+      }),
+    ).toBe(false);
   });
 });

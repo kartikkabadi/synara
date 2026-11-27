@@ -122,6 +122,37 @@ export function resolveLatestTurnSessionDecision(input: {
   return { kind: "settle", state: settled, completedAt: session.updatedAt };
 }
 
+/**
+ * May a `thread.session-set` update be applied at all? Each projection answers it against
+ * the turn it already points at, so a delayed runtime snapshot cannot move a thread backwards
+ * while a replay of the same events still builds the model forward:
+ *
+ *   same turn   the projection already points at this turn; a running update for a settled
+ *               turn is a replay of the start, never a reason to reopen it.
+ *   older turn  the update names a different turn and predates the instant the projection
+ *               accepted the current one: a snapshot from a runtime the thread moved past.
+ *
+ * An update with no active turn id (ready, stopped, interrupted) carries no turn to compare,
+ * so it is always applicable; the callers' session table and turn table guard that case.
+ */
+export function isStaleSessionUpdate(input: {
+  readonly session: SessionUpdateView;
+  /** The turn the projection currently points at, or null when it points at nothing yet. */
+  readonly currentTurnId?: string | null;
+  /** The instant the projection accepted that turn: its start, or the session row's time. */
+  readonly currentTurnInstant?: string | null;
+  /** The pointed-at turn has already settled. */
+  readonly currentTurnIsTerminal?: boolean;
+}): boolean {
+  const activeTurnId = input.session.activeTurnId ?? null;
+  if (activeTurnId === null) return false;
+  if (activeTurnId === (input.currentTurnId ?? null)) {
+    return input.currentTurnIsTerminal === true;
+  }
+  const currentTurnInstant = input.currentTurnInstant ?? null;
+  return currentTurnInstant !== null && input.session.updatedAt < currentTurnInstant;
+}
+
 function settledStateForSession(
   status: OrchestrationSessionStatus | string,
 ): ThreadTurnSettledState | null {
