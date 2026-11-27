@@ -5428,6 +5428,23 @@ const make = Effect.gen(function* () {
         yield* drainQueuedTurnsForSession(event.payload.threadId);
       }
     });
+    // A promoted send can resolve with a turn id while the session it was sent through is
+    // already gone: the runtime retired the session before the adapter replied. Binding the
+    // reservation to that turn id would wait for a terminal event that can never arrive, so
+    // the queue would stay blocked. Bind to the live turn instead, or release through the
+    // failed-start path.
+    const bindPromotedQueuedDispatchToLiveTurn = Effect.fnUntraced(function* (turnId: TurnId) {
+      const liveSession = yield* resolveLiveProviderSession(event.payload.threadId).pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (liveSession === undefined || liveSession.status === "closed") {
+        yield* clearPendingQueuedDispatch;
+        yield* drainQueuedTurnsForSession(event.payload.threadId);
+        return;
+      }
+      const liveTurnId = liveSession.status === "running" ? liveSession.activeTurnId : undefined;
+      yield* bindPendingQueuedDispatchToTurn(liveTurnId ?? turnId);
+    });
     // Safety net for a promoted queued dispatch that never reaches a turn. While
     // this reservation is present, `drainQueuedTurnsForThread` early-returns for
     // every thread on this provider session, and an unbound reservation also
@@ -5913,7 +5930,7 @@ const make = Effect.gen(function* () {
         });
       }
       if (startedTurn && isPendingQueuedDispatch) {
-        yield* bindPendingQueuedDispatchToTurn(startedTurn.turnId);
+        yield* bindPromotedQueuedDispatchToLiveTurn(startedTurn.turnId);
       }
       if (startedTurn && acceptedCacheReview) {
         yield* setClaudeCacheReview(event.payload.threadId, null, acceptedCacheReview.reviewId);

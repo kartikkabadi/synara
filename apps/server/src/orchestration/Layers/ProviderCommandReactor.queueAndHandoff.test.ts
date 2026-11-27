@@ -170,6 +170,52 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
+  it("releases a promoted-turn reservation when the session retired before the send replied", async () => {
+    const harness = await createHarness();
+    const liveTurnId = asTurnId("turn-running-before-retired-send");
+    for (const [messageId, text] of [
+      ["msg-retired-send-1", "promote before the runtime retires"],
+      ["msg-retired-send-2", "drain after the runtime retires"],
+    ] as const) {
+      await seedQueuedTurnBehindLiveTurn(harness, {
+        liveTurnId,
+        messageId: asMessageId(messageId),
+        text,
+      });
+    }
+    await settleLiveTurn(harness, {
+      turnId: liveTurnId,
+      eventId: "evt-complete-before-retired-send",
+    });
+
+    const promoted: {
+      release: ((value: { readonly threadId: ThreadId; readonly turnId: TurnId }) => void) | null;
+    } = { release: null };
+    harness.sendTurn.mockImplementationOnce(() =>
+      Effect.tryPromise(
+        () =>
+          new Promise<{ readonly threadId: ThreadId; readonly turnId: TurnId }>((resolve) => {
+            promoted.release = resolve;
+          }),
+      ),
+    );
+    await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+
+    // The runtime exits while the promoted send still awaits its adapter reply, so the turn
+    // id it finally reports belongs to a session that can never emit a terminal event.
+    harness.listSessions.mockReturnValue(Effect.succeed([]));
+    promoted.release?.({
+      threadId: ThreadId.makeUnsafe("thread-1"),
+      turnId: asTurnId("turn-retired-session"),
+    });
+
+    await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+    expect(harness.sendTurn.mock.calls[1]?.[0]).toMatchObject({
+      threadId: ThreadId.makeUnsafe("thread-1"),
+      input: "drain after the runtime retires",
+    });
+  });
+
   it("queues a child-thread turn while the shared parent session runs and drains it on settle", async () => {
     const harness = await createHarness();
     const now = new Date().toISOString();
