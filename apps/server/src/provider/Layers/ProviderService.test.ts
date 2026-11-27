@@ -11803,6 +11803,7 @@ function makeExitWriteGatedService(input: {
     binding: Parameters<ProviderSessionDirectoryShape["upsert"]>[0],
     delegate: () => ReturnType<ProviderSessionDirectoryShape["upsert"]>,
   ) => ReturnType<ProviderSessionDirectoryShape["upsert"]>;
+  readonly persistRuntimeEvent?: (event: ProviderRuntimeEvent) => Effect.Effect<unknown, unknown>;
 }) {
   const runtimeRepositoryLayer = ProviderSessionRuntimeRepositoryLive.pipe(
     Layer.provide(SqlitePersistenceMemory),
@@ -11834,7 +11835,15 @@ function makeExitWriteGatedService(input: {
     listProviders: () => Effect.succeed(["codex"]),
   };
   const layer = Layer.mergeAll(
-    makeProviderServiceLive().pipe(
+    makeProviderServiceLive(
+      input.persistRuntimeEvent
+        ? {
+            persistRuntimeEvent: input.persistRuntimeEvent as NonNullable<
+              NonNullable<Parameters<typeof makeProviderServiceLive>[0]>["persistRuntimeEvent"]
+            >,
+          }
+        : {},
+    ).pipe(
       Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
       Layer.provide(gatedDirectoryLayer),
       Layer.provide(ServerSettingsService.layerTest()),
@@ -12126,6 +12135,132 @@ it.effect("retires a dispatch when the exit cannot read its binding", () =>
       const after = Option.getOrThrow(yield* directory.getBinding(threadId));
       assert.deepEqual(after, rowBeforeExit);
       assert.notEqual(
+        asRuntimePayloadRecord(after.runtimePayload).activeTurnId,
+        `turn-${String(threadId)}`,
+      );
+    }).pipe(Effect.provide(providerLayer));
+  }),
+);
+
+it.effect("retires only the exited runtime's dispatch when a replacement is live", () =>
+  Effect.gen(function* () {
+    const threadId = asThreadId("dispatch-exit-runtime-scope");
+    const exitJournalParked = yield* Deferred.make<void>();
+    const releaseExitJournal = yield* Deferred.make<void>();
+    const exitReadEntered = yield* Deferred.make<void>();
+    const failExitRead = yield* Deferred.make<void>();
+    let failExitReadsArmed = false;
+    let exitGateConsumed = false;
+
+    // Runtime A's exit is parked in its journal write, before the handler's
+    // binding lock. Its own binding read then fails under that lock.
+    const { codex, layer: providerLayer } = makeExitWriteGatedService({
+      persistRuntimeEvent: (event) =>
+        event.type === "session.exited" && String(event.threadId) === String(threadId)
+          ? Deferred.succeed(exitJournalParked, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseExitJournal)),
+              Effect.asVoid,
+            )
+          : Effect.void,
+      getBinding: (target, delegate) => {
+        if (!failExitReadsArmed || target !== threadId) return delegate();
+        if (exitGateConsumed) return delegate();
+        exitGateConsumed = true;
+        return Deferred.succeed(exitReadEntered, undefined).pipe(
+          Effect.andThen(Deferred.await(failExitRead)),
+          Effect.andThen(
+            Effect.fail(
+              new ProviderSessionDirectoryPersistenceError({
+                operation: "ProviderSessionDirectory.getBinding",
+                detail: "injected exit read failure",
+              }),
+            ),
+          ),
+        );
+      },
+    });
+
+    yield* Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      const startInput = {
+        threadId,
+        provider: "codex" as const,
+        runtimeMode: "full-access" as const,
+      };
+      yield* provider.startSession(threadId, startInput);
+      yield* codex.waitForRuntimeSubscribers();
+      const runtimeA = Option.getOrThrow(yield* directory.getBinding(threadId));
+
+      const reply = codex.sendTurn.getMockImplementation();
+      assert.ok(reply);
+
+      // Dispatch A is in flight on runtime A.
+      const aInFlight = yield* Deferred.make<void>();
+      const releaseA = yield* Deferred.make<void>();
+      codex.sendTurn.mockImplementationOnce((input) =>
+        Deferred.succeed(aInFlight, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseA)),
+          Effect.andThen(reply(input)),
+        ),
+      );
+      const sendA = yield* provider
+        .sendTurn({ threadId, input: "a" })
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(aInFlight);
+
+      // Runtime A's exit is admitted for runtime A and parks in its journal write.
+      codex.emit({
+        type: "session.exited",
+        eventId: asEventId("dispatch-exit-runtime-scope-event"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: runtimeA.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { exitKind: "graceful" },
+      });
+      yield* Deferred.await(exitJournalParked);
+
+      // Runtime B replaces A and starts its own send while A's exit is parked.
+      yield* provider.startSession(threadId, startInput);
+      const runtimeB = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.notEqual(runtimeB.lifecycleGeneration, runtimeA.lifecycleGeneration);
+
+      const bInFlight = yield* Deferred.make<void>();
+      const releaseB = yield* Deferred.make<void>();
+      codex.sendTurn.mockImplementationOnce((input) =>
+        Deferred.succeed(bInFlight, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseB)),
+          Effect.andThen(reply(input)),
+        ),
+      );
+      const sendB = yield* provider
+        .sendTurn({ threadId, input: "b" })
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(bInFlight);
+
+      // Only the exit handler reads the binding from here: B waits on its adapter.
+      failExitReadsArmed = true;
+      yield* Deferred.succeed(releaseExitJournal, undefined);
+      yield* Deferred.await(exitReadEntered);
+      yield* Deferred.succeed(failExitRead, undefined);
+
+      // A's dispatch belongs to the runtime that exited, so it is retired.
+      yield* Deferred.succeed(releaseA, undefined);
+      const aOutcome = yield* Fiber.join(sendA);
+      assert.equal(aOutcome._tag, "Failure");
+      if (aOutcome._tag === "Failure") {
+        assert.equal(aOutcome.failure._tag, "ProviderTurnRetiredError");
+      }
+
+      // B's dispatch never lost its own runtime, so its send still succeeds.
+      yield* Deferred.succeed(releaseB, undefined);
+      const bOutcome = yield* Fiber.join(sendB);
+      assert.equal(bOutcome._tag, "Success");
+
+      const after = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.equal(after.lifecycleGeneration, runtimeB.lifecycleGeneration);
+      assert.equal(
         asRuntimePayloadRecord(after.runtimePayload).activeTurnId,
         `turn-${String(threadId)}`,
       );

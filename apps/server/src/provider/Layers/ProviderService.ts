@@ -1832,10 +1832,13 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       nextGeneration: number;
       latestGeneration: number;
       ownerGeneration: number;
-      // Highest generation invalidated by a session exit. A dispatch from
-      // before the exit can return late; its result must never re-enter the
-      // retained set where a newer failure could promote it.
-      exitGenerationFloor: number;
+      // Generations a session exit retired. A retired dispatch can still return
+      // from its adapter, but it can no longer own the binding.
+      readonly retiredGenerations: Set<number>;
+      // The runtime generation each dispatch routed to. An exit retires only the
+      // dispatches that lost their own runtime, so a replacement runtime's live
+      // send survives the retired runtime's late exit.
+      readonly dispatchLifecycleGenerations: Map<number, string>;
       readonly inFlightGenerations: Set<number>;
       readonly outstandingTurnIds: Set<string>;
       readonly successfulResults: Map<number, StartedTurnPersistenceInput>;
@@ -1852,7 +1855,8 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           nextGeneration: 0,
           latestGeneration: 0,
           ownerGeneration: 0,
-          exitGenerationFloor: 0,
+          retiredGenerations: new Set(),
+          dispatchLifecycleGenerations: new Map(),
           inFlightGenerations: new Set(),
           outstandingTurnIds: new Set(),
           successfulResults: new Map(),
@@ -1887,9 +1891,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     };
     const rememberSuccessfulTurnDispatch = (input: StartedTurnPersistenceInput): boolean => {
       const state = getDispatchState(input.threadId);
-      if (input.generation < state.exitGenerationFloor) {
-        // The session exited while this dispatch was in flight. The adapter
-        // may still answer, but that turn can no longer own the binding.
+      if (state.retiredGenerations.has(input.generation)) {
+        // The runtime this dispatch routed to exited while it was in flight. The
+        // adapter may still answer, but that turn can no longer own the binding.
         state.settlements.get(input.generation)?.discard();
         state.settlements.delete(input.generation);
         return false;
@@ -1907,33 +1911,74 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         turnId: input.turnId,
       });
     /**
-     * Cut every dispatch loose from a binding whose session just exited.
+     * Record which runtime generation a dispatch routed to.
+     *
+     * A session exit can only retire the dispatches of the runtime that exited.
+     * Without this, a replacement runtime's live send would be retired by the
+     * previous runtime's late exit, which used to own the whole thread.
+     */
+    const recordDispatchLifecycleGeneration = (
+      threadId: ThreadId,
+      generation: number,
+      lifecycleGeneration: string | undefined,
+    ): void => {
+      if (lifecycleGeneration === undefined) return;
+      getDispatchState(threadId).dispatchLifecycleGenerations.set(generation, lifecycleGeneration);
+    };
+
+    /**
+     * Cut the exited runtime's dispatches loose from the binding.
      *
      * Called under the binding lock as soon as the exit event is accepted, and
-     * before the fallible binding write. The floor must not depend on that write:
-     * if it fails, a dispatch that was already in flight would otherwise come
-     * back, pass its lock check and persist a running turn for a runtime that no
-     * longer exists.
+     * before the fallible binding write or read completes: retirement must not
+     * depend on either, or a dispatch that was already in flight would come back,
+     * pass its lock check and persist a running turn for a runtime that no longer
+     * exists.
+     *
+     * When the exit names its runtime generation, only dispatches that routed to
+     * that runtime are retired. A dispatch that has not routed yet has no runtime
+     * to lose, and a dispatch on a replacement runtime is still live. An exit
+     * without a generation retires everything the thread is currently running.
      */
-    const invalidateTurnDispatchesForExit = (threadId: ThreadId): void => {
+    const invalidateTurnDispatchesForExit = (
+      threadId: ThreadId,
+      lifecycleGeneration?: string,
+    ): void => {
       const dispatchState = dispatchStateByThread.get(threadId);
       if (dispatchState) {
-        // Invalidate adapter calls that were already in flight when the session
-        // exited, then retain only the generations needed for their eventual
-        // settlement/cleanup.
-        dispatchState.latestGeneration = dispatchState.nextGeneration + 1;
-        dispatchState.nextGeneration = dispatchState.latestGeneration;
-        dispatchState.exitGenerationFloor = dispatchState.latestGeneration;
-        dispatchState.outstandingTurnIds.clear();
-        // A retained result cannot be written after the session exited, so
-        // settle each discarded generation before clearing it.
-        for (const generation of dispatchState.successfulResults.keys()) {
+        const retired = new Set<number>();
+        for (const generation of dispatchState.inFlightGenerations) {
+          if (
+            lifecycleGeneration === undefined ||
+            dispatchState.dispatchLifecycleGenerations.get(generation) === lifecycleGeneration
+          ) {
+            retired.add(generation);
+          }
+        }
+        for (const [generation, result] of dispatchState.successfulResults) {
+          if (
+            lifecycleGeneration === undefined ||
+            dispatchState.dispatchLifecycleGenerations.get(generation) === lifecycleGeneration
+          ) {
+            retired.add(generation);
+            dispatchState.outstandingTurnIds.delete(result.turnId);
+          }
+        }
+        for (const generation of retired) {
+          dispatchState.retiredGenerations.add(generation);
           dispatchState.settlements.get(generation)?.discard();
           dispatchState.settlements.delete(generation);
+          dispatchState.successfulResults.delete(generation);
         }
-        dispatchState.successfulResults.clear();
+        if (lifecycleGeneration === undefined) {
+          // Nothing on this thread has a runtime left: no pending result may be
+          // promoted into the row once the exit has been accepted.
+          dispatchState.latestGeneration = dispatchState.nextGeneration + 1;
+          dispatchState.nextGeneration = dispatchState.latestGeneration;
+          dispatchState.outstandingTurnIds.clear();
+          recentlyCompletedTurnsByThread.delete(threadId);
+        }
       }
-      recentlyCompletedTurnsByThread.delete(threadId);
       cleanupDispatchState(threadId);
     };
     const hasAmbiguousTerminalTurn = (threadId: ThreadId): boolean => {
@@ -1983,12 +2028,12 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         input.threadId,
         Effect.gen(function* () {
           const state = getDispatchState(input.threadId);
-          if (state.exitGenerationFloor > input.generation) {
-            // The session exited after the pre-lock retirement check but before
-            // this dispatch acquired the binding lock. The exit handler takes
-            // the same lock before advancing the floor, so reading it here is
-            // the only point where the two orders cannot interleave: the turn
-            // has lost its runtime and the row must not claim it.
+          if (state.retiredGenerations.has(input.generation)) {
+            // The exit retired this dispatch after the pre-lock check but before
+            // it acquired the binding lock. The exit retires under that same
+            // lock, so reading the set here is the only point where the two
+            // orders cannot interleave: the turn has lost its runtime and the
+            // row must not claim it.
             state.settlements.get(input.generation)?.discard();
             state.settlements.delete(input.generation);
             state.successfulResults.delete(input.generation);
@@ -2120,6 +2165,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         const candidate = yield* Effect.sync(() => {
           const state = getDispatchState(threadId);
           state.inFlightGenerations.delete(generation);
+          state.dispatchLifecycleGenerations.delete(generation);
           const settlement = state.settlements.get(generation);
           // A dispatch that ends without a retained result never started a turn;
           // it settles as rolled back so nothing can select it later.
@@ -2219,10 +2265,10 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             if (Exit.isFailure(exitedBinding)) {
               if (event.type === "session.exited") {
                 // The exit is authoritative even when its own row cannot be
-                // read. With the binding unreadable no dispatch on this thread
-                // could persist either, so retiring them costs no row and keeps
-                // a late reply from reviving a turn whose runtime is gone.
-                invalidateTurnDispatchesForExit(event.threadId);
+                // read, so retirement cannot wait for the read. Only the
+                // runtime the exit names is retired: a dispatch on a replacement
+                // runtime never lost its own session.
+                invalidateTurnDispatchesForExit(event.threadId, event.lifecycleGeneration);
               }
               return yield* Effect.failCause(exitedBinding.cause);
             }
@@ -2325,10 +2371,10 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             const preserveShutdownStop =
               shutdownStartedAt !== undefined && eventStatus === "running";
 
-            // A confirmed exit retires every in-flight dispatch before the
+            // A confirmed exit retires its runtime's dispatches before the
             // fallible write below, so a failed write cannot resurrect one.
             if (event.type === "session.exited") {
-              invalidateTurnDispatchesForExit(event.threadId);
+              invalidateTurnDispatchesForExit(event.threadId, event.lifecycleGeneration);
             }
 
             yield* directory.upsert({
@@ -4373,6 +4419,11 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               operation: "ProviderService.sendTurn",
               allowRecovery: true,
             });
+            recordDispatchLifecycleGeneration(
+              input.threadId,
+              generation,
+              routed.lifecycleGeneration,
+            );
             const routeValidationError = validateModelSelectionMatchesRoute({
               operation: "ProviderService.sendTurn",
               modelSelection: input.modelSelection,
@@ -4457,6 +4508,11 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               operation: "ProviderService.steerTurn",
               allowRecovery: options?.expectedTurnId === undefined,
             });
+            recordDispatchLifecycleGeneration(
+              input.threadId,
+              generation,
+              routed.lifecycleGeneration,
+            );
             if (
               !routed.adapter.steerTurn ||
               routed.adapter.capabilities.supportsTurnSteering !== true
@@ -4526,6 +4582,11 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               operation: "ProviderService.startReview",
               allowRecovery: true,
             });
+            recordDispatchLifecycleGeneration(
+              input.threadId,
+              generation,
+              routed.lifecycleGeneration,
+            );
             if (!routed.adapter.startReview) {
               return yield* toValidationError(
                 "ProviderService.startReview",
@@ -5751,6 +5812,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             operation: "ProviderService.startClaudeCompaction",
             allowRecovery: true,
           });
+          recordDispatchLifecycleGeneration(input.threadId, generation, routed.lifecycleGeneration);
           if (!routed.adapter.startClaudeCompaction) {
             return yield* toValidationError(
               "ProviderService.startClaudeCompaction",
