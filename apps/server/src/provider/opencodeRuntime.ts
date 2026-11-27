@@ -1497,6 +1497,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       pooledServerMutex.withPermit(
         Effect.gen(function* () {
           for (const pooledServer of Array.from(pooledServers.values())) {
+            // A live caller scope still owns this server; its own release will
+            // close it. Killing it here would break an in-flight client.
+            if (pooledServer.refCount > 0) continue;
             yield* closePooledServer(pooledServer);
           }
         }),
