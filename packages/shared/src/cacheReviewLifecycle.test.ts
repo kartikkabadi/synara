@@ -2,6 +2,7 @@ import { PendingClaudeCacheReview } from "@synara/contracts";
 import { describe, expect, it } from "vitest";
 
 import {
+  type ClaudeCacheReviewState,
   CLAUDE_CACHE_REVIEW_EDGES,
   CLAUDE_CACHE_REVIEW_EVENTS,
   CLAUDE_CACHE_REVIEW_STATUSES,
@@ -15,7 +16,9 @@ import {
   type ClaudeCacheReviewStatus,
 } from "./cacheReviewLifecycle";
 
-const LEGAL: ReadonlyArray<readonly [ClaudeCacheReviewStatus, ClaudeCacheReviewEvent, string]> = [
+const LEGAL: ReadonlyArray<
+  readonly [ClaudeCacheReviewStatus, ClaudeCacheReviewEvent, ClaudeCacheReviewState]
+> = [
   ["pending", "respond", "responding"],
   ["failed", "respond", "responding"],
   ["responding", "context-changed", "pending"],
@@ -52,8 +55,12 @@ describe("claude cache review machine", () => {
 
   it("rejects every illegal edge in the matrix", () => {
     const legal = new Set(CLAUDE_CACHE_REVIEW_EDGES.map((edge) => `${edge.from}:${edge.to}`));
+    const targets: ReadonlyArray<ClaudeCacheReviewState> = [
+      ...CLAUDE_CACHE_REVIEW_STATUSES,
+      "none",
+    ];
     for (const from of CLAUDE_CACHE_REVIEW_STATUSES) {
-      for (const to of [...CLAUDE_CACHE_REVIEW_STATUSES, "none"]) {
+      for (const to of targets) {
         expect(canTransitionClaudeCacheReview(from, to), `${from} -> ${to}`).toBe(
           legal.has(`${from}:${to}`),
         );
