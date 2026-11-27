@@ -39,6 +39,10 @@ import {
 } from "../../terminal-links";
 import { addWsTransportStateListener } from "../../wsTransportEvents";
 import {
+  assertTerminalRuntimeTransition,
+  terminalRuntimeTransitionIsNoop,
+} from "./terminalRuntimeMachine";
+import {
   getTerminalBoldFontWeight,
   getTerminalFontFamily,
   getTerminalFontSizePx,
@@ -106,7 +110,8 @@ function setRuntimeStatus(
   entry: TerminalRuntimeEntry,
   status: TerminalRuntimeEntry["runtimeStatus"],
 ) {
-  if (entry.runtimeStatus === status) return;
+  if (terminalRuntimeTransitionIsNoop(entry.runtimeStatus, status)) return;
+  assertTerminalRuntimeTransition(entry.runtimeStatus, status);
   entry.runtimeStatus = status;
   entry.callbacks.onTerminalRuntimeStatusChange?.(entry.terminalId, status);
 }

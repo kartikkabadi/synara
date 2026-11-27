@@ -199,6 +199,42 @@ describe("TerminalManager", () => {
     }
   });
 
+  it("moves the session through starting, running and exited", async () => {
+    const { manager, ptyAdapter } = makeManager();
+    const events: TerminalEvent[] = [];
+    manager.on("event", (event) => events.push(event));
+    const opened = await manager.open(openInput());
+    expect(opened.status).toBe("running");
+
+    const restarted = await manager.restart(restartInput());
+    expect(restarted.status).toBe("running");
+    expect(ptyAdapter.spawnInputs).toHaveLength(2);
+
+    const process = ptyAdapter.processes[1];
+    expect(process).toBeDefined();
+    process?.emitExit({ exitCode: 0, signal: 0 });
+    await waitFor(() => events.some((event) => event.type === "exited"));
+    const exited = events.at(-1);
+    expect(exited?.type).toBe("exited");
+
+    // A close after the process already ended settles as exited, not a crash.
+    await expect(manager.close({ threadId: "thread-1" })).resolves.toBeUndefined();
+    expect(ptyAdapter.spawnInputs).toHaveLength(2);
+
+    manager.dispose();
+  });
+
+  it("starts one PTY for concurrent opens of the same terminal", async () => {
+    const { manager, ptyAdapter } = makeManager();
+    const [first, second] = await Promise.all([
+      manager.open(openInput()),
+      manager.open(openInput()),
+    ]);
+    expect([first.status, second.status]).toEqual(["running", "running"]);
+    expect(ptyAdapter.spawnInputs).toHaveLength(1);
+    manager.dispose();
+  });
+
   it("prefers PowerShell for new Windows terminals before cmd.exe fallbacks", () => {
     const candidates = __terminalManagerShellTesting.resolveShellCandidates(
       () => __terminalManagerShellTesting.windowsDefaultTerminalShell,

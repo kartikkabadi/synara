@@ -32,6 +32,7 @@ import { Effect, Encoding, Layer, Schema } from "effect";
 
 import { createLogger } from "../../logger";
 import { PtyAdapter, PtyAdapterShape, type PtyExitEvent, type PtyProcess } from "../Services/PTY";
+import { transitionTerminalSession } from "../terminalSessionMachine.ts";
 import { ServerConfig } from "../../config";
 import { ServerSettingsService } from "../../serverSettings";
 import {
@@ -1371,7 +1372,7 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
   ): Promise<void> {
     this.stopProcess(session);
 
-    session.status = "starting";
+    transitionTerminalSession(session, "starting");
     session.cwd = input.cwd;
     session.cols = input.cols;
     session.rows = input.rows;
@@ -1472,7 +1473,7 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
 
       session.process = ptyProcess;
       session.pid = ptyProcess.pid;
-      session.status = "running";
+      transitionTerminalSession(session, "running");
       session.updatedAt = new Date().toISOString();
       this.ensureModeReplayTracker(session);
       session.unsubscribeData = ptyProcess.onData((data) => {
@@ -1496,7 +1497,7 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
       if (ptyProcess) {
         this.killProcessWithEscalation(ptyProcess, session.threadId, session.terminalId);
       }
-      session.status = "error";
+      transitionTerminalSession(session, "error");
       session.pid = null;
       session.process = null;
       session.hasRunningSubprocess = false;
@@ -1788,7 +1789,7 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
     session.lastOutputSignature = null;
     this.resetOutputBackpressure(session);
     this.resetModeReplayTracker(session);
-    session.status = "exited";
+    transitionTerminalSession(session, "exited");
     session.pendingHistoryControlSequence = "";
     session.exitCode = Number.isInteger(event.exitCode) ? event.exitCode : null;
     session.exitSignal = Number.isInteger(event.signal) ? event.signal : null;
@@ -1824,7 +1825,7 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
     session.lastOutputSignature = null;
     this.resetOutputBackpressure(session);
     this.resetModeReplayTracker(session);
-    session.status = "exited";
+    transitionTerminalSession(session, "exited");
     session.pendingHistoryControlSequence = "";
     session.updatedAt = new Date().toISOString();
     this.killProcessWithEscalation(process, session.threadId, session.terminalId);
