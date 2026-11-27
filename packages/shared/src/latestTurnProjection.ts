@@ -112,18 +112,6 @@ export function decideSessionSet(input: {
   const currentTurnStartedAt =
     latestTurn === null ? null : (latestTurn.startedAt ?? latestTurn.requestedAt);
 
-  // Projectors for one event run in declaration order, so a later one sees the session row
-  // this same update just wrote. That row is proof the update was already accepted, and the
-  // turn decision it carried must not be recomputed against the row it replaced.
-  if (
-    currentSession !== null &&
-    currentSession.updatedAt === session.updatedAt &&
-    (currentSession.activeTurnId ?? null) === activeTurnId &&
-    sameRuntimeOwner(session, currentSession)
-  ) {
-    return { kind: "keep" };
-  }
-
   const settled = settledStateForSession(session.status);
   if (settled !== null) {
     if (latestTurn === null || latestTurn.state !== "running") return { kind: "keep" };
@@ -188,24 +176,6 @@ function sameRuntimeOwner(left: SessionOwnership, right: SessionOwnership): bool
   // An unknown owner cannot prove a runtime change, so the turn comparison stands.
   if (leftProvider === null || rightProvider === null) return true;
   return leftProvider === rightProvider;
-}
-
-/**
- * May this `thread.session-set` be written to a projection at all? The writers ask only for
- * this boolean; the live model and the browser store take the full `decideSessionSet` so the
- * turn move and the acceptance come from the same place.
- */
-export function isStaleSessionUpdate(input: {
-  readonly session: SessionUpdateView & SessionOwnership;
-  readonly latestTurn?: ProjectedLatestTurnView | null;
-  readonly currentSession?:
-    | (SessionOwnership & {
-        readonly activeTurnId?: string | null;
-        readonly updatedAt: string;
-      })
-    | null;
-}): boolean {
-  return decideSessionSet(input).kind === "refuse";
 }
 
 function settledStateForSession(

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   decideSessionSet,
-  isStaleSessionUpdate,
   isTerminalProjectedTurn,
   type ProjectedLatestTurnView,
 } from "./latestTurnProjection";
@@ -151,71 +150,7 @@ describe("session set decision", () => {
   });
 });
 
-describe("stale session update", () => {
-  it("refuses a delayed older turn the projection already moved past", () => {
-    expect(
-      isStaleSessionUpdate({
-        session: session("running", "turn-0", EARLIER),
-        latestTurn: turn("turn-2", "running"),
-      }),
-    ).toBe(true);
-  });
-
-  it("refuses a running replay of a settled turn", () => {
-    expect(
-      isStaleSessionUpdate({
-        session: session("running", "turn-1", LATER),
-        latestTurn: completedTurn,
-      }),
-    ).toBe(true);
-  });
-
-  it("refuses an id-less settle that predates the running turn", () => {
-    expect(
-      isStaleSessionUpdate({
-        session: session("ready", null, EARLIER),
-        latestTurn: turn("turn-2", "running"),
-      }),
-    ).toBe(true);
-  });
-
-  it("applies an id-less settle at or after the running turn", () => {
-    expect(
-      isStaleSessionUpdate({
-        session: session("ready", null, LATER),
-        latestTurn: turn("turn-2", "running"),
-      }),
-    ).toBe(false);
-  });
-
-  it("applies an id-less error whatever its ordering", () => {
-    expect(
-      isStaleSessionUpdate({
-        session: session("error", null, EARLIER),
-        latestTurn: turn("turn-2", "running"),
-      }),
-    ).toBe(false);
-  });
-
-  it("applies the first turn of another runtime", () => {
-    expect(
-      isStaleSessionUpdate({
-        session: { ...session("running", "turn-9", EARLIER), providerName: "claudeAgent" },
-        latestTurn: turn("turn-1", "running"),
-        currentSession: { providerName: "codex", activeTurnId: null, updatedAt: LATER },
-      }),
-    ).toBe(false);
-  });
-
-  it("leaves an id-less update alone when no turn is running", () => {
-    expect(
-      isStaleSessionUpdate({
-        session: session("ready", null, EARLIER),
-        latestTurn: completedTurn,
-      }),
-    ).toBe(false);
-  });
-
+describe("turn table partitions", () => {
   it("names the terminal partition of the turn table", () => {
     expect(isTerminalProjectedTurn(completedTurn)).toBe(true);
     expect(isTerminalProjectedTurn({ ...runningTurn, completedAt: LATER })).toBe(false);

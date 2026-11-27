@@ -26,7 +26,7 @@ import {
   isPendingInteractionAwaitingResponse,
 } from "@synara/shared/pendingInteractions";
 import { resolveModelSelectionInstanceId } from "@synara/shared/providerInstances";
-import { isStaleSessionUpdate } from "@synara/shared/latestTurnProjection";
+import { decideSessionSet, type SessionSetDecision } from "@synara/shared/latestTurnProjection";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem, Layer, Option, Path, Stream } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -543,7 +543,21 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
    * cleared the session's active turn id) and the runtime that owns the session row. The
    * thread-shell, session-row and turn-row writes all ask this before writing.
    */
-  const acceptsSessionSet = (event: Extract<OrchestrationEvent, { type: "thread.session-set" }>) =>
+  /**
+   * The one decision for a `thread.session-set`, computed from the state before the first
+   * projector writes for that event and then given to every writer. Projectors run in
+   * declaration order, so a later one would otherwise judge the update against the session
+   * row an earlier one just wrote, and a status change in the same millisecond would be
+   * mistaken for a replay.
+   */
+  let sessionSetDecision: {
+    readonly sequence: number;
+    readonly decision: SessionSetDecision;
+  } | null = null;
+
+  const computeSessionSetDecision = (
+    event: Extract<OrchestrationEvent, { type: "thread.session-set" }>,
+  ) =>
     Effect.gen(function* () {
       const [threadRow, sessionRow] = yield* Effect.all([
         projectionThreadRepository.getById({ threadId: event.payload.threadId }),
@@ -559,11 +573,33 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
                 turnId: latestTurnId,
               }),
             );
-      return !isStaleSessionUpdate({
+      return decideSessionSet({
         session: event.payload.session,
         latestTurn,
         currentSession: Option.getOrNull(sessionRow),
       });
+    });
+
+  /** Decide once per event, before any of its writers run. */
+  const primeSessionSetDecision = (event: OrchestrationEvent) =>
+    event.type !== "thread.session-set" || sessionSetDecision?.sequence === event.sequence
+      ? Effect.void
+      : computeSessionSetDecision(event).pipe(
+          Effect.tap((decision) =>
+            Effect.sync(() => {
+              sessionSetDecision = { sequence: event.sequence, decision };
+            }),
+          ),
+          Effect.asVoid,
+        );
+
+  const acceptsSessionSet = (event: Extract<OrchestrationEvent, { type: "thread.session-set" }>) =>
+    Effect.gen(function* () {
+      const decision =
+        sessionSetDecision?.sequence === event.sequence
+          ? sessionSetDecision.decision
+          : yield* computeSessionSetDecision(event);
+      return decision.kind !== "refuse";
     });
 
   const applyProjectsProjection: ProjectorDefinition["apply"] = (event, _attachmentSideEffects) => {
@@ -2252,6 +2288,7 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
         prunedThreadRelativePaths: new Map<string, Set<string>>(),
       };
 
+      yield* primeSessionSetDecision(event);
       yield* Effect.forEach(selectedProjectors, (projector) =>
         projector.apply(event, attachmentSideEffects),
       );
@@ -2603,6 +2640,7 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
       for (const event of events) {
         yield* sql.withTransaction(
           Effect.gen(function* () {
+            yield* primeSessionSetDecision(event);
             for (const [index, projector] of group.entries()) {
               if (event.sequence <= (cursors[index] ?? 0)) continue;
               if (projector.shouldApply?.(event) ?? true) {

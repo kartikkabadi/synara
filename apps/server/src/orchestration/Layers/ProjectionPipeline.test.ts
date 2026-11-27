@@ -502,6 +502,76 @@ it.layer(
     }),
   );
 
+  it.effect("records a same-millisecond error in both the live turn and the turn row", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.makeUnsafe("thread-same-ms-error");
+      const createdAt = "2026-10-15T00:00:00.000Z";
+      const turnId = TurnId.makeUnsafe("turn-same-ms-error");
+      const at = "2026-10-15T00:01:00.000Z";
+      let readModel = createEmptyReadModel(createdAt);
+      const append = makeScenarioAppender(
+        (event) =>
+          Effect.gen(function* () {
+            const savedEvent = yield* eventStore.append(event);
+            readModel = yield* projectEvent(readModel, savedEvent).pipe(Effect.orDie);
+            yield* projectionPipeline.projectEvent(savedEvent);
+          }),
+        "same-ms-error",
+      );
+      yield* append({
+        type: "thread.created",
+        ...threadCreated(
+          threadId,
+          ProjectId.makeUnsafe("project-same-ms-error"),
+          "Same millisecond error",
+          { provider: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+      const sessionSet = (
+        status: OrchestrationSession["status"],
+        activeTurnId: TurnId | null,
+        lastError: string | null,
+      ) =>
+        append({
+          type: "thread.session-set",
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: at,
+          payload: {
+            threadId,
+            session: codexSession(threadId, status, activeTurnId, at, lastError),
+          },
+        });
+
+      yield* sessionSet("running", turnId, null);
+      // The provider fails the turn in the same millisecond it started: same instant, same
+      // provider, same turn id, different status.
+      yield* sessionSet("error", turnId, "provider crashed");
+
+      const liveThread = readModel.threads.find((thread) => thread.id === threadId)!;
+      assert.equal(liveThread.latestTurn?.turnId, turnId);
+      assert.equal(liveThread.latestTurn?.state, "error");
+      assert.equal(liveThread.session?.status, "error");
+
+      const turnRows = yield* sql<{ readonly turnId: string; readonly state: string }>`
+        SELECT turn_id AS "turnId", state
+        FROM projection_turns
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(turnRows, [{ turnId, state: "error" }]);
+
+      const snapshot = yield* snapshotQuery.getSnapshot();
+      const reloaded = snapshot.threads.find((thread) => thread.id === threadId)!;
+      assert.equal(reloaded.latestTurn?.state, "error");
+      assert.equal(reloaded.session?.status, "error");
+    }),
+  );
+
   it.effect("does not revive a pending turn start when an interrupted rebuild replays", () =>
     Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;
