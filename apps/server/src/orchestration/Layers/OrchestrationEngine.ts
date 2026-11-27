@@ -39,6 +39,14 @@ import {
 } from "../../persistence/Services/OrchestrationCommandReceipts.ts";
 import { ManagedAttachmentRepository } from "../../persistence/Services/ManagedAttachments.ts";
 import { ManagedAttachmentRepositoryLive } from "../../persistence/Layers/ManagedAttachments.ts";
+import {
+  canTransitionOrchestrationCommandExecution,
+  canTransitionOrchestrationEnginePhase,
+  isAbandonedOrchestrationCommand,
+  isAcceptingOrchestrationCommands,
+  type OrchestrationCommandExecutionState,
+  type OrchestrationEnginePhase,
+} from "../orchestrationEngineLifecycle.ts";
 import { ProjectionThreadMessageRepository } from "../../persistence/Services/ProjectionThreadMessages.ts";
 import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import { orchestrationMessageFromStoredMessage } from "../../persistence/projectionThreadMessageRow.ts";
@@ -98,9 +106,7 @@ const PROJECTION_RECOVERY_RETRY_DELAYS_MS = [100, 500, 2_000, 10_000, 30_000] as
 const PROJECTION_REPAIR_COOLDOWN_MS = 120_000;
 const REQUIRED_REPAIR_PROJECTORS = Object.values(ORCHESTRATION_PROJECTOR_NAMES);
 
-type CommandExecutionState = "queued" | "in-flight" | "abandoned";
 type DispatchTimeoutDecision = { kind: "abandon" } | { kind: "wait" };
-type OrchestrationEnginePhase = "running" | "quiescing" | "draining" | "stopped";
 
 // Finalization claims server-staged snapshots at the same transaction boundary as its message.
 function commandAttachmentClaim(command: OrchestrationCommand): {
@@ -134,7 +140,7 @@ interface CommandEnvelope {
   settleOnly: boolean;
   attachmentPrincipal: ManagedAttachmentPrincipal;
   result: Deferred.Deferred<{ sequence: number }, OrchestrationDispatchError>;
-  executionState: Ref.Ref<CommandExecutionState>;
+  executionState: Ref.Ref<OrchestrationCommandExecutionState>;
   deadlineAtMs: number;
 }
 
@@ -950,12 +956,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     );
 
     const runCommand = Effect.gen(function* () {
-      const shouldSkip = yield* Ref.modify(envelope.executionState, (state) => {
-        if (state === "abandoned") {
-          return [true, state] as const;
-        }
-        return [false, "in-flight"] as const;
-      });
+      const shouldSkip = yield* Ref.modify(envelope.executionState, (state) =>
+        isAbandonedOrchestrationCommand(state)
+          ? ([true, state] as const)
+          : ([false, "in-flight"] as const),
+      );
       if (shouldSkip) {
         return;
       }
@@ -1699,7 +1704,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const quiesce: OrchestrationEngineShape["quiesce"] = Ref.update(
     engineAdmissionState,
     (current): EngineAdmissionState =>
-      current.phase === "running"
+      canTransitionOrchestrationEnginePhase(current.phase, "quiescing")
         ? {
             ...current,
             phase: "quiescing",
@@ -1711,22 +1716,25 @@ const makeOrchestrationEngine = Effect.gen(function* () {
     Ref.update(
       engineAdmissionState,
       (current): EngineAdmissionState =>
-        current.phase === "stopped"
-          ? current
-          : {
+        canTransitionOrchestrationEnginePhase(current.phase, "draining")
+          ? {
               ...current,
               phase: "draining",
-            },
+            }
+          : current,
     ).pipe(
       Effect.andThen(worker.stop),
       Effect.andThen(drain),
       Effect.andThen(
         Ref.update(
           engineAdmissionState,
-          (current): EngineAdmissionState => ({
-            ...current,
-            phase: "stopped",
-          }),
+          (current): EngineAdmissionState =>
+            canTransitionOrchestrationEnginePhase(current.phase, "stopped")
+              ? {
+                  ...current,
+                  phase: "stopped",
+                }
+              : current,
         ),
       ),
     ),
@@ -1814,7 +1822,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
   const dispatch: OrchestrationEngineShape["dispatch"] = (command, context) =>
     Effect.gen(function* () {
       const result = yield* Deferred.make<{ sequence: number }, OrchestrationDispatchError>();
-      const executionState = yield* Ref.make<CommandExecutionState>("queued");
+      const executionState = yield* Ref.make<OrchestrationCommandExecutionState>("queued");
       const envelope: CommandEnvelope = {
         command,
         settleOnly: context?.settleOnly === true,
@@ -1829,8 +1837,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           engineAdmissionState,
           (current): readonly [OrchestrationCommandAdmissionDecision, EngineAdmissionState] => {
             if (
-              current.phase === "draining" ||
-              current.phase === "stopped" ||
+              !isAcceptingOrchestrationCommands(current.phase) ||
               (current.phase === "quiescing" &&
                 !envelope.settleOnly &&
                 !isQuiescingCommandAdmissible(command.type))
@@ -1891,8 +1898,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             onNone: () =>
               Ref.modify(
                 executionState,
-                (state): readonly [DispatchTimeoutDecision, CommandExecutionState] =>
-                  state === "queued"
+                (
+                  state,
+                ): readonly [DispatchTimeoutDecision, OrchestrationCommandExecutionState] =>
+                  canTransitionOrchestrationCommandExecution(state, "abandoned")
                     ? [{ kind: "abandon" }, "abandoned"]
                     : [{ kind: "wait" }, state],
               ).pipe(
