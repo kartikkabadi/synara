@@ -2071,9 +2071,9 @@ describe("checkpoint revert guard retention", () => {
 
     const thread = flooded.threads[0]!;
     expect(thread.activities).toHaveLength(500);
-    expect(thread.activities.some((activity) => activity.kind === "checkpoint.revert.started")).toBe(
-      true,
-    );
+    expect(
+      thread.activities.some((activity) => activity.kind === "checkpoint.revert.started"),
+    ).toBe(true);
     expect(resolveCheckpointRevertState(thread.activities)).toBe("started");
     expect(threadHasCheckpointRevertInProgress(thread)).toBe(true);
 
