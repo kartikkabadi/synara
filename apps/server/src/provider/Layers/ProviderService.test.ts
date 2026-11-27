@@ -12268,6 +12268,88 @@ it.effect("retires only the exited runtime's dispatch when a replacement is live
   }),
 );
 
+it.effect("does not promote a retained reply after its runtime exited", () =>
+  Effect.gen(function* () {
+    const threadId = asThreadId("dispatch-retained-exit");
+    const deadTurnId = asTurnId("turn-dead-retained");
+
+    yield* Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      yield* provider.startSession(threadId, {
+        threadId,
+        provider: "codex",
+        runtimeMode: "full-access",
+      });
+      yield* routing.codex.waitForRuntimeSubscribers();
+      const binding = Option.getOrThrow(yield* directory.getBinding(threadId));
+
+      // Send A succeeds while a newer send B is still pending, so A's result is
+      // retained for promotion instead of written.
+      const aInFlight = yield* Deferred.make<void>();
+      const releaseA = yield* Deferred.make<void>();
+      routing.codex.sendTurn.mockImplementationOnce(() =>
+        Deferred.succeed(aInFlight, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseA)),
+          Effect.as({ threadId, turnId: deadTurnId }),
+        ),
+      );
+      const bInFlight = yield* Deferred.make<void>();
+      routing.codex.sendTurn.mockImplementationOnce(() =>
+        Deferred.succeed(bInFlight, undefined).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new ProviderAdapterProcessError({
+                provider: "codex",
+                threadId,
+                detail: "injected newer dispatch failure",
+                cause: new Error("injected newer dispatch failure"),
+              }),
+            ),
+          ),
+        ),
+      );
+
+      const sendA = yield* provider
+        .sendTurn({ threadId, input: "a" })
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(aInFlight);
+      const sendB = yield* provider
+        .sendTurn({ threadId, input: "b" })
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(bInFlight);
+
+      yield* Deferred.succeed(releaseA, undefined);
+      const aOutcome = yield* Fiber.join(sendA);
+      assert.equal(aOutcome._tag, "Success");
+
+      // A's runtime exits before B settles. Its retained reply must not survive
+      // the exit just because the dispatch finalizer dropped the generation.
+      routing.codex.emit({
+        type: "session.exited",
+        eventId: asEventId("dispatch-retained-exit-event"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: binding.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { exitKind: "graceful" },
+      });
+      yield* sleep(20);
+
+      const bOutcome = yield* Fiber.join(sendB);
+      assert.equal(bOutcome._tag, "Failure");
+
+      // B's failure must not promote A's dead turn into the row.
+      const after = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.notEqual(after.status, "running");
+      assert.notEqual(
+        asRuntimePayloadRecord(after.runtimePayload).activeTurnId,
+        String(deadTurnId),
+      );
+    }).pipe(Effect.provide(routing.rawLayer));
+  }),
+);
+
 const idleSweep = makeProviderServiceLayer({ runtimeIdleStopMs: 60_000 });
 idleSweep.layer("ProviderServiceLive idle sweep ownership", (it) => {
   it.effect("claims stop-in-flight and cleanup before an idle sweep tears down", () =>

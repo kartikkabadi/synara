@@ -1956,9 +1956,15 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           }
         }
         for (const [generation, result] of dispatchState.successfulResults) {
+          // The result keeps the runtime it routed to even after its dispatch
+          // finalizer dropped the generation map entry, so a retained reply is
+          // still matchable here.
+          const recordedLifecycleGeneration =
+            result.lifecycleGeneration ??
+            dispatchState.dispatchLifecycleGenerations.get(generation);
           if (
             lifecycleGeneration === undefined ||
-            dispatchState.dispatchLifecycleGenerations.get(generation) === lifecycleGeneration
+            recordedLifecycleGeneration === lifecycleGeneration
           ) {
             retired.add(generation);
             dispatchState.outstandingTurnIds.delete(result.turnId);
@@ -2165,7 +2171,11 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         const candidate = yield* Effect.sync(() => {
           const state = getDispatchState(threadId);
           state.inFlightGenerations.delete(generation);
-          state.dispatchLifecycleGenerations.delete(generation);
+          // A retained result is still eligible for promotion, and a later exit
+          // must be able to match it to its runtime, so its generation stays.
+          if (!state.successfulResults.has(generation)) {
+            state.dispatchLifecycleGenerations.delete(generation);
+          }
           const settlement = state.settlements.get(generation);
           // A dispatch that ends without a retained result never started a turn;
           // it settles as rolled back so nothing can select it later.
