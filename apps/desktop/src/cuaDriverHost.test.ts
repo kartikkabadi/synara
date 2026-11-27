@@ -90,6 +90,8 @@ async function fixture(
     delayListWindowsMs?: number;
     hangSession?: boolean;
     dropCancel?: boolean;
+    cancelAckDelayMs?: number;
+    keepActionOnCancel?: boolean;
     startupTimeoutMs?: number;
     deathFlag?: string;
     teardownFlag?: string;
@@ -173,12 +175,11 @@ net.createServer(s=>{
       write('cancel');
       if(options.dropCancel) { s.destroy(); return; }
       if(r.args.expected_pid!==process.pid) throw new Error('Wrong generation');
-      clearTimeout(timer);
-      if(action) { write('release'); action.end(JSON.stringify({ok:false,error:'cancelled'})+'\\n'); action=undefined; }
+      if(!options.keepActionOnCancel) { clearTimeout(timer); if(action) { write('release'); action.end(JSON.stringify({ok:false,error:'cancelled'})+'\\n'); action=undefined; } }
       setTimeout(()=>{
         write('cleanup-ack');
         reply({pid:process.pid+(options.cleanup==='wrong-pid'?1:0),input_admission_closed:options.cleanup==='missing-admission'?undefined:true,cleanup_complete:!browserCleanupPending&&options.cleanup!=='incomplete',pending_input:browserCleanupPending||options.cleanup==='incomplete'?1:0});
-      },modeledDelay(30));
+      },options.cancelAckDelayMs??modeledDelay(30));
     }
     else if(options.sessionDeathOnce && r.method==='call' && r.args && r.args.session && r.name!=='start_session' && r.name!=='set_agent_cursor_motion' && r.name!=='set_agent_cursor_style' && r.name!=='set_agent_cursor_enabled' && r.name!=='get_agent_cursor_state' && !fs.existsSync(options.deathFlag)) { fs.writeFileSync(options.deathFlag, '1'); reply({isError:true, content:[{type:'text', text:"session '"+r.args.session+"' has ended; tool call '"+r.name+"' was rejected. Call start_session with this id to revive it before issuing further actions, or use a new session id."}], structuredContent:{effect:'not-dispatched'}}); }
     else if(options.sessionDeathTransport && r.method==='call' && r.args && r.args.session && r.name!=='start_session' && r.name!=='set_agent_cursor_motion' && r.name!=='set_agent_cursor_style' && r.name!=='set_agent_cursor_enabled' && r.name!=='get_agent_cursor_state' && !fs.existsSync(options.deathFlag)) { fs.writeFileSync(options.deathFlag, '1'); s.end(JSON.stringify({ok:false,error:"session '"+r.args.session+"' has ended; tool call '"+r.name+"' was rejected. Call start_session with this id to revive it before issuing further actions, or use a new session id.",effect:'not-dispatched'})+'\\n'); }
@@ -985,6 +986,26 @@ describe("Cua macOS host retirement", () => {
     expect((await f.events()).filter((event) => event.event === "start")).toHaveLength(1);
     await expect(f.host.stop()).rejects.toThrow("admission is closed");
   });
+  it("records a successful reply that lands while retirement holds the phase", async () => {
+    const f = await fixture(capability, {
+      inputDelayMs: 80,
+      cancelAckDelayMs: 250,
+      keepActionOnCancel: true,
+    });
+    const call = cuaRequest<CuaReply>(
+      f.endpoint,
+      { method: "call", name: "type_text", args: { text: "fixture" } },
+      { timeoutMs: 5_000, mutation: true },
+    );
+    await waitForEvent(f, "dispatch");
+    // Stop retires the generation and holds its cleanup acknowledgement. The
+    // action's reply arrives in between, while retirement owns the phase.
+    const stopping = f.host.stop();
+    await expect(call).resolves.toMatchObject({ ok: true });
+    await expect(stopping).resolves.toBeUndefined();
+    expect(f.host.driverGenerationState).toBe("retired");
+  });
+
   it("replaces a driver that wedges during startup instead of closing admission", async () => {
     const f = await fixture(capability, {
       hangSession: true,

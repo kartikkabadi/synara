@@ -1481,7 +1481,13 @@ export class CuaDriverHost {
           generation.inputInFlight = false;
           generation.browserInputInFlight = false;
           generation.inputTask = undefined;
-          this.generationLedger.transition("session-open");
+          // A reply can land while retirement owns the phase (Stop retires
+          // before its cleanup acknowledgement arrives). Record the cleanup,
+          // but leave the phase to retirement instead of reopening a
+          // generation that is leaving, which used to throw and turn a
+          // successful action into dispatched-unknown.
+          if (this.generation === generation && !generation.retired)
+            this.generationLedger.transition("session-open");
         }
         if (isDriverSessionDeath(attemptReply)) {
           if (isBrowser && label) {
