@@ -1599,15 +1599,23 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
           // update must not open, reopen or settle a turn row either.
           if (!(yield* acceptsSessionSet(event, context))) {
             // A running report for a turn this thread already finished proves the message
-            // that left a pending start marker was consumed. A rebuild can replay that
-            // request after the turn row exists, and the marker would otherwise outlive the
-            // turn and block Undo forever.
+            // that left the marker was consumed. A rebuild can replay that request after
+            // the turn row exists, and the marker would otherwise outlive the turn and block
+            // Undo forever. Only that turn's own request may be released: a marker created
+            // by a later message can carry an earlier queue time, and a delayed report for
+            // the finished turn must not take the next turn's association with it.
             if (session.status === "running" && session.activeTurnId != null) {
-              const pendingTurnStart =
-                yield* projectionTurnRepository.getPendingTurnStartByThreadId({ threadId });
+              const [pendingTurnStart, finishedTurn] = yield* Effect.all([
+                projectionTurnRepository.getPendingTurnStartByThreadId({ threadId }),
+                projectionTurnRepository.getByTurnId({
+                  threadId,
+                  turnId: session.activeTurnId,
+                }),
+              ]);
               if (
                 Option.isSome(pendingTurnStart) &&
-                pendingTurnStart.value.requestedAt <= session.updatedAt
+                Option.isSome(finishedTurn) &&
+                finishedTurn.value.pendingMessageId === pendingTurnStart.value.messageId
               ) {
                 yield* projectionTurnRepository.deletePendingTurnStartByThreadId({ threadId });
               }

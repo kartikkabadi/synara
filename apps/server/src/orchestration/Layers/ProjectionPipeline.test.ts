@@ -502,6 +502,95 @@ it.layer(
     }),
   );
 
+  it.effect("keeps a queued turn's pending marker through a delayed report for the old turn", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.makeUnsafe("thread-queued-marker");
+      const createdAt = "2026-10-17T00:00:00.000Z";
+      const olderTurnId = TurnId.makeUnsafe("turn-queued-older");
+      const queuedTurnId = TurnId.makeUnsafe("turn-queued-next");
+      const olderMessageId = MessageId.makeUnsafe("message-queued-older");
+      const queuedMessageId = MessageId.makeUnsafe("message-queued-next");
+      let readModel = createEmptyReadModel(createdAt);
+      const append = makeScenarioAppender(
+        (event) =>
+          Effect.gen(function* () {
+            const savedEvent = yield* eventStore.append(event);
+            readModel = yield* projectEvent(readModel, savedEvent).pipe(Effect.orDie);
+            yield* projectionPipeline.projectEvent(savedEvent);
+          }),
+        "queued-marker",
+      );
+      const requestTurn = (messageId: MessageId, label: string, requestedAt: string) =>
+        append({
+          type: "thread.turn-start-requested",
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: requestedAt,
+          payload: {
+            threadId,
+            messageId,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdAt: requestedAt,
+          },
+        });
+      const sessionSet = (
+        label: string,
+        status: OrchestrationSession["status"],
+        activeTurnId: TurnId | null,
+        updatedAt: string,
+      ) =>
+        append({
+          type: "thread.session-set",
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: updatedAt,
+          payload: {
+            threadId,
+            session: codexSession(threadId, status, activeTurnId, updatedAt),
+          },
+        });
+
+      yield* append({
+        type: "thread.created",
+        ...threadCreated(
+          threadId,
+          ProjectId.makeUnsafe("project-queued-marker"),
+          "Queued marker",
+          { provider: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+      yield* requestTurn(olderMessageId, "older", "2026-10-17T00:00:30.000Z");
+      yield* sessionSet("older-running", "running", olderTurnId, "2026-10-17T00:02:00.000Z");
+      yield* sessionSet("older-ready", "ready", null, "2026-10-17T00:02:30.000Z");
+      // The next message was queued while the older turn was still starting, so its marker
+      // carries an earlier instant than that turn's completion.
+      yield* requestTurn(queuedMessageId, "queued", "2026-10-17T00:01:00.000Z");
+      // The runtime emitted this older snapshot before the queued turn ever started.
+      yield* sessionSet("delayed-older", "running", olderTurnId, "2026-10-17T00:03:00.000Z");
+
+      const markerRows = yield* sql<{ readonly messageId: string | null }>`
+        SELECT pending_message_id AS "messageId"
+        FROM projection_turns
+        WHERE thread_id = ${threadId} AND turn_id IS NULL
+      `;
+      assert.deepEqual(markerRows, [{ messageId: queuedMessageId }]);
+
+      // When the queued turn starts it must keep the message it was promoted from.
+      yield* sessionSet("queued-running", "running", queuedTurnId, "2026-10-17T00:04:00.000Z");
+      const queuedRows = yield* sql<{ readonly pendingMessageId: string | null }>`
+        SELECT pending_message_id AS "pendingMessageId"
+        FROM projection_turns
+        WHERE thread_id = ${threadId} AND turn_id = ${queuedTurnId}
+      `;
+      assert.deepEqual(queuedRows, [{ pendingMessageId: queuedMessageId }]);
+    }),
+  );
+
   it.effect("does not carry a rolled-back session decision into the sequence it reuses", () =>
     Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;
