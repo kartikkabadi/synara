@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { ComputerSpaceBroker, ComputerSpaceError } from "./ComputerSpaceBroker.ts";
 import { ComputerControlState } from "./ComputerControlState.ts";
 import { computerApprovalGate } from "./ComputerApprovalGate.ts";
+import { DesktopLeaseLedger, type DesktopLeaseState } from "./desktopLeaseMachine.ts";
 import { currentComputerTask } from "./computerTaskContext.ts";
 import { CursorActivity } from "./cursorActivity.ts";
 import { waitForWindow } from "./waitForWindow.ts";
@@ -442,6 +443,8 @@ export class ComputerManager {
   private windowsPublishTimer: ReturnType<typeof setTimeout> | undefined;
   private backendHealth: ComputerHealth;
   private lease: DesktopLease | null = null;
+  /** The explicit phase of `lease` plus background target ownership. */
+  private readonly leaseLedger = new DesktopLeaseLedger();
   /**
    * Whether anything has yet asked this backend for the desktop itself.
    *
@@ -3727,6 +3730,11 @@ export class ComputerManager {
     return this.backend.browser !== undefined;
   }
 
+  /** The desktop lease's explicit phase; see `desktopLeaseMachine.ts`. */
+  get desktopLeaseState(): DesktopLeaseState {
+    return this.leaseLedger.state;
+  }
+
   /**
    * Dispatch one driver browser call for a thread. Browser work shares the
    * turn's authority revocation and caller signal with desktop work, but not
@@ -3933,6 +3941,7 @@ export class ComputerManager {
     if (this.lease && this.isLeaseStale(this.lease, now)) {
       this.authorityTurns.delete(this.lease.threadId);
       this.lease = null;
+      this.leaseLedger.transition("stale-reclaimed");
     }
     for (const [key, lease] of this.backgroundLeases) {
       if (this.isLeaseStale(lease, now)) {
@@ -3960,6 +3969,10 @@ export class ComputerManager {
         : {}),
     });
     if (held?.threadId !== owner) this.publishOwnershipCached();
+    // Only a claim made with no desktop lease at all changes the phase: while
+    // this owner holds the desktop its phase stays whatever the desktop lease
+    // says, and a background target rides along with it.
+    if (this.lease === null) this.leaseLedger.transition("background-leased");
   }
 
   private publishOwnershipCached(): void {
@@ -4003,6 +4016,17 @@ export class ComputerManager {
       if (state) state.paneSurfaced = false;
     }
     if (changed) this.publishOwnershipCached();
+    // The last background target is gone and no desktop lease is held: the
+    // ownership period ends here, in the manager and in the ledger.
+    if (
+      changed &&
+      this.lease === null &&
+      this.leaseLedger.state === "background-leased" &&
+      ![...this.backgroundLeases.values()].some((lease) => lease.threadId === owner)
+    ) {
+      this.leaseLedger.transition("released");
+      this.leaseLedger.transition("free");
+    }
   }
 
   private withBackgroundWindowControl<A>(
@@ -4202,6 +4226,21 @@ export class ComputerManager {
           }
         : {}),
     };
+    // The claim's phase: a stale eviction outranks a plain acquisition, a
+    // renewed deferred release keeps waiting, and everything else is either a
+    // fresh grant or a renewal by the same owner.
+    this.leaseLedger.transition(
+      heldStale
+        ? "stale-reclaimed"
+        : !changed && held?.releaseRequested
+          ? "release-requested"
+          : changed
+            ? "granted"
+            : "renewed",
+    );
+    if (this.lease.releaseRequested && this.leaseLedger.state !== "release-requested") {
+      this.leaseLedger.transition("release-requested");
+    }
     if (heldStale) {
       this.recordLeaseLifecycle("stale-reclaimed", held, {
         idleMs: now - held.lastActivityMs,
@@ -4330,6 +4369,7 @@ export class ComputerManager {
       // at request time so a newer turn's renewal is not torn down by a
       // stale deferred release.
       this.lease.releaseRequestedTurnId = turnId ?? this.lease.turnId;
+      this.leaseLedger.transition("release-requested");
       return;
     }
     const releasedTurnId = this.lease.turnId;
@@ -4341,6 +4381,12 @@ export class ComputerManager {
       await this.backend.clearFocusWindow?.();
       this.recordLeaseLifecycle("released", this.lease);
       this.lease = null;
+      this.leaseLedger.transition("released");
+      this.leaseLedger.transition(
+        [...this.backgroundLeases.values()].some((lease) => lease.threadId === owner)
+          ? "background-leased"
+          : "free",
+      );
       // The released turn is no longer this thread's authority: a later
       // turnId-less caller must claim anonymously, not inherit a stale
       // stamp a duplicate release could still match.

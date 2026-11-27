@@ -2152,6 +2152,39 @@ describe("ComputerManager and FakeComputerBackend", () => {
     await manager.dispose();
   });
 
+  it("exposes one explicit phase at every desktop lease edge", async () => {
+    const backend = new FakeComputerBackend();
+    const manager = new ComputerManager({ backend });
+    expect(manager.desktopLeaseState).toBe("free");
+
+    await manager.click("thread-a", { x: 10, y: 10 });
+    expect(manager.desktopLeaseState).toBe("granted");
+    // The same owner's next action renews rather than regrants.
+    await manager.click("thread-a", { x: 11, y: 11 });
+    expect(manager.desktopLeaseState).toBe("renewed");
+
+    const started = deferred();
+    const finish = deferred();
+    const inFlight = manager.withAgentActivity("thread-a", async () => {
+      await manager.click("thread-a", { x: 12, y: 12 });
+      started.resolve();
+      await finish.promise;
+    });
+    await started.promise;
+    await manager.releaseDesktopControl("thread-a");
+    expect(manager.desktopLeaseState).toBe("release-requested");
+    // The deferred release is still not a handover.
+    await expect(manager.typeText("thread-b", "hi")).rejects.toThrow(/another conversation/);
+
+    finish.resolve();
+    await inFlight;
+    expect(manager.desktopLeaseState).toBe("free");
+    await manager.click("thread-b", { x: 20, y: 20 });
+    expect(manager.desktopLeaseState).toBe("granted");
+
+    await manager.dispose();
+  });
+
   it("does not let a queued thread-level release tear down a newer turn", async () => {
     const backend = Object.assign(new FakeComputerBackend(), {
       endTask: vi.fn(async () => {}),
