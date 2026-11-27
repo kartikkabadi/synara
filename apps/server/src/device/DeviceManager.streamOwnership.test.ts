@@ -119,6 +119,33 @@ describe("concurrent stream demand", () => {
     expect(backend.callsOfKind("attachStream")).toHaveLength(1);
   });
 
+  it("keeps a different device's demand when the discarded attach for the first one finishes", async () => {
+    const { backend, manager } = makeManager();
+    backend.bootExternally(DEVICE_A);
+    backend.bootExternally(DEVICE_B);
+    const gate = deferred();
+    const attach = backend.attachStream.bind(backend);
+    backend.attachStream = async (udid, onFrame) => {
+      // A is mid-attach while B is demanded, which is the order that used to
+      // write idle over B's demand.
+      if (udid === DEVICE_A) await gate.promise;
+      return attach(udid, onFrame);
+    };
+
+    await manager.attach(THREAD_A, DEVICE_A);
+    await until(() => manager.deviceStreamState === "attaching", "device A attaching");
+    await manager.attach(THREAD_B, DEVICE_B);
+    await manager.detach(THREAD_A);
+    gate.resolve();
+
+    await until(() => backend.hasStream(DEVICE_B), "device B streaming");
+    await until(() => manager.deviceStreamState === "active", "the winning stream");
+    expect(backend.hasStream(DEVICE_A)).toBe(false);
+    expect(manager.deviceAttachmentState(THREAD_B)).toBe("live");
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("detached");
+    await manager.dispose();
+  });
+
   it.each(["first", "second"] as const)(
     "keeps the winning demand when the %s attach detaches",
     async (loser) => {

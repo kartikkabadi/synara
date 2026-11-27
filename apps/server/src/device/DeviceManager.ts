@@ -1766,7 +1766,12 @@ export class DeviceManager {
         this.streamLedger.tryTransition("detaching");
         this.transport.resetDevice(desired);
         await this.backend.detachStream(desired);
-        this.streamLedger.tryTransition("idle");
+        // The stale device is gone, but a newer demand may already be waiting.
+        // Settling to idle here lost it: `idle -> attaching` is not an edge, so
+        // the next iteration attached the winner's stream while the ledger
+        // stayed idle. Keep the remaining demand representable instead.
+        if (this.desiredStreamUdid !== null) this.streamLedger.tryTransition("desired");
+        else this.streamLedger.tryTransition("idle");
         continue;
       }
       this.activeStreamUdid = desired;
