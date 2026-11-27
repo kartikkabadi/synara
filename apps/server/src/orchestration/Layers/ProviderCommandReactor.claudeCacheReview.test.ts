@@ -1664,6 +1664,27 @@ describe("ProviderCommandReactor", () => {
             }),
           );
           await waitFor(() => getClaudeCacheObservation.mock.calls.length === 2);
+          if (change === "handoff") {
+            // A pending review now refuses the handoff at the decider, before any session
+            // is stopped: the reactor's late check is no longer the only guard.
+            await expect(
+              Effect.runPromise(
+                harness.engine.dispatch({
+                  type: "thread.meta.update",
+                  commandId: CommandId.makeUnsafe("cmd-change-provider-during-compaction"),
+                  threadId: ThreadId.makeUnsafe("thread-1"),
+                  modelSelection: { provider: "codex", model: "gpt-5-codex" },
+                  providerHandoff: true,
+                }),
+              ),
+            ).rejects.toThrow(/pending Claude context review/);
+            expect(harness.startSession).toHaveBeenCalledTimes(1);
+            expect(harness.stopSession).not.toHaveBeenCalled();
+            expect((await readHarnessThread(harness))?.modelSelection).toMatchObject({
+              provider: "claudeAgent",
+            });
+            return;
+          }
           const update = await Effect.runPromise(
             harness.engine.dispatch(
               change !== "runtime"
@@ -1672,7 +1693,6 @@ describe("ProviderCommandReactor", () => {
                     commandId: CommandId.makeUnsafe("cmd-change-provider-during-compaction"),
                     threadId: ThreadId.makeUnsafe("thread-1"),
                     modelSelection: { provider: "codex", model: "gpt-5-codex" },
-                    ...(change === "handoff" ? { providerHandoff: true } : {}),
                   }
                 : {
                     type: "thread.runtime-mode.set",
@@ -1691,11 +1711,6 @@ describe("ProviderCommandReactor", () => {
           });
           expect(harness.startSession).toHaveBeenCalledTimes(1);
           expect(harness.stopSession).not.toHaveBeenCalled();
-          if (change === "handoff") {
-            expect((await readHarnessThread(harness))?.activities).toContainEqual(
-              expect.objectContaining({ kind: "provider.handoff.failed" }),
-            );
-          }
         } finally {
           await Effect.runPromise(Deferred.succeed(releaseObservation, undefined));
         }

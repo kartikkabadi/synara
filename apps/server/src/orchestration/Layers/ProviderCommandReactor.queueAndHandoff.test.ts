@@ -4153,7 +4153,7 @@ describe("ProviderCommandReactor", () => {
         }),
       );
 
-      await expect(dispatchHandoff(harness)).rejects.toThrow(/still has a running turn/);
+      await expect(dispatchHandoff(harness)).rejects.toThrow(/still has a turn in flight/);
       const thread = await readHarnessThread(harness);
       expect(thread?.modelSelection).toMatchObject({ provider: "grok" });
       expect(harness.startSession.mock.calls).toHaveLength(1);

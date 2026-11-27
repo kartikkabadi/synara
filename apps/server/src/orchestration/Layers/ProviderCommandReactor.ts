@@ -252,6 +252,7 @@ class ProviderSessionOwnerUnavailable extends Schema.TaggedErrorClass<ProviderSe
 
 const providerIntentEventTypes = OrchestrationEventType.literals.filter(isProviderIntentEventType);
 import { isExpiredSidechat } from "../sidechatLifecycle.ts";
+import { threadHasInFlightTurn } from "../commandInvariants.ts";
 
 type ProviderQueueDrainEvent = Extract<
   ProviderRuntimeEvent,
@@ -8943,6 +8944,26 @@ const make = Effect.gen(function* () {
             provider: input.sourceModelSelection.provider,
             operation: "thread.meta.update",
             issue: "Finish or cancel the saved Claude send before handing this thread off.",
+          });
+        }
+        // The command was accepted against an earlier read; re-check the live thread
+        // before stopping the source. A turn that started, an answer being delivered or a
+        // review that appeared since then would be orphaned by the stop below.
+        const currentThread = yield* resolveThread(input.threadId);
+        if (
+          currentThread !== undefined &&
+          (threadHasInFlightTurn(currentThread) ||
+            currentThread.hasPendingApprovals === true ||
+            currentThread.hasPendingUserInput === true ||
+            currentThread.claudeCacheReview != null ||
+            (currentThread.pendingInteractions ?? []).some(
+              (interaction) => interaction.status !== "confirmed",
+            ))
+        ) {
+          return yield* new ProviderAdapterValidationError({
+            provider: input.sourceModelSelection.provider,
+            operation: "thread.meta.update",
+            issue: "This thread has work in flight. Finish it before handing the thread off.",
           });
         }
         // A settled foreground turn may still share its runtime with background

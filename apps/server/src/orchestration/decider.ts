@@ -205,15 +205,22 @@ function validateAutoRuntimeMode(
 
 /**
  * A same-thread provider handoff restarts the session on another provider or
- * another account of the same one, so it shares Hand off's preconditions: no
- * running turn, pending approval, or pending question the new session could
- * not settle.
+ * another account of the same one, so nothing may be in flight: a running,
+ * starting or interrupted-but-unsent turn, an open approval or question (even
+ * one whose answer is being delivered), or a pending cold-cache review. Stopping
+ * the source under any of those orphans the turn, the answer or the review.
+ *
+ * `threadHasInFlightTurn` is the shared reading of session status plus active
+ * turn id plus latest turn; handoff must not keep its own narrower copy.
  */
 function validateProviderHandoff(
   command: Extract<OrchestrationCommand, { type: "thread.meta.update" }>,
   thread: OrchestrationThread,
 ) {
   const target = command.modelSelection;
+  const unsettledInteraction = (thread.pendingInteractions ?? []).some(
+    (interaction) => interaction.status !== "confirmed",
+  );
   const detail =
     target === undefined
       ? "A provider handoff needs a target model selection."
@@ -221,11 +228,15 @@ function validateProviderHandoff(
           (target.instanceId ?? target.provider) ===
             (thread.modelSelection.instanceId ?? thread.modelSelection.provider)
         ? `Thread '${command.threadId}' already runs on '${target.instanceId ?? target.provider}'.`
-        : thread.session?.status === "starting" || thread.session?.status === "running"
-          ? `Thread '${command.threadId}' still has a running turn.`
+        : threadHasInFlightTurn(thread)
+          ? `Thread '${command.threadId}' still has a turn in flight.`
           : thread.hasPendingApprovals || thread.hasPendingUserInput
             ? `Thread '${command.threadId}' is waiting for an approval or an answer.`
-            : null;
+            : unsettledInteraction
+              ? `Thread '${command.threadId}' has an unsettled approval or question.`
+              : thread.claudeCacheReview != null
+                ? `Thread '${command.threadId}' has a pending Claude context review.`
+                : null;
   return detail === null
     ? Effect.void
     : Effect.fail(new OrchestrationCommandInvariantError({ commandType: command.type, detail }));
