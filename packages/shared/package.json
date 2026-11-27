@@ -276,6 +276,10 @@
       "types": "./src/threadBusy.ts",
       "import": "./src/threadBusy.ts"
     },
+    "./usageLimitMachine": {
+      "types": "./src/usageLimitMachine.ts",
+      "import": "./src/usageLimitMachine.ts"
+    },
     "./pendingInteractions": {
       "types": "./src/pendingInteractions.ts",
       "import": "./src/pendingInteractions.ts"

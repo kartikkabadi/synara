@@ -99,6 +99,12 @@ import {
   threadResumePreconditionDetail,
   threadResumePreconditionViolation,
 } from "./commandInvariants.ts";
+import {
+  isUsageLimitRecoveryResuming,
+  isUsageLimitResetWindowHandled,
+  isUsageLimitTurnCancelled,
+  resolveUsageLimitRecoveryState,
+} from "@synara/shared/usageLimitMachine";
 
 /** A targeted Stop must not inherit ownership from a newer admitted send. */
 function isDifferentUsageLimitStopTarget(
@@ -108,7 +114,7 @@ function isDifferentUsageLimitStopTarget(
   if (turnId === undefined || thread.session?.activeTurnId === turnId) return false;
   const recovery = thread.usageLimitRecovery;
   if (recovery != null) {
-    return recovery.state === "resuming"
+    return isUsageLimitRecoveryResuming(resolveUsageLimitRecoveryState(thread))
       ? turnId !== recovery.resumedTurnId
       : turnId !== recovery.turnId;
   }
@@ -833,12 +839,12 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
       const recovery = command.recovery;
       const latest = thread.latestTurn;
       const resetMs = Date.parse(recovery.resetAt);
-      const cancelled =
-        thread.usageLimitRecoveryCancelledTurnId === recovery.turnId ||
-        (thread.usageLimitRecoveryCancelledTurnId == null &&
-          thread.usageLimitRecoveryCancelledAt != null &&
-          latest != null &&
-          latest.requestedAt <= thread.usageLimitRecoveryCancelledAt);
+      const cancelled = isUsageLimitTurnCancelled({
+        cancelledTurnId: thread.usageLimitRecoveryCancelledTurnId,
+        cancelledAt: thread.usageLimitRecoveryCancelledAt,
+        turnId: recovery.turnId,
+        latestTurnRequestedAt: latest?.requestedAt ?? null,
+      });
       const source = thread.usageLimitRecoverySource;
       if (
         !source ||
@@ -858,8 +864,10 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
         thread.claudeCacheReview != null ||
         !Number.isFinite(resetMs) ||
         resetMs <= Date.parse(command.createdAt) ||
-        (thread.usageLimitRecoveryLastResetAt != null &&
-          resetMs <= Date.parse(thread.usageLimitRecoveryLastResetAt)) ||
+        isUsageLimitResetWindowHandled({
+          handledResetAt: thread.usageLimitRecoveryLastResetAt,
+          resetAt: recovery.resetAt,
+        }) ||
         thread.modelSelection.provider !== recovery.provider ||
         (thread.modelSelection.instanceId ?? thread.modelSelection.provider) !==
           recovery.providerInstanceId ||
@@ -883,7 +891,11 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
     case "thread.usage-limit.resume": {
       const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
       const recovery = thread.usageLimitRecovery;
-      if (!recovery || recovery.id !== command.recoveryId || recovery.state === "resuming")
+      if (
+        !recovery ||
+        recovery.id !== command.recoveryId ||
+        isUsageLimitRecoveryResuming(resolveUsageLimitRecoveryState(thread))
+      )
         return usageLimitMetadataEvent(command, {});
       if (
         recovery.policyEpoch !== command.policyEpoch ||
