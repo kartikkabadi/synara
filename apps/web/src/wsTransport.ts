@@ -117,6 +117,7 @@ import {
   clearThreadDetailResumeCursor,
 } from "./threadDetailResumeCursors";
 import { trackWsTurnSettlement, type WsTransportState } from "./wsTransportEvents";
+import { transitionRecoveryPhase, type RecoveryPhase } from "./wsTransportRecoveryMachine";
 
 type PushListener<C extends WsPushChannel> = (message: WsPushMessage<C>) => void;
 
@@ -138,8 +139,6 @@ interface FeatureSession {
   readonly id: number;
   failed: boolean;
 }
-
-type RecoveryPhase = "ready" | "scheduled" | "recovering" | "tripped";
 
 interface RecoveryState {
   phase: RecoveryPhase;
@@ -2205,7 +2204,7 @@ export class WsTransport {
       !session.failed
     )
       return;
-    this.recovery.phase = "scheduled";
+    transitionRecoveryPhase(this.recovery, "scheduled");
     this.recovery.suppressedSessionId = session.id;
     this.recovery.episodeRef = failure.ref;
     this.recovery.firstFailureAt = Date.now();
@@ -2222,7 +2221,7 @@ export class WsTransport {
     if (this.disposed || this.recovery.phase === "tripped") return;
     if (this.recovery.episodeRef !== episodeRef || this.recovery.phase !== "scheduled") return;
     if (this.currentFeatureSession?.id !== this.recovery.suppressedSessionId) return;
-    this.recovery.phase = "recovering";
+    transitionRecoveryPhase(this.recovery, "recovering");
     this.recovery.candidateFailedSessionId = null;
     // A single probe may legitimately remain pending longer than this
     // diagnostic threshold. Log on the episode's clock, not the retry loop's.
@@ -2259,7 +2258,7 @@ export class WsTransport {
     // Enforced here, not only by callers, so no adoption path can revive a tripped one.
     if (this.recovery.phase === "tripped") return;
     if (this.recovery.phase !== "ready") {
-      this.recovery.phase = "ready";
+      transitionRecoveryPhase(this.recovery, "ready");
       this.recovery.episodeRef = null;
       this.recovery.suppressedSessionId = null;
       this.recovery.candidateFailedSessionId = null;
@@ -2306,7 +2305,7 @@ export class WsTransport {
 
   private tripRecovery(failure: RpcTransportFailure): void {
     if (this.disposed || this.recovery.phase === "tripped") return;
-    this.recovery.phase = "tripped";
+    transitionRecoveryPhase(this.recovery, "tripped");
     this.recovery.episodeRef = failure.ref;
     this.clearRecoveryEscalationTimer();
     // Invalidate every detached stream continuation before cancelling its

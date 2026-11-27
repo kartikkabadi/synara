@@ -803,6 +803,31 @@ it("renews the overflow retry budget only after a stream remains alive for ten s
 });
 
 describe("WsTransport", () => {
+  it("refuses a scheduled recovery whose session was superseded", async () => {
+    vi.useFakeTimers();
+    bindWindowTimersToCurrentGlobals();
+    try {
+      const { internals } = makeBareTransport();
+      const current = { id: 7, failed: true };
+      internals.currentFeatureSession = current;
+      Object.assign(internals.recovery, makeRecoveryState(), {
+        phase: "scheduled",
+        episodeRef: "episode-new",
+        suppressedSessionId: current.id,
+      });
+      // A microtask from the torn-down session still names the old episode.
+      internals.runScheduledRecovery("episode-old");
+      expect(internals.recovery.phase).toBe("scheduled");
+      expect(internals.reconnect).not.toHaveBeenCalled();
+
+      internals.runScheduledRecovery("episode-new");
+      expect(internals.recovery.phase).toBe("recovering");
+      expect(internals.reconnect).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["completed", "rejected", "older-server", "downgraded-server"])(
     "recovers an interrupted Git action safely: %s",
     async (outcome) => {
