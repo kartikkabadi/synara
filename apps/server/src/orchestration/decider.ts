@@ -110,6 +110,11 @@ import {
   canCloseClaudeCacheReview,
 } from "@synara/shared/cacheReviewLifecycle";
 import {
+  resolveThreadSettlementState,
+  threadSettlementMetadataPatch,
+  type ThreadSettlementMetadataPatch,
+} from "@synara/shared/threadSettlement";
+import {
   canApplyThreadGoalPursuitEvent,
   hasThreadGoal,
   isThreadGoalActive,
@@ -2053,6 +2058,31 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
         thread.interactionMode !== "plan" &&
         !threadHasInFlightTurn(thread) &&
         !isExpiredSidechat(thread);
+      const settlementState = resolveThreadSettlementState(thread);
+      const settlementPatch: ThreadSettlementMetadataPatch = {
+        ...(command.isSettled !== undefined
+          ? threadSettlementMetadataPatch({
+              state: settlementState,
+              event: command.isSettled ? "settle" : "unsettle",
+              at: occurredAt,
+            })
+          : {}),
+        ...(command.snoozedUntil !== undefined
+          ? threadSettlementMetadataPatch({
+              state: settlementState,
+              event: command.snoozedUntil === null ? "cancel-snooze" : "snooze",
+              at: occurredAt,
+              snoozedUntil: command.snoozedUntil,
+            })
+          : {}),
+        ...(expiresSnooze
+          ? threadSettlementMetadataPatch({
+              state: "snoozed",
+              event: "reminder-due",
+              at: occurredAt,
+            })
+          : {}),
+      };
       const metadataEvent: Omit<OrchestrationEvent, "sequence"> = {
         ...withEventBase({
           aggregateKind: "thread",
@@ -2069,13 +2099,7 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
             : {}),
           ...resolveThreadWorkspaceMetadataPatch(project?.kind, command, thread),
           ...(command.isPinned !== undefined ? { isPinned: command.isPinned } : {}),
-          ...(command.isSettled !== undefined
-            ? { settledAt: command.isSettled ? occurredAt : null }
-            : {}),
-          ...(command.snoozedUntil !== undefined
-            ? { snoozedUntil: command.snoozedUntil, snoozeReminderAt: null }
-            : {}),
-          ...(expiresSnooze ? { snoozeReminderAt: occurredAt, settledAt: null } : {}),
+          ...settlementPatch,
           ...(command.parentThreadId !== undefined
             ? { parentThreadId: command.parentThreadId }
             : {}),
