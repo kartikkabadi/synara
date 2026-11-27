@@ -155,9 +155,10 @@ function sameRuntimeOwner(left: SessionOwnership, right: SessionOwnership): bool
  *               the projected turn settled and cleared the session's active turn id, which is
  *               why the latest turn, not the session row, is the comparison point.
  *   other owner a different provider instance has its own clock: its first turn is applied.
- *
- * An update with no active turn id (ready, stopped, interrupted) carries no turn to compare
- * and is always applicable; the session and turn tables guard those moves.
+ *   id-less     an update that settles a running turn without naming it must be at least as
+ *               new as that turn's start and come from the runtime that owns it, or it would
+ *               complete a turn that is still working. An error is terminal whatever its
+ *               ordering, so it always applies.
  */
 export function isStaleSessionUpdate(input: {
   readonly session: SessionUpdateView & SessionOwnership;
@@ -172,9 +173,25 @@ export function isStaleSessionUpdate(input: {
     | null;
 }): boolean {
   const activeTurnId = input.session.activeTurnId ?? null;
-  if (activeTurnId === null) return false;
   const currentSession = input.currentSession ?? null;
   const latestTurn = input.latestTurn ?? null;
+
+  if (activeTurnId === null) {
+    // Nothing names the turn this update means to settle, so the projected turn is the only
+    // evidence it can be checked against. A delayed ready or stopped from before that turn
+    // began must not close work that is still running.
+    if (
+      settledStateForSession(input.session.status) === null ||
+      latestTurn === null ||
+      latestTurn.state !== "running"
+    ) {
+      return false;
+    }
+    if (input.session.status === "error") return false;
+    if (input.session.updatedAt < (latestTurn.startedAt ?? latestTurn.requestedAt)) return true;
+    // Only the runtime that owns the running turn may settle it.
+    return currentSession !== null && !sameRuntimeOwner(input.session, currentSession);
+  }
 
   if (latestTurn !== null) {
     if (activeTurnId === latestTurn.turnId) return isTerminalProjectedTurn(latestTurn);

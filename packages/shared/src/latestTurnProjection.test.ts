@@ -225,11 +225,39 @@ describe("stale session update", () => {
     ).toBe(false);
   });
 
-  it("leaves updates with no active turn to the session and turn tables", () => {
+  it("refuses an id-less settle that predates the running turn", () => {
+    // B is working; a ready from before B began belongs to an older instant.
     expect(
       isStaleSessionUpdate({
         session: session("ready", null, EARLIER),
         latestTurn: turn("turn-2", "running"),
+      }),
+    ).toBe(true);
+  });
+
+  it("applies an id-less settle that is at least as new as the running turn", () => {
+    expect(
+      isStaleSessionUpdate({
+        session: session("ready", null, LATER),
+        latestTurn: turn("turn-2", "running"),
+      }),
+    ).toBe(false);
+  });
+
+  it("applies an id-less error whatever its ordering", () => {
+    expect(
+      isStaleSessionUpdate({
+        session: session("error", null, EARLIER),
+        latestTurn: turn("turn-2", "running"),
+      }),
+    ).toBe(false);
+  });
+
+  it("leaves an id-less update alone when no turn is running", () => {
+    expect(
+      isStaleSessionUpdate({
+        session: session("ready", null, EARLIER),
+        latestTurn: turn("turn-2", "completed"),
       }),
     ).toBe(false);
   });

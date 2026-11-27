@@ -413,6 +413,86 @@ it.layer(
       assert.equal(reloaded.session?.activeTurnId, null);
     }),
   );
+
+  it.effect("keeps a running turn open when an older ready update arrives without a turn id", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.makeUnsafe("thread-stale-ready");
+      const createdAt = "2026-10-11T00:00:00.000Z";
+      const turnId = TurnId.makeUnsafe("turn-stale-ready-b");
+      let readModel = createEmptyReadModel(createdAt);
+      const append = makeScenarioAppender(
+        (event) =>
+          Effect.gen(function* () {
+            const savedEvent = yield* eventStore.append(event);
+            readModel = yield* projectEvent(readModel, savedEvent).pipe(Effect.orDie);
+            yield* projectionPipeline.projectEvent(savedEvent);
+          }),
+        "stale-ready",
+      );
+      yield* append({
+        type: "thread.created",
+        ...threadCreated(
+          threadId,
+          ProjectId.makeUnsafe("project-stale-ready"),
+          "Stale ready",
+          { provider: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+      const sessionSet = (
+        status: OrchestrationSession["status"],
+        activeTurnId: TurnId | null,
+        updatedAt: string,
+      ) =>
+        append({
+          type: "thread.session-set",
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: updatedAt,
+          payload: {
+            threadId,
+            session: codexSession(threadId, status, activeTurnId, updatedAt),
+          },
+        });
+
+      yield* sessionSet("running", turnId, "2026-10-11T00:02:00.000Z");
+      // The provider emitted this ready before B began; it reached the journal later and
+      // names no turn, so only the running turn can prove it is out of date.
+      yield* sessionSet("ready", null, "2026-10-11T00:01:00.000Z");
+
+      const liveThread = readModel.threads.find((thread) => thread.id === threadId)!;
+      assert.equal(liveThread.latestTurn?.turnId, turnId);
+      assert.equal(liveThread.latestTurn?.state, "running");
+      assert.equal(liveThread.session?.status, "running");
+      assert.equal(liveThread.session?.activeTurnId, turnId);
+
+      const turnRows = yield* sql<{ readonly turnId: string; readonly state: string }>`
+        SELECT turn_id AS "turnId", state
+        FROM projection_turns
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(turnRows, [{ turnId, state: "running" }]);
+      const sessionRows = yield* sql<{
+        readonly status: string;
+        readonly activeTurnId: string | null;
+      }>`
+        SELECT status, active_turn_id AS "activeTurnId"
+        FROM projection_thread_sessions
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(sessionRows, [{ status: "running", activeTurnId: turnId }]);
+
+      const snapshot = yield* snapshotQuery.getSnapshot();
+      const reloaded = snapshot.threads.find((thread) => thread.id === threadId)!;
+      assert.equal(reloaded.latestTurn?.turnId, turnId);
+      assert.equal(reloaded.latestTurn?.state, "running");
+      assert.equal(reloaded.session?.activeTurnId, turnId);
+    }),
+  );
 });
 
 it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
