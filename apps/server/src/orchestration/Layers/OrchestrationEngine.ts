@@ -664,6 +664,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
       case "thread.handoff.create":
       case "thread.fork.create":
         return loadThreadDetailForDecider(command, commandReadModel, command.sourceThreadId);
+      case "thread.meta.update":
+        // A provider handoff must admit against the durable interaction rows: the lean
+        // command model carries no pending interactions, so an approval whose answer is
+        // already being delivered looked absent and the handoff stopped the source under it.
+        return command.providerHandoff === true
+          ? loadThreadDetailForDecider(command, commandReadModel, command.threadId)
+          : Effect.succeed(commandReadModel);
       case "thread.claude-cache.set":
         return command.hold
           ? loadThreadDetailForDecider(command, commandReadModel, command.threadId)

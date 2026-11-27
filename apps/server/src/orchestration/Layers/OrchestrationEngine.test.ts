@@ -3379,6 +3379,93 @@ describe("OrchestrationEngine", () => {
     await system.dispose();
   });
 
+  it("loads authoritative pending interactions before accepting a provider handoff", async () => {
+    const system = await createOrchestrationSystem();
+    const createdAt = now();
+    const projectId = asProjectId("project-handoff-pending");
+    const threadId = ThreadId.makeUnsafe("thread-handoff-pending");
+
+    await system.run(
+      system.engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.makeUnsafe("cmd-handoff-pending-project"),
+        projectId,
+        title: "Handoff pending approval",
+        workspaceRoot: "/tmp/handoff-pending-approval",
+        defaultModelSelection: null,
+        createdAt,
+      }),
+    );
+    await system.run(
+      system.engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.makeUnsafe("cmd-handoff-pending-thread"),
+        threadId,
+        projectId,
+        title: "Handoff pending approval",
+        modelSelection: { provider: "codex", model: "gpt-5-codex" },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "full-access",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+      }),
+    );
+
+    // An approval whose answer is being delivered leaves the awaiting count, so the
+    // thread row looks idle. Admission must read the interaction row itself.
+    await system.run(
+      system.sql`
+        INSERT INTO projection_pending_interactions (
+          interaction_kind,
+          request_id,
+          thread_id,
+          turn_id,
+          lifecycle_generation,
+          status,
+          decision,
+          response_command_id,
+          response_requested_at,
+          created_at,
+          resolved_at
+        ) VALUES (
+          'approval',
+          'request-responding',
+          ${threadId},
+          NULL,
+          NULL,
+          'responding',
+          'accept',
+          'cmd-answer-delivery',
+          ${createdAt},
+          ${createdAt},
+          NULL
+        )
+      `,
+    );
+
+    await expect(
+      system.run(
+        system.engine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.makeUnsafe("cmd-handoff-pending-update"),
+          threadId,
+          modelSelection: { provider: "claudeAgent", model: "claude-sonnet-4-6" },
+          providerHandoff: true,
+        }),
+      ),
+    ).rejects.toThrow("unsettled approval or question");
+
+    // Admission ran before the selection changed, so the source provider is untouched.
+    const model = await system.run(system.engine.getReadModel());
+    expect(model.threads.find((thread) => thread.id === threadId)?.modelSelection).toMatchObject({
+      provider: "codex",
+      model: "gpt-5-codex",
+    });
+
+    await system.dispose();
+  });
+
   it.each(["typed", "synchronous"] as const)(
     "retries projection bootstrap while idle after an ambiguous persisted commit (%s failure)",
     async (failureKind) => {
