@@ -17,6 +17,14 @@ const DEVICE_B = "FAKE-0002";
 
 const viewer = () => ({ send: () => undefined, bufferedAmount: () => 0, isOpen: () => true });
 
+function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+  let resolve = () => {};
+  const promise = new Promise<void>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
 async function until(condition: () => boolean, label: string): Promise<void> {
   for (let attempt = 0; attempt < 500; attempt += 1) {
     if (condition()) return;
@@ -51,6 +59,43 @@ describe("a viewerless attach", () => {
     manager.subscribeFrames(DEVICE_B, viewer());
     await until(() => backend.hasStream(DEVICE_B), "device B streaming");
   });
+});
+
+describe("concurrent stream demand", () => {
+  it("treats a repeat demand for the same device as one start", async () => {
+    const { backend, manager } = makeManager();
+    backend.bootExternally(DEVICE_A);
+    const stream = manager as unknown as { startStream(udid: string): Promise<boolean> };
+    const [first, second] = await Promise.all([
+      stream.startStream(DEVICE_A),
+      stream.startStream(DEVICE_A),
+    ]);
+    expect([first, second]).toEqual([true, true]);
+    expect(manager.deviceStreamState).toBe("active");
+    expect(backend.callsOfKind("attachStream")).toHaveLength(1);
+  });
+
+  it.each(["first", "second"] as const)(
+    "keeps the winning demand when the %s attach detaches",
+    async (loser) => {
+      const { backend, manager } = makeManager();
+      backend.bootExternally(DEVICE_A);
+      const gate = deferred();
+      const attach = backend.attachStream.bind(backend);
+      backend.attachStream = async (udid, onFrame) => {
+        await gate.promise;
+        return attach(udid, onFrame);
+      };
+      await Promise.all([manager.attach(THREAD_A, DEVICE_A), manager.attach(THREAD_B, DEVICE_A)]);
+      await until(() => manager.deviceStreamState === "attaching", "the held stream attach");
+      await manager.detach(loser === "first" ? THREAD_A : THREAD_B);
+      gate.resolve();
+      await until(() => manager.deviceStreamState === "active", "the surviving stream");
+      const survivor = loser === "first" ? THREAD_B : THREAD_A;
+      expect(manager.deviceAttachmentState(survivor)).toBe("live");
+      expect(backend.hasStream(DEVICE_A)).toBe(true);
+    },
+  );
 });
 
 describe("explicit lifecycle state", () => {

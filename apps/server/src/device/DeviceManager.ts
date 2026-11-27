@@ -1624,9 +1624,13 @@ export class DeviceManager {
   private async startStream(udid: string): Promise<boolean> {
     if (this.disposed) return false;
     this.desiredStreamUdid = udid;
-    // A stream already on this device is not re-desired; the reconciler below
-    // settles the phase back to active.
-    if (this.streamLedger.state !== "active") this.streamLedger.transition("desired");
+    // Demand is idempotent: a second caller asking for the same device (or a
+    // queued one) joins the current desire instead of re-entering it. Only a
+    // stream that is not already demanded or coming up moves the phase.
+    const phase = this.streamLedger.state;
+    if (phase !== "active" && phase !== "desired" && phase !== "attaching") {
+      this.streamLedger.transition("desired");
+    }
     await this.queueStreamReconciliation();
     return this.activeStreamUdid === udid;
   }
