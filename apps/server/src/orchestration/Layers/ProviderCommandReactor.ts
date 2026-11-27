@@ -297,6 +297,10 @@ export function classifyProviderAttemptOutcome(
     case "ProviderValidationError":
     case "ProviderUnsupportedError":
     case "ProviderSessionNotFoundError":
+      // The adapter accepted the dispatch but its session exited before the turn owned the
+      // binding. The dispatch is provably dropped, so this is a rejection, not uncertainty:
+      // quarantining the thread here would hide every later queued message.
+    case "ProviderTurnRetiredError":
       return { _tag: "rejected", detail };
     case "ProviderAdapterProcessError":
       return (failure.value as ProviderAdapterProcessError).reason === "startup-failed"
@@ -308,6 +312,21 @@ export function classifyProviderAttemptOutcome(
     default:
       return { _tag: "uncertain", detail };
   }
+}
+
+/**
+ * The runtime retired a dispatch: its session exited while the send awaited the adapter's
+ * reply, so the adapter's turn can never run or settle. Classified by tag because the error
+ * lives in the provider layer and this reactor only sees it through a failure cause.
+ */
+export function isProviderTurnRetiredFailure(
+  failure: unknown,
+): failure is { readonly _tag: "ProviderTurnRetiredError"; readonly message?: string } {
+  return (
+    failure !== null &&
+    typeof failure === "object" &&
+    (failure as { readonly _tag?: unknown })._tag === "ProviderTurnRetiredError"
+  );
 }
 
 // Only conditional Stop has a durable, pinned provider target. Unwrap its
@@ -5741,6 +5760,7 @@ const make = Effect.gen(function* () {
                   classifyProviderAttemptOutcome(Exit.failCause(cause))._tag === "rejected";
                 const failedAntigravitySteer =
                   isNativeSteer && liveSession?.provider === "antigravity";
+                const retiredTurnDispatch = isProviderTurnRetiredFailure(failure);
                 if (event.payload.initialGoalStartedAt !== undefined) {
                   yield* pauseActiveThreadGoal({
                     threadId: event.payload.threadId,
@@ -5763,6 +5783,11 @@ const make = Effect.gen(function* () {
                     turnId: null,
                     createdAt: event.payload.createdAt,
                   });
+                if (retiredTurnDispatch) {
+                  if (isPendingQueuedDispatch) yield* clearPendingQueuedDispatch;
+                  yield* drainQueuedTurnsForSession(event.payload.threadId);
+                  return;
+                }
                 // A rejected attempt proves the child steer never reached the
                 // provider. The child may have completed after command admission;
                 // keep that terminal session and turn outcome intact.

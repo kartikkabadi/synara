@@ -58,6 +58,21 @@ describe("legacy provider blocker recovery", () => {
     expect(outcome._tag).toBe("rejected");
   });
 
+  it("classifies a retired turn dispatch as rejected, never uncertain", () => {
+    // The runtime dropped the dispatch because the session exited mid-send. Nothing is
+    // in doubt, so quarantining the thread would hide every later queued message.
+    const outcome = classifyProviderAttemptOutcome(
+      Exit.fail({
+        _tag: "ProviderTurnRetiredError",
+        operation: "ProviderService.sendTurn",
+        threadId: "thread-1",
+        turnId: "turn-retired",
+        message: "Provider turn turn-retired was retired before it could start",
+      } as never),
+    );
+    expect(outcome._tag).toBe("rejected");
+  });
+
   it("keeps process lifecycle failures uncertain", () => {
     const outcome = classifyProviderAttemptOutcome(
       Exit.fail(
