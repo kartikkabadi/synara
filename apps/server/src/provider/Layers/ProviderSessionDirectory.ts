@@ -8,6 +8,7 @@ import { Effect, Layer, Option, Schema } from "effect";
 
 import { ProviderSessionRuntimeRepository } from "../../persistence/Services/ProviderSessionRuntime.ts";
 import { ProviderSessionDirectoryPersistenceError, ProviderValidationError } from "../Errors.ts";
+import { DEFAULT_PERSISTED_SESSION_STATUS } from "../providerSessionStatus.ts";
 import {
   ProviderSessionDirectory,
   type ProviderRuntimeBinding,
@@ -168,7 +169,7 @@ const makeProviderSessionDirectory = Effect.gen(function* () {
           binding.adapterKey ??
           (providerChanged ? binding.provider : (existingRuntime?.adapterKey ?? binding.provider)),
         runtimeMode: binding.runtimeMode ?? existingRuntime?.runtimeMode ?? "full-access",
-        status: binding.status ?? compatibleRuntime?.status ?? "running",
+        status: binding.status ?? compatibleRuntime?.status ?? DEFAULT_PERSISTED_SESSION_STATUS,
         lifecycleGeneration:
           binding.lifecycleGeneration ?? compatibleRuntime?.lifecycleGeneration ?? "legacy",
         lastSeenAt: now,

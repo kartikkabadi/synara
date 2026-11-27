@@ -39,6 +39,10 @@ import {
 } from "@synara/contracts";
 import { reportReliabilityIssue } from "../../reliability";
 import {
+  bindingStatusForProviderSession as toRuntimeStatus,
+  bindingStatusForRuntimeEvent as runtimeStatusForEvent,
+} from "../providerSessionStatus";
+import {
   mergeProviderStartOptions,
   providerStartOptionsFromInstance,
   type ResolvedProviderInstance,
@@ -297,12 +301,6 @@ const decodeInputOrValidationError = <S extends Schema.Top>(input: {
         }),
     ),
   );
-
-function toRuntimeStatus(session: ProviderSession): "starting" | "running" | "stopped" | "error" {
-  if (session.status === "connecting") return "starting";
-  if (session.status === "closed") return "stopped";
-  return session.status === "error" ? "error" : "running";
-}
 
 function toRuntimePayloadFromSession(
   session: ProviderSession,
@@ -907,35 +905,6 @@ function isSubagentChildRuntimeEvent(event: ProviderRuntimeEvent): boolean {
     providerParentThreadId !== undefined &&
     providerThreadId !== providerParentThreadId
   );
-}
-
-function runtimeStatusForEvent(
-  event: ProviderRuntimeEvent,
-  activeTurnId?: unknown,
-): "running" | "stopped" | "error" {
-  switch (event.type) {
-    case "session.state.changed":
-      if (event.payload.state === "stopped") return "stopped";
-      return event.payload.state === "error" ? "error" : "running";
-    case "thread.state.changed":
-      if (event.payload.state === "error") return "error";
-      if (event.payload.state === "archived" || event.payload.state === "closed") return "stopped";
-      return event.payload.state === "compacted" &&
-        event.turnId === undefined &&
-        activeTurnId == null
-        ? "stopped"
-        : "running";
-    case "session.exited":
-    case "turn.completed":
-    case "turn.aborted":
-      // A completed turn can still carry a resume cursor, but it must not keep
-      // the desktop app treating the provider process as active after restart.
-      return "stopped";
-    case "runtime.error":
-      return "error";
-    default:
-      return "running";
-  }
 }
 
 function shouldRefreshResumeCursorForEvent(event: ProviderRuntimeEvent): boolean {

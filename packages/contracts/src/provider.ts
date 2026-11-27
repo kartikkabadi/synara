@@ -27,13 +27,14 @@ import {
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance";
 import { ProviderMentionReference, ProviderSkillReference } from "./providerDiscovery";
 
-const ProviderSessionStatus = Schema.Literals([
+export const ProviderSessionStatus = Schema.Literals([
   "connecting",
   "ready",
   "running",
   "error",
   "closed",
 ]);
+export type ProviderSessionStatus = typeof ProviderSessionStatus.Type;
 
 export const ProviderSession = Schema.Struct({
   provider: ProviderDriverKind,
