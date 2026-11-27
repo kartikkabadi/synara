@@ -15,6 +15,7 @@ import {
   type ServerDesktopUpdateStatus,
   type ThreadId,
 } from "@synara/contracts";
+import { isClaudeCacheReviewBlocking } from "@synara/shared/cacheReviewLifecycle";
 import { Effect, ServiceMap } from "effect";
 
 import { desktopUpdateBridgeAvailable, requestDesktopUpdate } from "./desktopUpdateBridge";
@@ -44,7 +45,7 @@ export function hasDesktopUpdateThreadWork(thread: DesktopUpdateThreadWork): boo
       thread.hasPendingApprovals === true ||
       thread.hasPendingUserInput === true ||
       thread.pendingInteractions?.some(isUnsettledPendingInteraction) === true ||
-      (thread.claudeCacheReview != null && thread.claudeCacheReview.status !== "failed"))
+      isClaudeCacheReviewBlocking(thread.claudeCacheReview?.status))
   );
 }
 

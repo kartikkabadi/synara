@@ -280,6 +280,10 @@
       "types": "./src/usageLimitMachine.ts",
       "import": "./src/usageLimitMachine.ts"
     },
+    "./cacheReviewLifecycle": {
+      "types": "./src/cacheReviewLifecycle.ts",
+      "import": "./src/cacheReviewLifecycle.ts"
+    },
     "./pendingInteractions": {
       "types": "./src/pendingInteractions.ts",
       "import": "./src/pendingInteractions.ts"

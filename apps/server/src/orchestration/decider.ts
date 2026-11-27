@@ -105,6 +105,10 @@ import {
   isUsageLimitTurnCancelled,
   resolveUsageLimitRecoveryState,
 } from "@synara/shared/usageLimitMachine";
+import {
+  canApplyClaudeCacheReviewEvent,
+  canCloseClaudeCacheReview,
+} from "@synara/shared/cacheReviewLifecycle";
 
 /** A targeted Stop must not inherit ownership from a newer admitted send. */
 function isDifferentUsageLimitStopTarget(
@@ -2717,7 +2721,7 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
       if (
         !review ||
         review.reviewId !== command.reviewId ||
-        (review.status !== "compacting" && review.status !== "uncertain") ||
+        !canCloseClaudeCacheReview(review.status) ||
         review.compactionTurnId !== command.turnId ||
         thread.archivedAt != null
       )
@@ -2758,7 +2762,7 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
         !review ||
         review.reviewId !== command.reviewId ||
         review.messageId !== command.messageId ||
-        (review.status !== "pending" && review.status !== "failed")
+        !canApplyClaudeCacheReviewEvent(review.status, "respond")
       )
         return [];
       const base = {
