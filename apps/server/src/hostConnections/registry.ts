@@ -1,5 +1,10 @@
 import { remoteUnaryRpc } from "./unaryRpc";
 import { classifyConnectionFailure } from "./failure";
+import {
+  HOST_CONNECTION_ATTENTION_STATES,
+  assertHostConnectionTransition,
+  hostConnectionRetryDelayMs,
+} from "./hostConnectionLifecycle";
 import type { RemoteResourcePool } from "./resourcePool";
 import { randomUUID } from "node:crypto";
 import type {
@@ -21,6 +26,11 @@ import type { CachedSessionCredential, DialedSession } from "./dialer";
 
 export const HOST_CONNECTION_WS_PATH_PREFIX = "/ws/remote/";
 export const REMOTE_ATTACHMENT_QUERY = "remoteAttachment";
+
+/** States that need their owner or account recovered before a dial can succeed. */
+const ATTENTION_STATES: ReadonlySet<HostConnectionState> = new Set(
+  HOST_CONNECTION_ATTENTION_STATES,
+);
 type Connector = (
   client: WsBootstrapNegotiateInput,
   signal: AbortSignal,
@@ -122,7 +132,7 @@ export class HostConnectionRegistry {
       !desired ||
       !desired.resourceFactory ||
       desired.lifetime.signal.aborted ||
-      ["revoked", "incompatible", "needs-sign-in", "stopped"].includes(desired.state)
+      ATTENTION_STATES.has(desired.state)
     )
       throw new Error("Remote resource connection is unavailable");
     if (desired.resource) {
@@ -160,7 +170,7 @@ export class HostConnectionRegistry {
   ): Promise<WsBootstrapNegotiateResult> {
     const desired = this.#desired.get(hostId);
     if (!desired) throw new Error("Connect to this host from the local controller first");
-    if (["needs-sign-in", "revoked", "incompatible", "stopped"].includes(desired.state))
+    if (ATTENTION_STATES.has(desired.state))
       throw new Error(`Remote connection requires attention: ${desired.state}`);
     if (desired.retryAt > Date.now())
       throw new Error("Remote reconnect is waiting for its retry deadline");
@@ -206,7 +216,10 @@ export class HostConnectionRegistry {
         credential: session.credential,
         expiresAtSeconds: session.credentialExpiresAtSeconds,
       };
-      desired.state = "connected";
+      if (desired.state !== "connected") {
+        assertHostConnectionTransition(desired.state, "connected");
+        desired.state = "connected";
+      }
       desired.failures = 0;
       desired.retryAt = 0;
       const id = this.add({ hostId, hostName: desired.hostName, session, client });
@@ -224,7 +237,11 @@ export class HostConnectionRegistry {
               entry.local?.readyState === WebSocket.OPEN &&
               entry.session.socket.readyState === WebSocket.OPEN,
           );
-        desired.state = keepConnected ? "connected" : failureState;
+        const nextState = keepConnected ? "connected" : failureState;
+        if (nextState !== desired.state) {
+          assertHostConnectionTransition(desired.state, nextState);
+          desired.state = nextState;
+        }
         if (failureState !== "reconnecting")
           void desired.resource?.then(
             (pool) => pool.close(),
@@ -233,7 +250,12 @@ export class HostConnectionRegistry {
         desired.failures++;
         desired.retryAt =
           failureState === "reconnecting"
-            ? Date.now() + Math.min(30_000, 500 * 2 ** Math.min(desired.failures, 6))
+            ? Date.now() +
+              hostConnectionRetryDelayMs({
+                intent: "interactive",
+                failures: desired.failures,
+                state: failureState,
+              })
             : 0;
         const view = this.#views.get(hostId);
         if (view) this.#views.set(hostId, { ...view, state: desired.state });
@@ -454,13 +476,17 @@ export class HostConnectionRegistry {
       const view = this.#views.get(entry.hostId);
       const desired = this.#desired.get(entry.hostId);
       if (view && desired) {
-        if (!["revoked", "incompatible", "needs-sign-in", "stopped"].includes(desired.state)) {
-          desired.state =
+        if (!ATTENTION_STATES.has(desired.state)) {
+          const nextState =
             code === 4503 || code === 4403 || code === 1008
               ? "revoked"
               : code === 1000 || code === 1001
                 ? "idle"
                 : "reconnecting";
+          if (nextState !== desired.state) {
+            assertHostConnectionTransition(desired.state, nextState);
+            desired.state = nextState;
+          }
         }
         this.#views.set(entry.hostId, { ...view, state: desired.state });
       } else this.#views.delete(entry.hostId);

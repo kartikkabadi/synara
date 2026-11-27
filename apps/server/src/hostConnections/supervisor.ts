@@ -1,37 +1,14 @@
 import type { HostConnectionState } from "@synara/contracts";
-import { isAccountRefusal } from "../accountRefusal";
-import { exponentialBackoffMs, jitterMs } from "../backoff";
+import { jitterMs } from "../backoff";
 import { classifyConnectionFailure } from "./failure";
+import {
+  hostConnectionRetryDelayMs,
+  isHostConnectionAttentionState,
+} from "./hostConnectionLifecycle";
 import type { HostConnectionsPort } from "./port";
 import type { HostConnectionRegistry } from "./registry";
 
-/** Background retries keep today's 30 s cap through this many failures in a row. */
-const FAST_RETRY_FAILURES = 10;
-/** A host down for minutes, or one the account refuses, is retried no less often than this. */
-const SLOW_RETRY_MAX_MS = 5 * 60_000;
-
-const ATTENTION_STATES: ReadonlySet<HostConnectionState> = new Set([
-  "needs-sign-in",
-  "revoked",
-  "incompatible",
-  "stopped",
-]);
-
-/** Delay before the next background dial; explicit connects never wait on it. */
-export function backgroundRetryDelayMs(failures: number, error: unknown): number {
-  if (isAccountRefusal(error)) return exponentialBackoffMs(failures, 60_000, SLOW_RETRY_MAX_MS);
-  if (failures <= FAST_RETRY_FAILURES) return exponentialBackoffMs(failures + 1, 1_000, 30_000);
-  return exponentialBackoffMs(failures - FAST_RETRY_FAILURES + 1, 30_000, SLOW_RETRY_MAX_MS);
-}
-
-/**
- * States that usually need the owner (sign-in, revoked trust, incompatible builds) are
- * still retried slowly, because a sleeping or restarting host and an auto-updating build
- * can produce them too.
- */
-export function attentionRetryDelayMs(failures: number): number {
-  return exponentialBackoffMs(failures, 60_000, SLOW_RETRY_MAX_MS);
-}
+export { attentionRetryDelayMs, backgroundRetryDelayMs } from "./hostConnectionLifecycle";
 
 /** Restores persisted intent and retries failures without a renderer.
  * Idle verified relationships need no open RPC stream. At most two background
@@ -50,9 +27,12 @@ export function superviseHostConnections(
     // Each failure state keeps its own backoff, so a woken host is not held at the slow cadence.
     const count = previous?.state === state ? previous.count + 1 : 1;
     const delay = jitterMs(
-      ATTENTION_STATES.has(state)
-        ? attentionRetryDelayMs(count)
-        : backgroundRetryDelayMs(count, error),
+      hostConnectionRetryDelayMs({
+        intent: "background",
+        failures: count,
+        state,
+        error,
+      }),
     );
     failures.set(hostId, { count, retryAt: Date.now() + delay, state });
     // One line per state change keeps the local log useful without repeating every retry.
@@ -84,7 +64,7 @@ export function superviseHostConnections(
           continue;
         const status = registry.status(host.hostId);
         if (registry.hasConnector(host.hostId)) {
-          if (ATTENTION_STATES.has(status.state)) {
+          if (isHostConnectionAttentionState(status.state)) {
             // A live renderer or tool reached this state; wait one slow interval before
             // replacing the relationship so an owner action is not raced.
             if (!failures.has(host.hostId)) {
