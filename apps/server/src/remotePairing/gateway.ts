@@ -92,15 +92,26 @@ export function acceptRemotePairing(
     observedStatus = advanceRemotePairingStatus(observedStatus, lifecycle);
     if (lifecycle === "revoked" || lifecycle === "expired")
       throw new Error("Invitation unavailable");
-    const approved =
-      lifecycle === "approved" &&
-      (await Effect.runPromise(trust.authorize(scope, current.device.deviceJkt)));
+    // An approved invitation is only one half of the result: the device's own
+    // trust record decides whether this socket may connect. Distinguish a
+    // revoked approval from connections being switched off, so the client never
+    // keeps polling for an approval that no longer exists.
+    let status: "approved" | "pending" | "revoked" | "disabled" = "pending";
+    if (lifecycle === "approved") {
+      const authorized = await Effect.runPromise(trust.authorize(scope, current.device.deviceJkt));
+      if (authorized !== undefined) {
+        status = "approved";
+      } else {
+        const allowsConnections = await Effect.runPromise(trust.allowsConnections(scope));
+        status = allowsConnections ? "revoked" : "disabled";
+      }
+    }
     if (closed) return;
     socket.send(
       JSON.stringify({
         v: 2,
         type: "pairing_status",
-        state: approved ? "approved" : "pending",
+        state: status,
         deviceJkt: context.device.deviceJkt,
       }),
     );
