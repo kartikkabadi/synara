@@ -70,6 +70,8 @@ export interface TerminalRuntimeEntry {
   titleInputBuffer: string;
   hasHandledExit: boolean;
   runtimeStatus: TerminalRuntimeStatus;
+  /** Bumped by exit, error, reconnect, and each new replay; stale replays are dropped. */
+  replayGeneration: number;
   opened: boolean;
   disposed: boolean;
   resizeObserver: ResizeObserver | null;

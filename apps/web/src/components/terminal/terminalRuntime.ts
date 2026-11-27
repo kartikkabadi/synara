@@ -40,6 +40,7 @@ import {
 import { addWsTransportStateListener } from "../../wsTransportEvents";
 import {
   assertTerminalRuntimeTransition,
+  completeTerminalReplay,
   terminalRuntimeTransitionIsNoop,
 } from "./terminalRuntimeMachine";
 import {
@@ -112,6 +113,10 @@ function setRuntimeStatus(
 ) {
   if (terminalRuntimeTransitionIsNoop(entry.runtimeStatus, status)) return;
   assertTerminalRuntimeTransition(entry.runtimeStatus, status);
+  // Exit, error and a reconnect invalidate any replay still queued on the
+  // terminal: its completion must not mark the pane ready afterwards.
+  if (status === "exited" || status === "error" || status === "connecting")
+    entry.replayGeneration += 1;
   entry.runtimeStatus = status;
   entry.callbacks.onTerminalRuntimeStatusChange?.(entry.terminalId, status);
 }
@@ -202,6 +207,19 @@ function buildOpenInput(entry: TerminalRuntimeEntry) {
   };
 }
 
+function finishTerminalReplay(
+  entry: TerminalRuntimeEntry,
+  generation: number,
+  onParsed?: () => void,
+): void {
+  completeTerminalReplay({
+    disposed: entry.disposed,
+    startedGeneration: generation,
+    currentGeneration: entry.replayGeneration,
+    ...(onParsed ? { onParsed } : {}),
+  });
+}
+
 function replaySnapshot(
   entry: TerminalRuntimeEntry,
   snapshot: TerminalSessionSnapshot,
@@ -211,7 +229,9 @@ function replaySnapshot(
   const payload = snapshotReplayPayload(snapshot);
   if (payload.length > 0) {
     setRuntimeStatus(entry, "replaying");
-    entry.terminal.write(payload, onParsed);
+    // A newer replay owns the pane from here; this one's completion is stale.
+    const generation = ++entry.replayGeneration;
+    entry.terminal.write(payload, () => finishTerminalReplay(entry, generation, onParsed));
     return;
   }
   onParsed?.();
@@ -845,6 +865,7 @@ export function createRuntimeEntry(config: TerminalRuntimeConfig): TerminalRunti
     titleInputBuffer: "",
     hasHandledExit: false,
     runtimeStatus: "connecting",
+    replayGeneration: 0,
     opened: false,
     disposed: false,
     resizeObserver: null,

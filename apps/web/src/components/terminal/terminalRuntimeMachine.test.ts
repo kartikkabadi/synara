@@ -11,6 +11,8 @@ import {
   canTransitionTerminalRuntime,
   isTerminalRuntimeStatus,
   TERMINAL_RUNTIME_TRANSITIONS,
+  completeTerminalReplay,
+  terminalReplayCompletionIsCurrent,
   terminalRuntimeIsBusy,
   terminalRuntimeTransitionIsNoop,
 } from "./terminalRuntimeMachine";
@@ -48,6 +50,43 @@ describe("terminal runtime lifecycle matrix", () => {
       });
     }
   }
+
+  it("drops a replay completion from before an exit", () => {
+    let applied = 0;
+    // Exit bumped the generation from 3 to 4 after this replay was queued.
+    completeTerminalReplay({
+      disposed: false,
+      startedGeneration: 3,
+      currentGeneration: 4,
+      onParsed: () => {
+        applied += 1;
+      },
+    });
+    expect(applied).toBe(0);
+    // The matching generation still completes (a live replay).
+    completeTerminalReplay({
+      disposed: false,
+      startedGeneration: 4,
+      currentGeneration: 4,
+      onParsed: () => {
+        applied += 1;
+      },
+    });
+    expect(applied).toBe(1);
+  });
+
+  it("drops a replay completion superseded by a newer replay", () => {
+    let applied = 0;
+    completeTerminalReplay({
+      disposed: false,
+      startedGeneration: 6,
+      currentGeneration: 7,
+      onParsed: () => {
+        applied += 1;
+      },
+    });
+    expect(applied).toBe(0);
+  });
 
   it("treats connecting and replaying as busy, the rest as settled", () => {
     expect(STATUSES.filter(terminalRuntimeIsBusy)).toEqual(["connecting", "replaying"]);

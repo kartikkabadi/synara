@@ -58,6 +58,36 @@ export function terminalRuntimeTransitionIsNoop(
   return from === to;
 }
 
+/**
+ * A queued replay completion belongs to the generation that wrote it. Exit,
+ * error, a reconnect, or a newer replay bumps the generation, and the stale
+ * callback must not revive a dead pane as ready.
+ */
+export function terminalReplayCompletionIsCurrent(input: {
+  readonly startedGeneration: number;
+  readonly currentGeneration: number;
+}): boolean {
+  return input.startedGeneration === input.currentGeneration;
+}
+
+/** Apply a queued replay completion only when its generation still owns the pane. */
+export function completeTerminalReplay(input: {
+  readonly disposed: boolean;
+  readonly startedGeneration: number;
+  readonly currentGeneration: number;
+  readonly onParsed?: () => void;
+}): void {
+  if (input.disposed) return;
+  if (
+    !terminalReplayCompletionIsCurrent({
+      startedGeneration: input.startedGeneration,
+      currentGeneration: input.currentGeneration,
+    })
+  )
+    return;
+  input.onParsed?.();
+}
+
 /** The pane is showing live output or actively settling a reconnect. */
 export function terminalRuntimeIsBusy(status: TerminalRuntimeStatus): boolean {
   return status === "connecting" || status === "replaying";
