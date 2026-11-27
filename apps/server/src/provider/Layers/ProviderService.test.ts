@@ -12416,6 +12416,102 @@ it.effect("settles the replacement's completion after the exited turn is retired
   }),
 );
 
+it.effect("settles the replacement after a start-only exit retires its turn", () =>
+  Effect.gen(function* () {
+    const threadId = asThreadId("dispatch-start-only-exit");
+    const startInput = {
+      threadId,
+      provider: "codex" as const,
+      runtimeMode: "full-access" as const,
+    };
+
+    yield* Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      yield* provider.startSession(threadId, startInput);
+      yield* routing.codex.waitForRuntimeSubscribers();
+      const runtimeA = Option.getOrThrow(yield* directory.getBinding(threadId));
+
+      // A's start event arrives before the adapter replies to its send.
+      const aInFlight = yield* Deferred.make<void>();
+      const releaseA = yield* Deferred.make<void>();
+      routing.codex.sendTurn.mockImplementationOnce(() =>
+        Deferred.succeed(aInFlight, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseA)),
+          Effect.as({ threadId, turnId: asTurnId("turn-start-only-a") }),
+        ),
+      );
+      const sendA = yield* provider
+        .sendTurn({ threadId, input: "a" })
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(aInFlight);
+
+      routing.codex.emit({
+        type: "turn.started",
+        eventId: asEventId("dispatch-start-only-exit-start"),
+        provider: "codex",
+        threadId,
+        turnId: asTurnId("turn-start-only-a"),
+        lifecycleGeneration: runtimeA.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: {},
+      });
+      yield* sleep(20);
+
+      // A exits before its send reply, so the reply is retired, not persisted.
+      routing.codex.emit({
+        type: "session.exited",
+        eventId: asEventId("dispatch-start-only-exit-exit"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: runtimeA.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { exitKind: "graceful" },
+      });
+      yield* sleep(20);
+      yield* Deferred.succeed(releaseA, undefined);
+      const aOutcome = yield* Fiber.join(sendA);
+      assert.equal(aOutcome._tag, "Failure");
+      if (aOutcome._tag === "Failure") {
+        assert.equal(aOutcome.failure._tag, "ProviderTurnRetiredError");
+      }
+
+      // Replacement B starts and sends its own turn.
+      yield* provider.startSession(threadId, startInput);
+      const runtimeB = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.notEqual(runtimeB.lifecycleGeneration, runtimeA.lifecycleGeneration);
+      routing.codex.sendTurn.mockImplementationOnce(() =>
+        Effect.succeed({ threadId, turnId: asTurnId("turn-start-only-b") }),
+      );
+      yield* provider.sendTurn({ threadId, input: "b" });
+      const claimed = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.equal(
+        asRuntimePayloadRecord(claimed.runtimePayload).activeTurnId,
+        "turn-start-only-b",
+      );
+
+      // B's completion has no turn id, so a surviving dead turn would make it
+      // look ambiguous and leave B running.
+      routing.codex.emit({
+        type: "turn.completed",
+        eventId: asEventId("dispatch-start-only-exit-completion"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: runtimeB.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { state: "completed" },
+      });
+      yield* sleep(20);
+
+      const after = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.equal(after.lifecycleGeneration, runtimeB.lifecycleGeneration);
+      assert.equal(asRuntimePayloadRecord(after.runtimePayload).lastRuntimeEvent, "turn.completed");
+      assert.notEqual(after.status, "running");
+      assert.isNull(asRuntimePayloadRecord(after.runtimePayload).activeTurnId);
+    }).pipe(Effect.provide(routing.rawLayer));
+  }),
+);
+
 const idleSweep = makeProviderServiceLayer({ runtimeIdleStopMs: 60_000 });
 idleSweep.layer("ProviderServiceLive idle sweep ownership", (it) => {
   it.effect("claims stop-in-flight and cleanup before an idle sweep tears down", () =>

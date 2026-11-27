@@ -2276,9 +2276,26 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           Effect.gen(function* () {
             if (event.type === "turn.started" && event.turnId !== undefined) {
               const dispatchState = getDispatchState(event.threadId);
-              if (!dispatchState.outstandingTurns.has(String(event.turnId))) {
-                dispatchState.outstandingTurns.set(String(event.turnId), undefined);
-              }
+              const startTurnId = String(event.turnId);
+              // A start can arrive before the adapter replies to its send, so
+              // the dispatch's own result has not recorded ownership yet.
+              // Attribute the turn to the runtime the event names, but only when
+              // a dispatch routed to that runtime is still in flight: otherwise
+              // a stale runtime's start could hand the turn to an exit that does
+              // not own it.
+              const ownsStart =
+                event.lifecycleGeneration !== undefined &&
+                Array.from(dispatchState.inFlightGenerations).some(
+                  (generation) =>
+                    dispatchState.dispatchLifecycleGenerations.get(generation) ===
+                    event.lifecycleGeneration,
+                );
+              dispatchState.outstandingTurns.set(
+                startTurnId,
+                ownsStart
+                  ? event.lifecycleGeneration
+                  : dispatchState.outstandingTurns.get(startTurnId),
+              );
             }
             if (
               (event.type === "turn.completed" || event.type === "turn.aborted") &&
