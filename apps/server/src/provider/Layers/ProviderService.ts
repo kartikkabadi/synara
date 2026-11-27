@@ -42,6 +42,7 @@ import {
   bindingStatusForProviderSession as toRuntimeStatus,
   bindingStatusForRuntimeEvent as runtimeStatusForEvent,
 } from "../providerSessionStatus";
+import { RuntimeIdleLifecycle, isRuntimeIdleStopInProgress } from "../providerRuntimeIdleLifecycle";
 import {
   mergeProviderStartOptions,
   providerStartOptionsFromInstance,
@@ -1097,10 +1098,16 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     const runtimeIdleTimers = new Map<ThreadId, ReturnType<typeof setTimeout>>();
     const liveRuntimeTaskIds = new Map<ThreadId, Set<string>>();
     const runtimeTaskSettlementWaiters = new Map<ThreadId, Set<() => void>>();
-    // Fired idle callbacks outlive their timer map entry, so use generations to
-    // invalidate async stop work when new user work starts in that gap.
-    const runtimeIdleGenerations = new Map<ThreadId, symbol>();
-    const runtimeIdleCleanupGenerations = new Map<ThreadId, symbol>();
+    // Fired idle callbacks outlive their timer map entry, so each thread's
+    // pending stop is one owner: the generation invalidates async stop work when
+    // new user work starts in that gap, and the lifecycle is the phase that
+    // work is in. Keeping both on one entry stops the timer, fence and cleanup
+    // checks from disagreeing about which pass is current.
+    interface RuntimeIdleOwner {
+      readonly generation: symbol;
+      readonly lifecycle: RuntimeIdleLifecycle;
+    }
+    const runtimeIdleOwners = new Map<ThreadId, RuntimeIdleOwner>();
     const runtimeIdleStopsInFlight = new Map<ThreadId, Promise<void>>();
     const providerInterruptionFences = new Map<ThreadId, ProviderInterruptionFence>();
     const targetedChildInterruptTombstones = new Map<string, TargetedChildInterruptTombstone>();
@@ -1108,26 +1115,40 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       0,
       options?.runtimeIdleStopMs ?? PROVIDER_RUNTIME_IDLE_STOP_MS,
     );
-    let stopIdleRuntimeSession:
-      | ((threadId: ThreadId, generation: symbol, cleanupStarted?: boolean) => void)
-      | null = null;
+    let stopIdleRuntimeSession: ((threadId: ThreadId, generation: symbol) => void) | null = null;
 
-    const invalidateRuntimeIdleGeneration = (threadId: ThreadId): symbol => {
-      const generation = Symbol(String(threadId));
-      runtimeIdleCleanupGenerations.delete(threadId);
-      runtimeIdleGenerations.set(threadId, generation);
-      return generation;
+    const invalidateRuntimeIdleGeneration = (threadId: ThreadId): RuntimeIdleOwner => {
+      // Whatever pass was pending is no longer current; its late callbacks see
+      // a different generation. A settled owner that new work claims goes back
+      // to active through the same invalidation.
+      runtimeIdleOwners.get(threadId)?.lifecycle.invalidate();
+      const owner: RuntimeIdleOwner = {
+        generation: Symbol(String(threadId)),
+        lifecycle: new RuntimeIdleLifecycle("active"),
+      };
+      runtimeIdleOwners.set(threadId, owner);
+      return owner;
     };
 
     const isRuntimeIdleGenerationCurrent = (threadId: ThreadId, generation: symbol): boolean =>
-      runtimeIdleGenerations.get(threadId) === generation;
+      runtimeIdleOwners.get(threadId)?.generation === generation;
 
-    const retireRuntimeIdleGeneration = (threadId: ThreadId, generation?: symbol): void => {
-      if (generation === undefined || isRuntimeIdleGenerationCurrent(threadId, generation)) {
-        runtimeIdleGenerations.delete(threadId);
-        runtimeIdleCleanupGenerations.delete(threadId);
-      }
+    /** Drop one pass, recording why it stopped owning the thread. */
+    const settleRuntimeIdleGeneration = (
+      threadId: ThreadId,
+      generation: symbol | undefined,
+      outcome: "stopped" | "invalidated",
+    ): void => {
+      const owner = runtimeIdleOwners.get(threadId);
+      if (owner === undefined) return;
+      if (generation !== undefined && owner.generation !== generation) return;
+      if (outcome === "stopped") owner.lifecycle.stop();
+      else owner.lifecycle.invalidate();
+      runtimeIdleOwners.delete(threadId);
     };
+
+    const retireRuntimeIdleGeneration = (threadId: ThreadId, generation?: symbol): void =>
+      settleRuntimeIdleGeneration(threadId, generation, "invalidated");
 
     const clearRuntimeIdleTimer = (threadId: ThreadId) => {
       invalidateRuntimeIdleGeneration(threadId);
@@ -1152,7 +1173,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         return;
       }
 
-      const generation = invalidateRuntimeIdleGeneration(threadId);
+      const owner = invalidateRuntimeIdleGeneration(threadId);
+      owner.lifecycle.arm();
+      const generation = owner.generation;
       const timer = setTimeout(() => {
         runtimeIdleTimers.delete(threadId);
         stopIdleRuntimeSession?.(threadId, generation);
@@ -1468,7 +1491,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           clearLiveRuntimeTasks(event.threadId);
           // Adapters may emit this before descendant cleanup is verified.
           // An owned idle teardown must keep its retry until the barrier passes.
-          if (runtimeIdleCleanupGenerations.has(event.threadId)) {
+          if (runtimeIdleOwners.get(event.threadId)?.lifecycle.state === "cleanup") {
             return;
           }
           clearRuntimeIdleTimer(event.threadId);
@@ -5065,7 +5088,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                   }),
                 );
                 lease.commit();
-                retireRuntimeIdleGeneration(input.threadId, expectedIdleGeneration);
+                // The runtime stop was verified; the pass ends `stopped`, not
+                // merely invalidated.
+                settleRuntimeIdleGeneration(input.threadId, expectedIdleGeneration, "stopped");
               }),
             Effect.gen(function* () {
               if (!isExpectedIdleStopCurrent()) return;
@@ -5234,7 +5259,8 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             }
             const displacedTimer = runtimeIdleTimers.has(rawInput.threadId);
             clearRuntimeIdleTimer(rawInput.threadId);
-            const generation = runtimeIdleGenerations.get(rawInput.threadId)!;
+            const generation = runtimeIdleOwners.get(rawInput.threadId)?.generation;
+            if (generation === undefined) return Effect.void;
             return stopRuntimeSessionInternal(rawInput, generation).pipe(
               Effect.ensuring(
                 Effect.sync(() => {
@@ -5264,10 +5290,19 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         }),
       );
 
-    stopIdleRuntimeSession = (threadId, generation, cleanupStarted = false) => {
+    stopIdleRuntimeSession = (threadId, generation) => {
+      // A retry continues the same owner: a pass that already reached cleanup
+      // resumes there instead of reopening the stop. Early returns end the pass
+      // by invalidating it, which is the only way a pass stops owning the thread
+      // without a verified runtime stop.
       const stopEffect = Effect.gen(function* () {
-        if (!isRuntimeIdleGenerationCurrent(threadId, generation)) {
+        const owner = runtimeIdleOwners.get(threadId);
+        if (!owner || owner.generation !== generation) {
           return;
+        }
+        const idle = owner.lifecycle;
+        if (!isRuntimeIdleStopInProgress(idle.state)) {
+          idle.beginStop();
         }
         const binding = Option.getOrUndefined(yield* directory.getBinding(threadId));
         if (!binding) {
@@ -5287,7 +5322,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         // Once cleanup starts the adapter can disappear from listSessions
         // before its descendants exit. The same idle generation still owns
         // that cleanup; new work invalidates it before acquiring the lease.
-        if (cleanupStarted) {
+        if (idle.state === "cleanup") {
           yield* stopRuntimeSessionInternal({ threadId }, generation);
           return;
         }
@@ -5319,8 +5354,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           return;
         }
 
-        cleanupStarted = true;
-        runtimeIdleCleanupGenerations.set(threadId, generation);
+        idle.beginCleanup();
         yield* stopRuntimeSessionInternal({ threadId }, generation);
       }).pipe(
         Effect.catchCause((cause) => {
@@ -5331,7 +5365,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             const timer = setTimeout(
               () => {
                 runtimeIdleTimers.delete(threadId);
-                stopIdleRuntimeSession?.(threadId, generation, cleanupStarted);
+                stopIdleRuntimeSession?.(threadId, generation);
               },
               Math.max(1_000, Math.min(runtimeIdleStopMs, 30_000)),
             );
@@ -5808,8 +5842,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           ])) {
             clearLiveRuntimeTasks(threadId);
           }
-          runtimeIdleGenerations.clear();
-          runtimeIdleCleanupGenerations.clear();
+          runtimeIdleOwners.clear();
           runtimeIdleStopsInFlight.clear();
           stopIdleRuntimeSession = null;
         }).pipe(
