@@ -4903,6 +4903,13 @@ export function makeDevinAdapter(
           if (Cause.hasInterruptsOnly(compactResult.cause)) {
             return yield* Effect.failCause(compactResult.cause);
           }
+          // Closing a load-resumed runtime releases the central replay gate.
+          // That release reaches the prompt as a request error rather than an
+          // interrupt, but teardown must retain interruption semantics and
+          // avoid publishing a stale compaction failure after the stop.
+          if (ctx.stopped) {
+            return yield* Effect.interrupt;
+          }
           const squashed = Cause.squash(compactResult.cause);
           const detail = squashed instanceof Error ? squashed.message : String(squashed);
           return yield* failDevinCompaction(ctx, "Context compaction failed", detail);

@@ -4526,3 +4526,61 @@ it("marks all owned descendants locally stopped and preserves their reconciliati
     ),
   );
 });
+
+it("does not publish a compaction failure after the Devin session is stopped", async () => {
+  const promptStarted = Effect.runSync(Deferred.make<void>());
+  const releasePrompt = Effect.runSync(Deferred.make<void>());
+  let promptCalls = 0;
+  const runtime = makeLifecycleAcpRuntime(() =>
+    Effect.gen(function* () {
+      promptCalls += 1;
+      if (promptCalls === 1) {
+        yield* Deferred.succeed(promptStarted, undefined);
+        yield* Deferred.await(releasePrompt);
+        return yield* Effect.fail(
+          new AcpRequestError({ code: -32000, errorMessage: "session closed" }),
+        );
+      }
+      return { stopReason: "end_turn" } as Acp.PromptResponse;
+    }),
+  );
+
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const adapter = yield* DevinAdapter;
+        const threadId = ThreadId.makeUnsafe("thread-devin-compact-stopped");
+        const events: ProviderRuntimeEvent[] = [];
+        yield* adapter.streamEvents.pipe(
+          Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+          Effect.forkScoped,
+        );
+        yield* adapter.startSession({
+          provider: "devin",
+          threadId,
+          runtimeMode: "full-access",
+          cwd: process.cwd(),
+        });
+        const compaction = yield* adapter.compactThread!(threadId).pipe(
+          Effect.exit,
+          Effect.forkChild,
+        );
+        yield* Deferred.await(promptStarted);
+        yield* adapter.stopSession(threadId);
+        yield* Deferred.succeed(releasePrompt, undefined);
+        const exit = yield* Fiber.join(compaction);
+        yield* Effect.sleep("10 millis");
+
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(
+          events.filter(
+            (event) =>
+              event.type === "item.completed" &&
+              (event.payload as { itemType?: string }).itemType === "context_compaction" &&
+              (event.payload as { status?: string }).status === "failed",
+          ),
+        ).toHaveLength(0);
+      }).pipe(Effect.provide(makeDevinAdapterTestLayer(runtime))),
+    ),
+  );
+});
