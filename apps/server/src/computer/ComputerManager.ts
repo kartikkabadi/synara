@@ -4016,13 +4016,14 @@ export class ComputerManager {
       if (state) state.paneSurfaced = false;
     }
     if (changed) this.publishOwnershipCached();
-    // The last background target is gone and no desktop lease is held: the
-    // ownership period ends here, in the manager and in the ledger.
+    // The ownership period ends only when the whole background map is empty
+    // and no desktop lease is held. Another owner's target keeps the manager
+    // background-leased even though this owner just released its last one.
     if (
       changed &&
       this.lease === null &&
       this.leaseLedger.state === "background-leased" &&
-      ![...this.backgroundLeases.values()].some((lease) => lease.threadId === owner)
+      this.backgroundLeases.size === 0
     ) {
       this.leaseLedger.transition("released");
       this.leaseLedger.transition("free");

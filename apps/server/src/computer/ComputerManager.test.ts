@@ -166,6 +166,29 @@ describe("ComputerManager window-scoped typing", () => {
 });
 
 describe("ComputerManager background task ownership", () => {
+  it("stays background-leased while another owner still holds a target", async () => {
+    const backend = backgroundTargetBackend();
+    const manager = new ComputerManager({ backend });
+    try {
+      await manager.click("a", { windowId: "editor-a", x: 20, y: 50 });
+      await manager.click("b", { windowId: "editor-b", x: 420, y: 50 });
+      expect(manager.desktopLeaseState).toBe("background-leased");
+
+      // Releasing one owner's target is not the end of the ownership period
+      // while another thread still holds one.
+      await manager.releaseDesktopControl("a");
+      expect(manager.desktopLeaseState).toBe("background-leased");
+      await expect(
+        manager.click("b", { windowId: "editor-b", x: 430, y: 60 }),
+      ).resolves.toBeDefined();
+
+      await manager.releaseDesktopControl("b");
+      expect(manager.desktopLeaseState).toBe("free");
+    } finally {
+      await manager.dispose();
+    }
+  });
+
   it("lets separate apps progress while protecting one app's keyboard and modal state", async () => {
     const backend = backgroundTargetBackend();
     const manager = new ComputerManager({ backend });
