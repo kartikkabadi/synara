@@ -1906,6 +1906,36 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         threadId: String(input.threadId),
         turnId: input.turnId,
       });
+    /**
+     * Cut every dispatch loose from a binding whose session just exited.
+     *
+     * Called under the binding lock as soon as the exit event is accepted, and
+     * before the fallible binding write. The floor must not depend on that write:
+     * if it fails, a dispatch that was already in flight would otherwise come
+     * back, pass its lock check and persist a running turn for a runtime that no
+     * longer exists.
+     */
+    const invalidateTurnDispatchesForExit = (threadId: ThreadId): void => {
+      const dispatchState = dispatchStateByThread.get(threadId);
+      if (dispatchState) {
+        // Invalidate adapter calls that were already in flight when the session
+        // exited, then retain only the generations needed for their eventual
+        // settlement/cleanup.
+        dispatchState.latestGeneration = dispatchState.nextGeneration + 1;
+        dispatchState.nextGeneration = dispatchState.latestGeneration;
+        dispatchState.exitGenerationFloor = dispatchState.latestGeneration;
+        dispatchState.outstandingTurnIds.clear();
+        // A retained result cannot be written after the session exited, so
+        // settle each discarded generation before clearing it.
+        for (const generation of dispatchState.successfulResults.keys()) {
+          dispatchState.settlements.get(generation)?.discard();
+          dispatchState.settlements.delete(generation);
+        }
+        dispatchState.successfulResults.clear();
+      }
+      recentlyCompletedTurnsByThread.delete(threadId);
+      cleanupDispatchState(threadId);
+    };
     const hasAmbiguousTerminalTurn = (threadId: ThreadId): boolean => {
       const state = dispatchStateByThread.get(threadId);
       return (
@@ -2284,6 +2314,12 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             const preserveShutdownStop =
               shutdownStartedAt !== undefined && eventStatus === "running";
 
+            // A confirmed exit retires every in-flight dispatch before the
+            // fallible write below, so a failed write cannot resurrect one.
+            if (event.type === "session.exited") {
+              invalidateTurnDispatchesForExit(event.threadId);
+            }
+
             yield* directory.upsert({
               threadId: event.threadId,
               provider: binding.provider,
@@ -2311,27 +2347,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 version: runtimeCursorWriteVersion,
                 resumeCursor: liveResumeCursor,
               });
-            }
-            if (event.type === "session.exited") {
-              const dispatchState = dispatchStateByThread.get(event.threadId);
-              if (dispatchState) {
-                // Invalidate adapter calls that were already in flight when the
-                // session exited, then retain only the generations needed for
-                // their eventual settlement/cleanup.
-                dispatchState.latestGeneration = dispatchState.nextGeneration + 1;
-                dispatchState.nextGeneration = dispatchState.latestGeneration;
-                dispatchState.exitGenerationFloor = dispatchState.latestGeneration;
-                dispatchState.outstandingTurnIds.clear();
-                // A retained result cannot be written after the session exited,
-                // so settle each discarded generation before clearing it.
-                for (const generation of dispatchState.successfulResults.keys()) {
-                  dispatchState.settlements.get(generation)?.discard();
-                  dispatchState.settlements.delete(generation);
-                }
-                dispatchState.successfulResults.clear();
-              }
-              recentlyCompletedTurnsByThread.delete(event.threadId);
-              cleanupDispatchState(event.threadId);
             }
             reconcileRuntimeIdleTimer(event);
           }),
