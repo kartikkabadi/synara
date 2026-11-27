@@ -59,6 +59,27 @@ describe("a viewerless attach", () => {
     manager.subscribeFrames(DEVICE_B, viewer());
     await until(() => backend.hasStream(DEVICE_B), "device B streaming");
   });
+
+  it("retries a deferred attach when the viewer arrives before the display", async () => {
+    const backend = new FakeDeviceBackend();
+    const manager = new DeviceManager({ backend, attachDeadlineMs: 200, attachRetryMs: 1 });
+    backend.bootExternally(DEVICE_B);
+    await manager.attach(THREAD_B, DEVICE_B, "agent");
+    await until(() => manager.deviceAttachmentState(THREAD_B) === "deferred", "deferred attach");
+
+    // The pane opens while the simulator still has no display to publish, so
+    // the first woken attempt is a transient failure. It must enter a wait
+    // phase from `connecting`; from `deferred` the table rejects that edge and
+    // the retry died inside the error handler, leaving the pane blank.
+    backend.failNextStream("display has no framebuffer surface yet");
+    manager.subscribeFrames(DEVICE_B, viewer());
+
+    await until(() => backend.hasStream(DEVICE_B), "the retried stream");
+    expect(manager.deviceAttachmentState(THREAD_B)).toBe("live");
+    expect(manager.deviceStreamState).toBe("active");
+    expect((await manager.getThreadState(THREAD_B)).attachPhase).toBeNull();
+    await manager.dispose();
+  });
 });
 
 describe("repeat detach", () => {

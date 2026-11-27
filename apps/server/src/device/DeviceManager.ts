@@ -654,6 +654,14 @@ export class DeviceManager {
         return;
       }
 
+      // A viewer or a new demand woke a deferred attachment: it is coming up
+      // again, so a transient failure must have a wait phase it can enter
+      // instead of hitting `deferred -> waiting-for-display` inside the catch.
+      if (attachment.attachLedger.state === "deferred") {
+        attachment.attachLedger.transition("connecting");
+        await this.publish(threadId);
+      }
+
       try {
         const started = await this.startStream(udid);
         if (!started) return;
