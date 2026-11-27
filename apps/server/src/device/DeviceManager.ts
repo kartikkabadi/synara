@@ -683,6 +683,21 @@ export class DeviceManager {
         }
       }
 
+      // A live attachment whose capture stopped when its last viewer closed is
+      // starting again. `live` has no edge to a wait phase, so enter
+      // connecting first: a slow display then lands in waiting-for-display
+      // instead of throwing inside the retry's error handler.
+      if (attachment.attachLedger.state === "live") {
+        attachment.attachLedger.transition("connecting");
+        await this.publish(threadId);
+        if (attachment.attachToken !== token || attachment.attachedDeviceUdid !== udid) return;
+        if (this.wouldStealStream(udid)) {
+          attachment.attachLedger.transition("live");
+          await this.publish(threadId);
+          return;
+        }
+      }
+
       try {
         const started = await this.startStream(udid);
         if (!started) return;

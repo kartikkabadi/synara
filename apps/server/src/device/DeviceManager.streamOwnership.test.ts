@@ -263,6 +263,33 @@ describe("explicit lifecycle state", () => {
     expect(manager.deviceAttachmentState(THREAD_A)).toBe("detached");
   });
 
+  it("restarts a live attachment's capture through a wait phase after a transient failure", async () => {
+    const backend = new FakeDeviceBackend();
+    const manager = new DeviceManager({ backend, attachDeadlineMs: 200, attachRetryMs: 1 });
+    backend.bootExternally(DEVICE_A);
+    await manager.attach(THREAD_A, DEVICE_A);
+    const unwatch = manager.subscribeFrames(DEVICE_A, viewer());
+    await until(() => backend.hasStream(DEVICE_A), "the first stream");
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("live");
+
+    // Closing the last viewer stops capture but keeps the attachment live.
+    unwatch();
+    await until(() => !backend.hasStream(DEVICE_A), "capture stopped");
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("live");
+
+    // Reopening while the framebuffer is briefly unavailable used to attempt
+    // live -> waiting-for-display, which is not an edge, so the retry died
+    // inside the error handler and the pane stayed blank.
+    backend.failNextStream("display has no framebuffer surface yet");
+    manager.subscribeFrames(DEVICE_A, viewer());
+
+    await until(() => backend.hasStream(DEVICE_A), "the restarted stream");
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("live");
+    expect(manager.deviceStreamState).toBe("active");
+    expect((await manager.getThreadState(THREAD_A)).attachPhase).toBeNull();
+    await manager.dispose();
+  });
+
   it("defers an agent-only attach without owning the stream", async () => {
     const { backend, manager } = makeManager();
     backend.bootExternally(DEVICE_B);
