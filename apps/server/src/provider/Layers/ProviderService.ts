@@ -1191,6 +1191,27 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       runtimeIdleTimers.set(threadId, timer);
     };
 
+    /**
+     * Retry one idle pass without handing the thread to a new owner.
+     *
+     * A pass that already reached `cleanup` owns the teardown even when the
+     * adapter has disappeared from the live list. Arming a replacement timer
+     * would start a fresh generation that probes the list, finds no session and
+     * abandons the cleanup, so the retry keeps the same generation.
+     */
+    const armRuntimeIdleStopRetry = (threadId: ThreadId, generation: symbol): void => {
+      const existing = runtimeIdleTimers.get(threadId);
+      if (existing !== undefined) clearTimeout(existing);
+      const timer = setTimeout(() => {
+        if (runtimeIdleTimers.get(threadId) === timer) {
+          runtimeIdleTimers.delete(threadId);
+        }
+        stopIdleRuntimeSession?.(threadId, generation);
+      }, Math.max(1_000, Math.min(runtimeIdleStopMs, 30_000)));
+      timer.unref();
+      runtimeIdleTimers.set(threadId, timer);
+    };
+
     const markRuntimeTaskLive = (threadId: ThreadId, taskId: string): void => {
       const taskIds = liveRuntimeTaskIds.get(threadId) ?? new Set<string>();
       taskIds.add(taskId);
@@ -5403,20 +5424,27 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               Effect.ensuring(
                 Effect.sync(() => {
                   const current = runtimeIdleOwners.get(rawInput.threadId);
+                  if (
+                    current?.generation === generation &&
+                    current.lifecycle.state === "cleanup"
+                  ) {
+                    // Teardown failed after cleanup was claimed. Keep the owner
+                    // and re-arm its retry under the same generation: the adapter
+                    // may already be gone from the live list, and a replacement
+                    // timer would probe, find nothing, and abandon the cleanup.
+                    armRuntimeIdleStopRetry(rawInput.threadId, generation);
+                    return;
+                  }
                   // Rejected stale sweeps must not cancel a freshly armed normal
                   // timeout. A newer owner or successful retirement needs no timer.
                   if (
                     displacedTimer &&
                     isRuntimeIdleGenerationCurrent(rawInput.threadId, generation)
-                  )
-                    scheduleRuntimeIdleStop(rawInput.threadId);
-                  else if (
-                    current?.generation === generation &&
-                    current.lifecycle.state === "cleanup"
                   ) {
-                    // Teardown failed after cleanup was claimed. Keep the owner
-                    // so the next sweep resumes proof instead of orphaning it.
-                  } else retireRuntimeIdleGeneration(rawInput.threadId, generation);
+                    scheduleRuntimeIdleStop(rawInput.threadId);
+                    return;
+                  }
+                  retireRuntimeIdleGeneration(rawInput.threadId, generation);
                 }),
               ),
             );
@@ -5507,15 +5535,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             !Cause.hasInterruptsOnly(cause) &&
             isRuntimeIdleGenerationCurrent(threadId, generation)
           ) {
-            const timer = setTimeout(
-              () => {
-                runtimeIdleTimers.delete(threadId);
-                stopIdleRuntimeSession?.(threadId, generation);
-              },
-              Math.max(1_000, Math.min(runtimeIdleStopMs, 30_000)),
-            );
-            timer.unref();
-            runtimeIdleTimers.set(threadId, timer);
+            armRuntimeIdleStopRetry(threadId, generation);
           }
           return Effect.logWarning("provider.session.idle_stop_failed", {
             threadId,

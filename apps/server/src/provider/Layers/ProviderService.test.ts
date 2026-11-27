@@ -625,6 +625,12 @@ function makeFakeCodexAdapter(
         stoppedSessions.add(threadId);
       }
     },
+    // Drop the session from the live list without a successful teardown: an
+    // adapter whose process is gone but whose descendants still need cleanup.
+    forgetSession: (threadId: ThreadId): void => {
+      sessions.delete(threadId);
+      stoppedSessions.delete(threadId);
+    },
   };
 }
 
@@ -11876,6 +11882,72 @@ idleSweep.layer("ProviderServiceLive idle sweep ownership", (it) => {
       }).pipe(Effect.result);
       assert.equal(second._tag, "Success");
       assert.equal(idleSweep.codex.stopSession.mock.calls.length, stopsBefore + 2);
+      assert.equal(Option.getOrThrow(yield* directory.getBinding(threadId)).status, "stopped");
+    }),
+  );
+});
+
+const idleSweepCleanupRetry = makeProviderServiceLayer({ runtimeIdleStopMs: 1_000 });
+idleSweepCleanupRetry.layer("ProviderServiceLive idle sweep cleanup retry", (it) => {
+  it.effect("keeps the cleanup owner and retries after the adapter leaves the live list", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      const threadId = asThreadId("idle-sweep-cleanup-retry");
+      yield* provider.startSession(threadId, {
+        threadId,
+        provider: "codex",
+        runtimeMode: "full-access",
+      });
+      yield* idleSweepCleanupRetry.codex.waitForRuntimeSubscribers();
+      const binding = Option.getOrThrow(yield* directory.getBinding(threadId));
+      idleSweepCleanupRetry.codex.emit({
+        type: "turn.completed",
+        eventId: asEventId("idle-sweep-cleanup-completed"),
+        provider: "codex",
+        threadId,
+        turnId: asTurnId("turn-idle-sweep-cleanup"),
+        lifecycleGeneration: binding.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { state: "completed" },
+      });
+      yield* sleep(50);
+      const cutoff = new Date().toISOString();
+      const stopsBefore = idleSweepCleanupRetry.codex.stopSession.mock.calls.length;
+      // The adapter vanishes from the live list before the descendant teardown
+      // fails, so only the pass that already claimed cleanup can finish it.
+      idleSweepCleanupRetry.codex.stopSession.mockImplementationOnce(() =>
+        Effect.sync(() => idleSweepCleanupRetry.codex.forgetSession(threadId)).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new ProviderAdapterProcessError({
+                provider: "codex",
+                threadId,
+                detail: "injected descendant teardown failure",
+                cause: new Error("injected descendant teardown failure"),
+              }),
+            ),
+          ),
+        ),
+      );
+
+      const first = yield* provider
+        .stopRuntimeSession!({ threadId, onlyIfIdleSince: cutoff })
+        .pipe(Effect.result);
+      assert.equal(first._tag, "Failure");
+      assert.isFalse(yield* idleSweepCleanupRetry.codex.hasSession(threadId));
+
+      // The same generation retries its cleanup instead of a replacement timer
+      // probing the live list, finding nothing, and abandoning the teardown.
+      yield* waitUntilEffect(
+        () =>
+          Effect.sync(
+            () => idleSweepCleanupRetry.codex.stopSession.mock.calls.length >= stopsBefore + 2,
+          ),
+        3_000,
+        25,
+        "idle cleanup retry",
+      );
       assert.equal(Option.getOrThrow(yield* directory.getBinding(threadId)).status, "stopped");
     }),
   );
