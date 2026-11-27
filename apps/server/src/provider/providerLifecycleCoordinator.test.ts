@@ -4,7 +4,7 @@
 // Depends on: makeProviderLifecycleCoordinator.
 
 import { ThreadId } from "@synara/contracts";
-import { Deferred, Effect, Fiber } from "effect";
+import { Deferred, Effect, Exit, Fiber } from "effect";
 import { describe, expect, it, vi } from "vitest";
 
 import { makeProviderLifecycleCoordinator } from "./providerLifecycleCoordinator.ts";
@@ -166,6 +166,70 @@ describe("makeProviderLifecycleCoordinator", () => {
         yield* coordinator.run(threadId, (lease) => Effect.sync(() => lease.retire()));
 
         expect(coordinator.currentGeneration(threadId)).toBeUndefined();
+      }),
+    );
+  });
+
+  it("adopts the restored generation instead of the abandoned replacement", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const coordinator = makeProviderLifecycleCoordinator();
+        const original = yield* coordinator.run(threadId, (lease) =>
+          Effect.sync(() => {
+            lease.commit();
+            return lease.generation;
+          }),
+        );
+
+        const adopted = yield* coordinator.run(threadId, (lease) =>
+          Effect.sync(() => {
+            // A failed replacement restored the original runtime; the restored
+            // runtime stamps its events with the original generation.
+            lease.adopt(original);
+            return lease.generation;
+          }),
+        );
+
+        expect(adopted).not.toBe(original);
+        expect(coordinator.currentGeneration(threadId)).toBe(original);
+      }),
+    );
+  });
+
+  it("refuses a second settle instead of silently keeping the first", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const coordinator = makeProviderLifecycleCoordinator();
+        const exit = yield* Effect.exit(
+          coordinator.run(threadId, (lease) =>
+            Effect.sync(() => {
+              lease.commit();
+              // A run owns one choice: a later retire must not be swallowed.
+              lease.retire();
+            }),
+          ),
+        );
+
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(coordinator.currentGeneration(threadId)).toBeTypeOf("string");
+      }),
+    );
+  });
+
+  it("does not rewind a claimed generation when the run then fails", async () => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const coordinator = makeProviderLifecycleCoordinator();
+        const result = yield* Effect.result(
+          coordinator.run(threadId, (lease) =>
+            Effect.sync(() => lease.commit()).pipe(
+              Effect.andThen(Effect.fail("late failure" as const)),
+            ),
+          ),
+        );
+
+        expect(result._tag).toBe("Failure");
+        expect(coordinator.currentGeneration(threadId)).toBeTypeOf("string");
       }),
     );
   });
