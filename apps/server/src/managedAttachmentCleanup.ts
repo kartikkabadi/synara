@@ -57,7 +57,8 @@ export const runInlineVisualCleanupBatch = Effect.gen(function* () {
   const jobs = yield* sql<{ readonly threadId: string; readonly attemptCount: number }>`
     SELECT thread_id AS "threadId", attempt_count AS "attemptCount"
     FROM projection_visual_cleanup_jobs
-    WHERE next_attempt_at <= ${now}
+    -- An exhausted job keeps its row and last error as a diagnostic but is never retried.
+    WHERE next_attempt_at <= ${now} AND exhausted_at IS NULL
     ORDER BY next_attempt_at ASC, thread_id ASC
     LIMIT ${MANAGED_ATTACHMENT_CLEANUP_BATCH_SIZE}
   `;
@@ -82,7 +83,8 @@ export const runInlineVisualCleanupBatch = Effect.gen(function* () {
           return;
         }
         const attemptCount = job.attemptCount + 1;
-        if (attemptCount >= VISUAL_CLEANUP_MAX_ATTEMPTS) {
+        const exhausted = attemptCount >= VISUAL_CLEANUP_MAX_ATTEMPTS;
+        if (exhausted) {
           yield* Effect.logError("inline visual cleanup reached its retry ceiling", {
             threadId: job.threadId,
             attemptCount,
@@ -93,6 +95,7 @@ export const runInlineVisualCleanupBatch = Effect.gen(function* () {
           SET attempt_count = ${attemptCount},
               next_attempt_at = ${new Date(nowDate.getTime() + cleanupRetryDelayMs(attemptCount)).toISOString()},
               last_error = ${cleanupErrorMessage(result.cause)},
+              exhausted_at = CASE WHEN ${exhausted ? 1 : 0} = 1 THEN ${now} ELSE exhausted_at END,
               updated_at = ${now}
           WHERE thread_id = ${job.threadId}
         `;
