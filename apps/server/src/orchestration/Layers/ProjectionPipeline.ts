@@ -2548,7 +2548,9 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
       );
       const cursors = group.map((_, index) => {
         const stateRow = stateRows[index];
-        return Option.isSome(stateRow) ? stateRow.value.lastAppliedSequence : 0;
+        return stateRow !== undefined && Option.isSome(stateRow)
+          ? stateRow.value.lastAppliedSequence
+          : 0;
       });
       // One read covers the union of what the members replay; each member still filters
       // with its own predicate below.
