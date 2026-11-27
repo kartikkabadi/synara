@@ -30,7 +30,6 @@ import {
   DEVICE_SYNARA_BOOT_LIMIT,
   DEVICE_THREAD_STATE_MAX_DEVICES,
   ThreadId,
-  type DeviceAttachPhase,
   type DeviceAvailability,
   type DeviceBootResult,
   type DeviceDescribeUiResult,
@@ -46,6 +45,16 @@ import {
   type DeviceUiNode,
   type ThreadDeviceState,
 } from "@synara/contracts";
+
+import {
+  createDeviceAttachmentLedger,
+  createDeviceStreamLedger,
+  deviceAttachPhaseOf,
+  deviceAttachmentInProgress,
+  type DeviceAttachmentState,
+  type DeviceStreamState,
+  type StateLedger,
+} from "./deviceLifecycleMachine.ts";
 
 import {
   DeviceBackendError,
@@ -217,8 +226,8 @@ interface ThreadAttachment {
   readonly agentDevicesByTurn: Map<string, Set<string>>;
   readonly endedAgentTurns: Set<string>;
   lastError: string | null;
-  /** Non-null while the attachment is still coming up. */
-  attachPhase: DeviceAttachPhase | null;
+  /** Explicit attachment phase; see `deviceLifecycleMachine.ts`. */
+  readonly attachLedger: StateLedger<DeviceAttachmentState>;
   /**
    * Identifies the attach attempt currently in flight. A retry loop that finds
    * a different token has been superseded — the user picked another device, or
@@ -265,6 +274,8 @@ export class DeviceManager {
   private readonly activeDeviceActions = new Map<string, number>();
   private activeStreamUdid: string | null = null;
   private desiredStreamUdid: string | null = null;
+  /** Explicit native-stream phase; see `deviceLifecycleMachine.ts`. */
+  private readonly streamLedger: StateLedger<DeviceStreamState> = createDeviceStreamLedger();
   /** Serializes the native helper's single stream while allowing the desired device to change. */
   private streamTransition: Promise<void> = Promise.resolve();
   private readonly recording = new Set<string>();
@@ -273,6 +284,16 @@ export class DeviceManager {
 
   private get disposed(): boolean {
     return this.disposal.signal.aborted;
+  }
+
+  /** The native stream's explicit phase; see `deviceLifecycleMachine.ts`. */
+  get deviceStreamState(): DeviceStreamState {
+    return this.streamLedger.state;
+  }
+
+  /** One thread's explicit attachment phase; `detached` for an unknown thread. */
+  deviceAttachmentState(threadId: string): DeviceAttachmentState {
+    return this.threads.get(threadId)?.attachLedger.state ?? "detached";
   }
 
   constructor(options: DeviceManagerOptions) {
@@ -542,7 +563,7 @@ export class DeviceManager {
       if (attachedTokens !== null && attachedTokens.get(threadId) !== attachment.attachToken)
         continue;
       attachment.attachedDeviceUdid = null;
-      attachment.attachPhase = null;
+      attachment.attachLedger.transition("detached");
       // Stops a retry loop still waiting on this device's display: it is not
       // coming, and the loop would otherwise time out into a misleading error.
       attachment.attachToken += 1;
@@ -576,7 +597,8 @@ export class DeviceManager {
     attachment.attachedDeviceUdid = udid;
     attachment.attachmentSource = source;
     attachment.lastError = null;
-    attachment.attachPhase = "connecting";
+    attachment.attachLedger.transition("attach-intent");
+    attachment.attachLedger.transition("connecting");
     const token = (attachment.attachToken += 1);
     if (previous !== null && previous !== udid) await this.releaseDevice(previous, "switched");
     this.clearIdleTimer(udid);
@@ -587,7 +609,10 @@ export class DeviceManager {
     // Already streaming (another thread is watching the same device): there is
     // nothing to wait for, so the phase clears without a round trip.
     if (this.activeStreamUdid === udid || this.desiredStreamUdid === udid) {
-      attachment.attachPhase = null;
+      // A stream that finished coming up may already have settled this
+      // attachment to live; only an actual change needs an edge.
+      const settled = this.activeStreamUdid === udid ? "live" : "deferred";
+      if (attachment.attachLedger.state !== settled) attachment.attachLedger.transition(settled);
       return await this.publish(threadId);
     }
 
@@ -622,8 +647,8 @@ export class DeviceManager {
         // Background agents need input and screenshots, not continuous video.
         // Defer their capture until a pane subscribes, and never take over a
         // watched stream for an attachment nobody can see.
-        if (attachment.attachPhase !== null) {
-          attachment.attachPhase = null;
+        if (deviceAttachmentInProgress(attachment.attachLedger.state)) {
+          attachment.attachLedger.transition("deferred");
           await this.publish(threadId);
         }
         return;
@@ -632,25 +657,34 @@ export class DeviceManager {
       try {
         const started = await this.startStream(udid);
         if (!started) return;
-        if (attachment.attachPhase === null && attachment.lastError === null) return;
-        attachment.attachPhase = null;
+        // The await above can outlive this attempt: a newer attach owns the
+        // thread's phase now and must not be overwritten by a stale one.
+        if (attachment.attachToken !== token) return;
+        if (
+          !deviceAttachmentInProgress(attachment.attachLedger.state) &&
+          attachment.lastError === null
+        )
+          return;
+        attachment.attachLedger.transition("live");
         attachment.lastError = null;
         await this.publish(threadId);
         return;
       } catch (error) {
+        if (attachment.attachToken !== token) return;
         if (!isTransientAttachFailure(error)) {
-          attachment.attachPhase = null;
+          if (attachment.attachLedger.state !== "failed")
+            attachment.attachLedger.transition("failed");
           attachment.lastError = errorMessage(error);
           await this.publish(threadId);
           return;
         }
         // The device is up but has no screen yet, which is a different wait
         // from booting and worth saying so.
-        const phase: DeviceAttachPhase = /is not booted/iu.test(errorMessage(error))
+        const phase: DeviceAttachmentState = /is not booted/iu.test(errorMessage(error))
           ? "booting"
           : "waiting-for-display";
-        if (attachment.attachPhase !== phase) {
-          attachment.attachPhase = phase;
+        if (attachment.attachLedger.state !== phase) {
+          attachment.attachLedger.transition(phase);
           await this.publish(threadId);
         }
         sawTransientFailure = true;
@@ -662,7 +696,7 @@ export class DeviceManager {
 
     const attachment = this.threads.get(threadId);
     if (!attachment || attachment.attachToken !== token) return;
-    attachment.attachPhase = null;
+    if (attachment.attachLedger.state !== "failed") attachment.attachLedger.transition("failed");
     // Only the display-wait deadline gets the tailored message; a disposal or a
     // shutdown mid-wait is not the user's problem to act on.
     if (sawTransientFailure && !this.disposed) attachment.lastError = DISPLAY_TIMEOUT_MESSAGE;
@@ -696,7 +730,7 @@ export class DeviceManager {
     const attachment = this.threadState(threadId);
     const udid = attachment.attachedDeviceUdid;
     attachment.attachedDeviceUdid = null;
-    attachment.attachPhase = null;
+    attachment.attachLedger.transition("detached");
     // Abandons any attach still retrying in the background, so it cannot
     // resurrect a phase or an error on a thread that is no longer watching.
     attachment.attachToken += 1;
@@ -1443,6 +1477,7 @@ export class DeviceManager {
     const desired = this.desiredStreamUdid;
     this.activeStreamUdid = null;
     this.desiredStreamUdid = null;
+    this.streamLedger.tryTransition("idle");
     if (active !== null) this.transport.resetDevice(active);
     if (desired !== null && desired !== active) this.transport.resetDevice(desired);
     for (const [, timer] of this.idleTimers) this.cancel(timer);
@@ -1477,7 +1512,7 @@ export class DeviceManager {
         agentDevicesByTurn: new Map(),
         endedAgentTurns: new Set(),
         lastError: null,
-        attachPhase: null,
+        attachLedger: createDeviceAttachmentLedger(),
         attachToken: 0,
         paneSurfacedUdid: null,
       };
@@ -1561,11 +1596,13 @@ export class DeviceManager {
     const recovery = this.streamTransition.then(async () => {
       if (this.disposed || this.activeStreamUdid !== udid) return;
       this.activeStreamUdid = null;
+      this.streamLedger.tryTransition("recovering");
       this.transport.resetDevice(udid);
       const needed =
         this.desiredStreamUdid === udid && this.transport.deviceSubscriberCount(udid) > 0;
       if (!needed) {
         if (this.desiredStreamUdid === udid) this.desiredStreamUdid = null;
+        this.streamLedger.tryTransition("idle");
         return;
       }
       this.desiredStreamUdid = udid;
@@ -1575,7 +1612,7 @@ export class DeviceManager {
         const message = `The simulator helper stopped (${reason}) and could not be restarted: ${errorMessage(error)}`;
         for (const [threadId, attachment] of this.threads) {
           if (attachment.attachedDeviceUdid !== udid) continue;
-          attachment.attachPhase = null;
+          attachment.attachLedger.transition("failed");
           attachment.lastError = message;
           await this.publish(threadId);
         }
@@ -1587,6 +1624,9 @@ export class DeviceManager {
   private async startStream(udid: string): Promise<boolean> {
     if (this.disposed) return false;
     this.desiredStreamUdid = udid;
+    // A stream already on this device is not re-desired; the reconciler below
+    // settles the phase back to active.
+    if (this.streamLedger.state !== "active") this.streamLedger.transition("desired");
     await this.queueStreamReconciliation();
     return this.activeStreamUdid === udid;
   }
@@ -1597,12 +1637,13 @@ export class DeviceManager {
     for (const [threadId, attachment] of this.threads) {
       if (
         attachment.attachedDeviceUdid !== udid ||
-        (attachment.lastError === null && attachment.attachPhase === null)
+        (attachment.lastError === null &&
+          !deviceAttachmentInProgress(attachment.attachLedger.state))
       ) {
         continue;
       }
       attachment.lastError = null;
-      attachment.attachPhase = null;
+      attachment.attachLedger.transition("live");
       cleared.push(threadId);
     }
     for (const threadId of cleared) await this.publish(threadId);
@@ -1640,7 +1681,12 @@ export class DeviceManager {
     } else if (this.desiredStreamUdid !== null || this.activeStreamUdid !== udid) {
       return;
     }
-    const transition = this.queueStreamReconciliation();
+    const transition = this.queueStreamReconciliation().finally(() => {
+      // A stop that raced a new desire leaves that desire in place; anything
+      // else settles back to idle with no stream owned.
+      if (this.desiredStreamUdid === null && this.activeStreamUdid === null)
+        this.streamLedger.tryTransition("idle");
+    });
     if (!signal) return await transition;
 
     // Quit owns terminal cleanup. An idle poweroff must release its wait on
@@ -1664,17 +1710,28 @@ export class DeviceManager {
   private async reconcileStream(): Promise<void> {
     while (!this.disposed) {
       const desired = this.desiredStreamUdid;
-      if (this.activeStreamUdid === desired) return;
+      if (this.activeStreamUdid === desired) {
+        // Settle the phase on reality: active with a stream, idle without one.
+        if (desired !== null) this.streamLedger.tryTransition("active");
+        else this.streamLedger.tryTransition("idle");
+        return;
+      }
       if (this.activeStreamUdid !== null) {
         const active = this.activeStreamUdid;
         this.activeStreamUdid = null;
+        this.streamLedger.tryTransition("detaching");
         this.transport.resetDevice(active);
         await this.backend.detachStream(active);
+        if (this.desiredStreamUdid === null) this.streamLedger.tryTransition("idle");
         continue;
       }
-      if (desired === null) return;
+      if (desired === null) {
+        this.streamLedger.tryTransition("idle");
+        return;
+      }
 
       try {
+        this.streamLedger.tryTransition("attaching");
         await this.backend.attachStream(desired, (frame) => {
           if (this.desiredStreamUdid === desired || this.activeStreamUdid === desired) {
             this.transport.publish(desired, frame);
@@ -1683,6 +1740,7 @@ export class DeviceManager {
       } catch (error) {
         if (!this.disposed && this.desiredStreamUdid === desired) {
           this.desiredStreamUdid = null;
+          this.streamLedger.tryTransition("idle");
           throw error;
         }
         continue;
@@ -1690,11 +1748,14 @@ export class DeviceManager {
 
       if (this.disposed) return;
       if (this.desiredStreamUdid !== desired) {
+        this.streamLedger.tryTransition("detaching");
         this.transport.resetDevice(desired);
         await this.backend.detachStream(desired);
+        this.streamLedger.tryTransition("idle");
         continue;
       }
       this.activeStreamUdid = desired;
+      this.streamLedger.tryTransition("active");
       await this.clearStreamStartupState(desired);
     }
   }
@@ -1843,7 +1904,7 @@ export class DeviceManager {
       agentActive: attachment.agentActiveCount > 0,
       availability,
       lastError: attachment.lastError === null ? null : fitDeviceMessage(attachment.lastError),
-      attachPhase: attachment.attachPhase,
+      attachPhase: deviceAttachPhaseOf(attachment.attachLedger.state),
     };
   }
 

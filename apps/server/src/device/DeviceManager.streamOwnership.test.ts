@@ -53,6 +53,47 @@ describe("a viewerless attach", () => {
   });
 });
 
+describe("explicit lifecycle state", () => {
+  it("moves a watched attach to live and back to detached", async () => {
+    const { backend, manager } = makeManager();
+    backend.bootExternally(DEVICE_A);
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("detached");
+    expect(manager.deviceStreamState).toBe("idle");
+
+    await manager.attach(THREAD_A, DEVICE_A);
+    manager.subscribeFrames(DEVICE_A, viewer());
+    await until(() => backend.hasStream(DEVICE_A), "device A streaming");
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("live");
+    expect(manager.deviceStreamState).toBe("active");
+
+    await manager.detach(THREAD_A);
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("detached");
+  });
+
+  it("defers an agent-only attach without owning the stream", async () => {
+    const { backend, manager } = makeManager();
+    backend.bootExternally(DEVICE_B);
+    await manager.attach(THREAD_B, DEVICE_B, "agent");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(manager.deviceAttachmentState(THREAD_B)).toBe("deferred");
+    expect(manager.deviceStreamState).toBe("idle");
+    expect(backend.hasStream(DEVICE_B)).toBe(false);
+  });
+
+  it("records a failed attach as failed with the error kept", async () => {
+    const backend = new FakeDeviceBackend();
+    const manager = new DeviceManager({ backend, attachDeadlineMs: 0, attachRetryMs: 1 });
+    backend.bootExternally(DEVICE_A);
+    backend.failEveryStream("device helper build failed");
+    await manager.attach(THREAD_A, DEVICE_A);
+    manager.subscribeFrames(DEVICE_A, viewer());
+    await until(() => manager.deviceAttachmentState(THREAD_A) === "failed", "failed attach");
+    expect((await manager.getThreadState(THREAD_A)).lastError).toMatch(/helper build failed/);
+    expect((await manager.getThreadState(THREAD_A)).attachPhase).toBeNull();
+    expect(manager.deviceStreamState).toBe("idle");
+  });
+});
+
 describe("a helper that dies mid-stream", () => {
   it("brings the stream back for the viewers still watching", async () => {
     const { backend, manager } = makeManager();
