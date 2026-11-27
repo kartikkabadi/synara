@@ -9,6 +9,7 @@ import {
 import { ACCOUNT_INBOX_BETA_FEATURE } from "@synara/shared/betaFeatures";
 import { isServerBetaFeatureEnabled } from "./betaFeatureGate";
 import {
+  hostSecretsSyncEnabled,
   remoteConnectionsUnavailableReason,
   requireAccountProfileSync,
   requireHostSecretsSync,
@@ -1268,7 +1269,17 @@ export function createAccountSession(
     },
 
     async revokeDevice(input) {
-      await withSession((token, client) => client.revokeDevice(token, input.deviceId));
+      const stored = await readAccountFile(credentialDir);
+      const removingSelf = stored?.deviceId === input.deviceId;
+      if (!removingSelf && hostSecretsSyncEnabled()) {
+        // With Host Secrets active, the surviving device owns the DELETE: the
+        // coordinator journals the rotation and replaces the sync key before
+        // the removed device loses access. Calling the account API directly
+        // here would revoke it while the ciphertext key stayed valid.
+        await withHostSecretsCoordinator((coordinator) => coordinator.revokeDevice(input.deviceId));
+      } else {
+        await withSession((token, client) => client.revokeDevice(token, input.deviceId));
+      }
       // An idle host would otherwise apply and confirm this on its slow poll.
       nudgeHostAuthorization();
       await withLockedAccountFile(credentialDir, async () => {

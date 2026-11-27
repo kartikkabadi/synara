@@ -62,6 +62,15 @@ export function requireAccountProfileSync(): void {
   if (reason) throw new Error(reason);
 }
 
+export function hostSecretsSyncUnavailableReason(): string | undefined {
+  return "Host secrets sync is unavailable in this build.";
+}
+
+export function hostSecretsSyncEnabled(): boolean {
+  return hostSecretsSyncUnavailableReason() === undefined;
+}
+
 export function requireHostSecretsSync(): void {
-  throw new Error("Host secrets sync is unavailable in this build.");
+  const reason = hostSecretsSyncUnavailableReason();
+  if (reason) throw new Error(reason);
 }

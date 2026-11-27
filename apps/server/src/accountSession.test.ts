@@ -24,7 +24,10 @@ import { registerRemoteAccessGrantedWake } from "./hostConnectivitySignals.ts";
 import type { AccountBillingStatus } from "@synara/contracts";
 import { SYNARA_PRODUCTION_BUNDLE_ID } from "@synara/shared/desktopIdentity";
 import { generateAndPersistHostIdentity, readHostIdentity } from "./hostIdentity";
-import { importSPKI, jwtVerify } from "jose";
+import { decodeJwt, importSPKI, jwtVerify } from "jose";
+import { deviceThumbprint } from "@synara/shared/deviceKey";
+import { HostSecretsCoordinator } from "./hostSecrets/coordinator.ts";
+import * as remoteFeaturePolicy from "./remoteFeaturePolicy.ts";
 
 import { isServerBetaFeatureEnabled } from "./betaFeatureGate";
 vi.mock("./betaFeatureGate", async (importOriginal) => ({
@@ -1645,5 +1648,101 @@ describe("private saved recaps", () => {
       }),
     ).rejects.toMatchObject({ code: "INVALID_INPUT" });
     expect(upload).not.toHaveBeenCalled();
+  });
+});
+
+describe("remote device removal with Host Secrets", () => {
+  async function makeRevokeHarness() {
+    const baseDir = makeBaseDir();
+    await writeAccountCredentials(baseDir, credentials({ userId: "user_1" }));
+    const registerDevice = vi.fn(async (_token: string, proof: string) => {
+      const claims = decodeJwt(proof) as {
+        publicKeyJwk: Parameters<typeof deviceThumbprint>[0];
+        displayName: string;
+        platform: "darwin";
+      };
+      const jkt = await deviceThumbprint(claims.publicKeyJwk);
+      return {
+        device: {
+          id: "00000000-0000-4000-8000-000000000001",
+          publicKeyJwk: claims.publicKeyJwk,
+          jkt,
+          displayName: claims.displayName,
+          platform: claims.platform,
+          createdAt: "2026-11-27T00:00:00.000Z",
+          lastUsedAt: null,
+          revokedAt: null,
+        },
+      };
+    });
+    const revokeDevice = vi.fn(async () => {});
+    const client = makeClient({
+      registerDevice,
+      revokeDevice,
+      refreshAccessToken: async () => {
+        throw new Error("Account provider unavailable");
+      },
+    });
+    return {
+      baseDir,
+      client,
+      revokeDevice,
+      session: createAccountSession({ baseDir, client, platform: "darwin" }),
+    };
+  }
+
+  it("routes a surviving device's removal through the coordinator when Host Secrets is enabled", async () => {
+    const h = await makeRevokeHarness();
+    const enabled = vi.spyOn(remoteFeaturePolicy, "hostSecretsSyncEnabled").mockReturnValue(true);
+    const gate = vi
+      .spyOn(remoteFeaturePolicy, "requireHostSecretsSync")
+      .mockImplementation(() => {});
+    const coordinatorRevoke = vi
+      .spyOn(HostSecretsCoordinator.prototype, "revokeDevice")
+      .mockResolvedValue(undefined);
+    try {
+      await h.session.revokeDevice({ deviceId: "00000000-0000-4000-8000-000000000099" });
+
+      expect(coordinatorRevoke).toHaveBeenCalledWith("00000000-0000-4000-8000-000000000099");
+      expect(h.revokeDevice).not.toHaveBeenCalled();
+    } finally {
+      coordinatorRevoke.mockRestore();
+      gate.mockRestore();
+      enabled.mockRestore();
+    }
+  });
+
+  it("keeps self-removal and the disabled path on direct account revocation", async () => {
+    const h = await makeRevokeHarness();
+    const enabled = vi.spyOn(remoteFeaturePolicy, "hostSecretsSyncEnabled").mockReturnValue(true);
+    const gate = vi
+      .spyOn(remoteFeaturePolicy, "requireHostSecretsSync")
+      .mockImplementation(() => {});
+    const coordinatorRevoke = vi
+      .spyOn(HostSecretsCoordinator.prototype, "revokeDevice")
+      .mockResolvedValue(undefined);
+    const disabled = vi.spyOn(remoteFeaturePolicy, "hostSecretsSyncEnabled").mockReturnValue(false);
+    try {
+      // Enroll the local device, then remove it from this same session.
+      await h.session.beginSyncKeyPairing();
+      const stored = await readAccountFile(h.baseDir);
+      expect(stored?.deviceId).toBeDefined();
+      await h.session.revokeDevice({ deviceId: stored!.deviceId! });
+
+      expect(h.revokeDevice).toHaveBeenCalledWith("access-1", stored!.deviceId);
+      expect(coordinatorRevoke).not.toHaveBeenCalled();
+
+      // Another device still uses the direct path when Host Secrets is off.
+      await h.session.revokeDevice({ deviceId: "00000000-0000-4000-8000-000000000099" });
+      expect(h.revokeDevice).toHaveBeenCalledWith(
+        "access-1",
+        "00000000-0000-4000-8000-000000000099",
+      );
+    } finally {
+      disabled.mockRestore();
+      coordinatorRevoke.mockRestore();
+      gate.mockRestore();
+      enabled.mockRestore();
+    }
   });
 });
