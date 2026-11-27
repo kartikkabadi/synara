@@ -57,6 +57,7 @@ import { ProjectionPendingInteractionRepository } from "../persistence/Services/
 import { ProviderSessionRuntimeRepository } from "../persistence/Services/ProviderSessionRuntime.ts";
 import {
   CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
+  hasUnresolvedCheckpointRevertStart,
   threadHasCheckpointRevertInProgress,
   threadHasInFlightTurn,
 } from "./commandInvariants.ts";
@@ -227,7 +228,7 @@ function planStaleCheckpointRevertCommand(input: {
   readonly thread: ReconcilableThread;
   readonly now: string;
 }): ThreadActivityAppendCommand | null {
-  if (!threadHasCheckpointRevertInProgress({ activities: input.thread.activities ?? [] })) {
+  if (!hasUnresolvedCheckpointRevertStart(input.thread.activities ?? [])) {
     return null;
   }
   const commandKey = `restart-reconcile-checkpoint-revert:${input.thread.id}:${input.now}`;
