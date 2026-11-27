@@ -234,7 +234,7 @@ import {
   hasActionableProposedPlan,
   hasLiveTurnTailWork,
   isLatestTurnSettled,
-  isSessionAliveForSubagents,
+  isThreadLive,
   runningSessionActiveTurnId,
   type ActiveTaskListState,
 } from "../session-logic";
@@ -1653,7 +1653,7 @@ export default function ChatView({
       }),
     [subagentRootSessionStatus, subagentRunLiveTurnId, threadActivities],
   );
-  const runningChildParentId = isSessionAliveForSubagents(subagentRootSessionStatus)
+  const runningChildParentId = isThreadLive("subagentAlive", subagentRootSessionStatus)
     ? runningSubagentRunParentId
     : null;
   // Native descendants share the root parent; source identifies their launcher.

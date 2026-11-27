@@ -1,15 +1,41 @@
 import type { OrchestrationSession } from "@synara/contracts";
+import {
+  canTransitionThreadTurn,
+  type ThreadTurnSettledState,
+  type ThreadTurnState,
+} from "@synara/shared/threadLifecycle";
 
-type TurnState = "pending" | "running" | "completed" | "interrupted" | "error";
+/**
+ * Server-side name for the shared turn state. The declaration lives in
+ * `@synara/shared/threadLifecycle` so the projection, the projector, and the web
+ * liveness gates cannot drift into three different unions.
+ */
+export type TurnState = ThreadTurnState;
 
 /**
  * Returns the terminal turn state implied by a session update, or `null` while
  * the provider can still deliver the authoritative terminal event.
+ *
+ * The session is the lifecycle authority: once it leaves `running`, no provider
+ * event will settle the turn on its own. The guard is the turn transition table —
+ * a settlement the table does not allow is not a settlement, so it returns `null`
+ * and the caller leaves the row to the provider.
  */
 export function settleTurnStateFromSession(
   session: Pick<OrchestrationSession, "status" | "activeTurnId">,
   existingState: TurnState,
-): Exclude<TurnState, "pending" | "running"> | null {
+): ThreadTurnSettledState | null {
+  const settled = settlementCandidate(session, existingState);
+  if (settled === null) {
+    return null;
+  }
+  return canTransitionThreadTurn(existingState, settled) ? settled : null;
+}
+
+function settlementCandidate(
+  session: Pick<OrchestrationSession, "status" | "activeTurnId">,
+  existingState: TurnState,
+): ThreadTurnSettledState | null {
   if (session.activeTurnId !== null && session.status !== "error") {
     return null;
   }

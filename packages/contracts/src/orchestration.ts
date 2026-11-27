@@ -928,7 +928,7 @@ export const OrchestrationThreadActivity = Schema.Struct({
 });
 export type OrchestrationThreadActivity = typeof OrchestrationThreadActivity.Type;
 
-const OrchestrationLatestTurnState = Schema.Literals([
+export const OrchestrationLatestTurnState = Schema.Literals([
   "running",
   "interrupted",
   "completed",

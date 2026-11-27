@@ -32,7 +32,7 @@ import {
   countOutstandingBackgroundWork,
   derivePendingBackgroundWork,
   hasLiveTurnTailWork,
-  isSessionOrLatestTurnRunning,
+  isThreadLive,
 } from "./session-logic";
 import { getRememberedProjectUiState, projectCwdKey } from "./storePersistence";
 import { resolveInitialLastVisitedAt } from "./threadVisitedPersistence";
@@ -750,7 +750,8 @@ function shouldRetainLiveUserMessageForHotPath(
 ): boolean {
   const latestTurn = previousThread.latestTurn;
   if (latestTurn && message.turnId != null && message.turnId === latestTurn.turnId) {
-    return isSessionOrLatestTurnRunning(
+    return isThreadLive(
+      "running",
       previousThread.session?.orchestrationStatus,
       latestTurn.state,
     );

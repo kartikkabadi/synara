@@ -694,7 +694,7 @@ export function deriveSubagentRunCard(input: {
   launchTurnLive?: boolean;
   /** Parent-side task completions, keyed by launching tool call id. */
   taskEndByToolUseId?: ReadonlyMap<string, SubagentTaskEnd>;
-  /** The thread's provider runtime has ended (see isSessionRuntimeRetired). */
+  /** The thread's provider runtime has ended (see isThreadLive "runtimeRetired"). */
   runtimeRetired?: boolean;
 }): SubagentRunCardModel {
   const translate = input.translate ?? t;

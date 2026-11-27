@@ -56,8 +56,7 @@ import { NewThreadDefaultsSyncCoordinator } from "../components/NewThreadDefault
 import { settingsChangedBeyondNewThreadDefaults } from "@synara/shared/serverSettings";
 import { QueuedComposerDrainCoordinator } from "../components/QueuedComposerDrainCoordinator";
 import {
-  isSessionOrLatestTurnRunning,
-  isSessionOrLatestTurnStartingOrRunning,
+  isThreadLive,
 } from "../session-logic";
 import { GlobalAccountDialogs } from "../components/account/GlobalAccountDialogs";
 import { HostDiscoverabilityPrompt } from "../components/hosts/HostDiscoverabilityPrompt";
@@ -1207,7 +1206,7 @@ function isThreadDetailEventForThread(event: OrchestrationEvent, threadId: Threa
 function shouldPollThreadDetailCatchup(threadId: ThreadId): boolean {
   const thread = getThreadFromState(useStore.getState(), threadId);
   return (
-    isSessionOrLatestTurnRunning(thread?.session?.orchestrationStatus, thread?.latestTurn?.state) ||
+    isThreadLive("running", thread?.session?.orchestrationStatus, thread?.latestTurn?.state) ||
     hasPendingTurnDispatch(threadId)
   );
 }
@@ -1283,7 +1282,8 @@ function isPendingInteractionDetailMissing(threadId: ThreadId): boolean {
 function shouldReconcileThreadProjection(threadId: ThreadId): boolean {
   const thread = getThreadFromState(useStore.getState(), threadId);
   return (
-    isSessionOrLatestTurnStartingOrRunning(
+    isThreadLive(
+      "startingOrRunning",
       thread?.session?.orchestrationStatus,
       thread?.latestTurn?.state,
     ) ||

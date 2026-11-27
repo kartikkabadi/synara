@@ -6,8 +6,7 @@
 import { WS_STREAM_LIMITS, type ThreadId } from "@synara/contracts";
 import { useSyncExternalStore } from "react";
 import {
-  isSessionOpenOrLatestTurnRunning,
-  isSessionOrLatestTurnStartingOrRunning,
+  isThreadLive,
 } from "./session-logic";
 import { useStore } from "./store";
 import type { AppState } from "./storeState";
@@ -70,7 +69,8 @@ function isThreadDetailEvictionUnsafe(threadId: ThreadId): boolean {
     }
 
     if (
-      isSessionOpenOrLatestTurnRunning(
+      isThreadLive(
+        "open",
         sidebarThread.session?.orchestrationStatus,
         sidebarThread.latestTurn?.state,
       )
@@ -88,7 +88,8 @@ function isThreadDetailEvictionUnsafe(threadId: ThreadId): boolean {
     const hiddenSession = state.threadSessionById?.[threadId];
     const hiddenTurnState = state.threadTurnStateById?.[threadId];
     return (
-      isSessionOrLatestTurnStartingOrRunning(
+      isThreadLive(
+        "startingOrRunning",
         hiddenSession?.orchestrationStatus,
         hiddenTurnState?.latestTurn?.state,
       ) || hiddenTurnState?.pendingSourceProposedPlan !== undefined
@@ -98,7 +99,7 @@ function isThreadDetailEvictionUnsafe(threadId: ThreadId): boolean {
   const session = state.threadSessionById?.[threadId];
   const turnState = state.threadTurnStateById?.[threadId];
   return (
-    isSessionOpenOrLatestTurnRunning(session?.orchestrationStatus, turnState?.latestTurn?.state) ||
+    isThreadLive("open", session?.orchestrationStatus, turnState?.latestTurn?.state) ||
     turnState?.pendingSourceProposedPlan !== undefined
   );
 }

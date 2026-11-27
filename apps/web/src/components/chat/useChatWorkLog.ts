@@ -5,7 +5,7 @@ import { setsEqual, useStableValue } from "../../hooks/useStableValue";
 import {
   deriveSubagentTaskEnds,
   deriveWorkLogEntries,
-  isSessionRuntimeRetired,
+  isThreadLive,
 } from "../../session-logic";
 import { useStore } from "../../store";
 import type { Thread } from "../../types";
@@ -160,7 +160,7 @@ export function useChatWorkLog({
   // nothing about its siblings, and its nested agents retire with the root.
   const subagentRootSessionStatus =
     (subagentSource.stripParentThread ?? activeThread)?.session?.orchestrationStatus ?? null;
-  const subagentRuntimeRetired = isSessionRuntimeRetired(subagentRootSessionStatus);
+  const subagentRuntimeRetired = isThreadLive("runtimeRetired", subagentRootSessionStatus);
   const stripTaskEnds = useMemo(
     () => deriveSubagentTaskEnds(subagentSource.stripSourceActivities),
     [subagentSource.stripSourceActivities],

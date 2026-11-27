@@ -8,9 +8,7 @@ import {
 import { describe, expect, it } from "vitest";
 
 import {
-  isSessionOpenOrLatestTurnRunning,
-  isSessionOrLatestTurnRunning,
-  isSessionOrLatestTurnStartingOrRunning,
+  isThreadLive,
   runningSessionActiveTurnId,
   buildSourceProposedPlanReference,
   deriveActiveBackgroundTasksState,
@@ -28,8 +26,6 @@ import {
   isLatestTurnSettled,
   countOutstandingBackgroundWork,
   deriveRunningSubagentTasks,
-  isSessionAliveForSubagents,
-  isSessionRuntimeRetired,
   NO_RUNNING_SUBAGENT_TASKS,
 } from "./session-logic";
 import { makeActivity } from "./storeTestFixtures";
@@ -496,8 +492,8 @@ describe("session runtime liveness", () => {
     ["error", false, true],
     ["stopped", true, false],
   ] as const)("%s: retired %s, alive %s", (status, retired, alive) => {
-    expect(isSessionRuntimeRetired(status)).toBe(retired);
-    expect(isSessionAliveForSubagents(status)).toBe(alive);
+    expect(isThreadLive("runtimeRetired", status)).toBe(retired);
+    expect(isThreadLive("subagentAlive", status)).toBe(alive);
   });
 });
 
@@ -1186,34 +1182,7 @@ describe("hasLiveTurnTailWork", () => {
   });
 });
 
-describe("thread liveness predicates", () => {
-  const sessionStatuses = [undefined, ...OrchestrationSessionStatus.literals] as const;
-  const turnStates: ReadonlyArray<OrchestrationLatestTurnState | undefined> = [
-    undefined,
-    "running",
-    "interrupted",
-    "completed",
-    "error",
-  ];
-
-  // Each predicate replaced an inline expression; these are those expressions verbatim.
-  it("match the inline checks they replaced for every status pair", () => {
-    for (const status of sessionStatuses) {
-      for (const turnState of turnStates) {
-        const label = `${status ?? "none"} / ${turnState ?? "none"}`;
-        expect(isSessionOrLatestTurnRunning(status, turnState), label).toBe(
-          status === "running" || turnState === "running",
-        );
-        expect(isSessionOrLatestTurnStartingOrRunning(status, turnState), label).toBe(
-          status === "starting" || status === "running" || turnState === "running",
-        );
-        expect(isSessionOpenOrLatestTurnRunning(status, turnState), label).toBe(
-          Boolean(status && status !== "idle" && status !== "stopped") || turnState === "running",
-        );
-      }
-    }
-  });
-
+describe("running session active turn", () => {
   it("reports the active turn only for a running session", () => {
     const turnId = TurnId.makeUnsafe("turn-live");
     for (const status of OrchestrationSessionStatus.literals) {

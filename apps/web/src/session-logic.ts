@@ -7,6 +7,7 @@ import {
   type ThreadId,
   type TurnId,
 } from "@synara/contracts";
+import { isThreadLive, type ThreadLivenessVariant } from "@synara/shared/threadLifecycle";
 import { VISIBLE_PROVIDER_DESCRIPTORS } from "./betaFeatures";
 
 import {
@@ -143,46 +144,10 @@ type LatestTurnTiming = Pick<
 type SessionActivityState = Pick<ThreadSession, "orchestrationStatus" | "activeTurnId">;
 type LatestTurnState = OrchestrationLatestTurn["state"] | null | undefined;
 
-// "Is this thread live?" is asked with three different member sets. Each has its own
-// name so a caller picks the meaning it needs instead of re-listing statuses:
-//   running            session running, or latest turn running
-//   starting/running   + a session that is still starting (work about to emit events)
-//   open               any session status except idle/stopped, or latest turn running
-
-/** The session reports running, or its latest turn is still marked running. */
-export function isSessionOrLatestTurnRunning(
-  orchestrationStatus: OrchestrationSessionStatus | null | undefined,
-  latestTurnState: LatestTurnState,
-): boolean {
-  return orchestrationStatus === "running" || latestTurnState === "running";
-}
-
-/** {@link isSessionOrLatestTurnRunning}, also counting a session that is still starting. */
-export function isSessionOrLatestTurnStartingOrRunning(
-  orchestrationStatus: OrchestrationSessionStatus | null | undefined,
-  latestTurnState: LatestTurnState,
-): boolean {
-  return (
-    orchestrationStatus === "starting" ||
-    isSessionOrLatestTurnRunning(orchestrationStatus, latestTurnState)
-  );
-}
-
-/**
- * The session exists and has not gone back to idle or stopped (ready, interrupted, and
- * error sessions count), or its latest turn is still marked running.
- */
-export function isSessionOpenOrLatestTurnRunning(
-  orchestrationStatus: OrchestrationSessionStatus | null | undefined,
-  latestTurnState: LatestTurnState,
-): boolean {
-  return (
-    (orchestrationStatus != null &&
-      orchestrationStatus !== "idle" &&
-      orchestrationStatus !== "stopped") ||
-    latestTurnState === "running"
-  );
-}
+// "Is this thread live?" is one classifier with named variants. The declaration
+// lives in the shared thread state machine, next to the session/turn transition
+// tables it is derived from, so web gates and server settlement cannot disagree.
+export { isThreadLive, type ThreadLivenessVariant };
 
 /** The in-flight turn of a running session; null whenever the session is not running. */
 export function runningSessionActiveTurnId(
@@ -230,24 +195,6 @@ export function canSessionAnswerPendingRequests(
     return true;
   }
   return session.status !== "closed" && session.status !== "error";
-}
-
-/**
- * The thread's provider runtime has ended, so nothing it launched can still be
- * running. Only a stop or exit says so: a failed turn reports "error" while the
- * runtime, and any background subagents, keep going.
- */
-export function isSessionRuntimeRetired(
-  status: OrchestrationSessionStatus | null | undefined,
-): boolean {
-  return status === "stopped";
-}
-
-/** A known session whose runtime has not ended; unknown while the snapshot hydrates. */
-export function isSessionAliveForSubagents(
-  status: OrchestrationSessionStatus | null | undefined,
-): boolean {
-  return status != null && !isSessionRuntimeRetired(status);
 }
 
 /**
@@ -572,7 +519,7 @@ export function deriveRunningSubagentTasks(input: {
   liveTurnId: TurnId | null;
   sessionStatus: OrchestrationSessionStatus | null | undefined;
 }): RunningSubagentTasks {
-  if (!isSessionAliveForSubagents(input.sessionStatus)) {
+  if (!isThreadLive("subagentAlive", input.sessionStatus)) {
     return NO_RUNNING_SUBAGENT_TASKS;
   }
   const trackedKeys = new Set<string>();
