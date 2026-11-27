@@ -43,6 +43,7 @@ import {
   bindingStatusForRuntimeEvent as runtimeStatusForEvent,
 } from "../providerSessionStatus";
 import { RuntimeIdleLifecycle, isRuntimeIdleStopInProgress } from "../providerRuntimeIdleLifecycle";
+import { TurnDispatchSettlement } from "../turnDispatchSettlement";
 import {
   mergeProviderStartOptions,
   providerStartOptionsFromInstance,
@@ -1804,6 +1805,10 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       readonly inFlightGenerations: Set<number>;
       readonly outstandingTurnIds: Set<string>;
       readonly successfulResults: Map<number, StartedTurnPersistenceInput>;
+      // One settlement per generation that still has an in-flight or retained
+      // result. It is the authority for whether that result may be written,
+      // dropped, or promoted, instead of three sets and maps agreeing by hand.
+      readonly settlements: Map<number, TurnDispatchSettlement>;
     }
     const dispatchStateByThread = new Map<ThreadId, ThreadDispatchState>();
     const getDispatchState = (threadId: ThreadId): ThreadDispatchState => {
@@ -1816,6 +1821,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           inFlightGenerations: new Set(),
           outstandingTurnIds: new Set(),
           successfulResults: new Map(),
+          settlements: new Map(),
         };
         dispatchStateByThread.set(threadId, state);
       }
@@ -1827,8 +1833,12 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       state.nextGeneration = generation;
       state.latestGeneration = generation;
       state.inFlightGenerations.add(generation);
+      const settlement = new TurnDispatchSettlement();
+      settlement.begin();
+      state.settlements.set(generation, settlement);
       return generation;
     };
+
     const cleanupDispatchState = (threadId: ThreadId): void => {
       const state = dispatchStateByThread.get(threadId);
       if (
@@ -1844,6 +1854,8 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       const state = getDispatchState(input.threadId);
       state.outstandingTurnIds.add(input.turnId);
       state.successfulResults.set(input.generation, input);
+      // The adapter accepted the turn; the binding row is not written yet.
+      state.settlements.get(input.generation)?.succeed();
     };
     const hasAmbiguousTerminalTurn = (threadId: ThreadId): boolean => {
       const state = dispatchStateByThread.get(threadId);
@@ -1860,15 +1872,29 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       const rollbackFailedPersistence = Effect.sync(() => {
         if (!persistenceAttempted) return;
         const state = dispatchStateByThread.get(input.threadId);
-        state?.successfulResults.delete(input.generation);
-        state?.outstandingTurnIds.delete(input.turnId);
+        if (state !== undefined) {
+          state.successfulResults.delete(input.generation);
+          state.outstandingTurnIds.delete(input.turnId);
+          state.settlements.get(input.generation)?.rollback();
+          state.settlements.delete(input.generation);
+        }
         cleanupDispatchState(input.threadId);
       });
       const markPersistenceSucceeded = (ownsLifecycle: boolean): void => {
         const state = getDispatchState(input.threadId);
         if (ownsLifecycle) state.ownerGeneration = input.generation;
         for (const generation of state.successfulResults.keys()) {
-          if (generation <= input.generation) state.successfulResults.delete(generation);
+          if (generation <= input.generation) {
+            state.successfulResults.delete(generation);
+            // A newer result reached the row first, so this retained result is
+            // discarded without a write and must never be selected again.
+            if (generation === input.generation) {
+              state.settlements.get(generation)?.persist();
+            } else {
+              state.settlements.get(generation)?.rollback();
+            }
+            state.settlements.delete(generation);
+          }
         }
       };
 
@@ -1976,6 +2002,13 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         const candidate = yield* Effect.sync(() => {
           const state = getDispatchState(threadId);
           state.inFlightGenerations.delete(generation);
+          const settlement = state.settlements.get(generation);
+          // A dispatch that ends without a retained result never started a turn;
+          // it settles as rolled back so nothing can select it later.
+          if (settlement?.state === "dispatch-in-flight") {
+            settlement.rollback();
+            state.settlements.delete(generation);
+          }
           if (state.latestGeneration === generation && !state.successfulResults.has(generation)) {
             state.latestGeneration = Math.max(
               state.ownerGeneration,
@@ -1983,7 +2016,14 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               ...state.successfulResults.keys(),
             );
           }
-          return state.successfulResults.get(state.latestGeneration);
+          const retained = state.successfulResults.get(state.latestGeneration);
+          // An older retained result settles only after a newer generation
+          // failed; it is promoted first, so an unwritable final state cannot
+          // reach the row.
+          if (retained !== undefined && state.latestGeneration !== generation) {
+            state.settlements.get(state.latestGeneration)?.promote();
+          }
+          return retained;
         });
         if (candidate !== undefined) {
           yield* persistStartedTurn(candidate);
@@ -2193,6 +2233,12 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 dispatchState.latestGeneration = dispatchState.nextGeneration + 1;
                 dispatchState.nextGeneration = dispatchState.latestGeneration;
                 dispatchState.outstandingTurnIds.clear();
+                // A retained result cannot be written after the session exited,
+                // so settle each discarded generation before clearing it.
+                for (const generation of dispatchState.successfulResults.keys()) {
+                  dispatchState.settlements.get(generation)?.discard();
+                  dispatchState.settlements.delete(generation);
+                }
                 dispatchState.successfulResults.clear();
               }
               recentlyCompletedTurnsByThread.delete(event.threadId);
