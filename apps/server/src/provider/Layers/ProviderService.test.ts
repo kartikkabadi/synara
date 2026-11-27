@@ -11065,6 +11065,66 @@ it.effect("ProviderServiceLive starts independent provider teardown concurrently
   }),
 );
 
+const shutdownTaskDrain = makeProviderServiceLayer({ shutdownTaskDrainMs: 50 });
+shutdownTaskDrain.layer("ProviderServiceLive shutdown task drain", (it) => {
+  it.effect("waits for a live runtime task before stopping providers", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      const threadId = asThreadId("shutdown-task-drain");
+      yield* provider.startSession(threadId, {
+        threadId,
+        provider: "codex",
+        runtimeMode: "full-access",
+      });
+      const binding = Option.getOrThrow(yield* directory.getBinding(threadId));
+      yield* shutdownTaskDrain.codex.waitForRuntimeSubscribers();
+      shutdownTaskDrain.codex.emit({
+        type: "task.started",
+        eventId: asEventId("shutdown-task-started"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: binding.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { taskId: RuntimeTaskId.makeUnsafe("task-shutdown-live") },
+      });
+      yield* sleep(50);
+      const closing = yield* provider.closeRuntimeEvents.pipe(Effect.forkChild);
+      yield* sleep(20);
+      // The bounded drain holds shutdown open while the task is live.
+      assert.isUndefined(closing.pollUnsafe());
+      shutdownTaskDrain.codex.emit({
+        type: "task.completed",
+        eventId: asEventId("shutdown-task-completed"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: binding.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: {
+          taskId: RuntimeTaskId.makeUnsafe("task-shutdown-live"),
+          status: "completed",
+        },
+      });
+      yield* Fiber.join(closing);
+    }),
+  );
+  it.effect("rejects a start after shutdown has begun", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const threadId = asThreadId("shutdown-reject-start");
+      yield* provider.closeRuntimeEvents;
+      const result = yield* provider
+        .startSession(threadId, {
+          threadId,
+          provider: "codex",
+          runtimeMode: "full-access",
+        })
+        .pipe(Effect.result);
+      assert.equal(result._tag, "Failure");
+    }),
+  );
+});
+
 it.effect("ProviderServiceLive starts adapter teardown when a queued session refresh fails", () =>
   Effect.gen(function* () {
     const shutdown = makeProviderServiceLayer();

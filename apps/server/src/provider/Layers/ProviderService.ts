@@ -163,6 +163,8 @@ export interface ProviderServiceLiveOptions {
     event: ProviderRuntimeEvent,
     cause: string,
   ) => Effect.Effect<void, unknown>;
+  /** Test override for the bounded shutdown drain of live runtime tasks. */
+  readonly shutdownTaskDrainMs?: number;
   /** Test override for supervised event retry timing. */
   readonly runtimeEventRetryBaseDelayMs?: number;
   readonly runtimeEventRetryMaxDelayMs?: number;
@@ -274,6 +276,9 @@ const PROVIDER_START_SESSION_TIMEOUT = Duration.seconds(60);
 const PROVIDER_STOP_SESSION_TIMEOUT = Duration.seconds(10);
 // Leave the rest of the desktop watchdog budget for provider teardown and finalizers.
 const PROVIDER_SHUTDOWN_EXIT_DRAIN_TIMEOUT = Duration.seconds(1);
+// Bound for letting turns and delegated tasks settle before their runtime is
+// torn down; shutdown must not hang on a wedged provider.
+const PROVIDER_SHUTDOWN_TASK_DRAIN_TIMEOUT = Duration.seconds(2);
 const PRIOR_TRANSCRIPT_BOOTSTRAP_PENDING = "priorTranscriptBootstrapPending";
 
 function toValidationError(
@@ -3114,6 +3119,12 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           payload: rawInput,
         });
 
+        if (shutdownStartedAt !== undefined) {
+          return yield* toValidationError(
+            "ProviderService.startSession",
+            "Provider runtime is shutting down; the session was not started.",
+          );
+        }
         const resolvedProvider = parsed.provider ?? parsed.modelSelection?.provider;
         if (resolvedProvider === undefined) {
           return yield* toValidationError(
@@ -5904,41 +5915,69 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       ),
     );
 
+    const awaitShutdownRuntimeTasks = Effect.suspend(() => {
+      const threadIds = Array.from(liveRuntimeTaskIds.keys());
+      if (threadIds.length === 0) return Effect.void;
+      return Effect.forEach(threadIds, waitForLiveRuntimeTasksToSettle, {
+        concurrency: "unbounded",
+        discard: true,
+      }).pipe(
+        Effect.timeoutOption(
+          options?.shutdownTaskDrainMs !== undefined
+            ? Duration.millis(options.shutdownTaskDrainMs)
+            : PROVIDER_SHUTDOWN_TASK_DRAIN_TIMEOUT,
+        ),
+        Effect.flatMap((outcome) =>
+          Option.isNone(outcome)
+            ? Effect.logWarning("provider runtime tasks did not settle during shutdown", {
+                remainingThreads: liveRuntimeTaskIds.size,
+              })
+            : Effect.void,
+        ),
+        // Process shutdown is measured in real time even when tests control the
+        // application clock.
+        Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+      );
+    });
+
     const closeRuntimeEvents = yield* Effect.cached(
-      Effect.uninterruptible(
-        Effect.sync(() => {
-          for (const timer of runtimeIdleTimers.values()) {
-            clearTimeout(timer);
-          }
-          runtimeIdleTimers.clear();
-          for (const threadId of new Set([
-            ...liveRuntimeTaskIds.keys(),
-            ...runtimeTaskSettlementWaiters.keys(),
-          ])) {
-            clearLiveRuntimeTasks(threadId);
-          }
-          runtimeIdleOwners.clear();
-          runtimeIdleStopsInFlight.clear();
-          stopIdleRuntimeSession = null;
-        }).pipe(
-          Effect.andThen(
-            runStopAll().pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("failed to stop provider sessions", {
-                  cause: Cause.pretty(cause),
-                }),
-              ),
-            ),
+      // The bounded task drain runs outside the uninterruptible teardown so its
+      // deadline can interrupt a task that never settles.
+      awaitShutdownRuntimeTasks.pipe(
+        Effect.andThen(
+          Effect.uninterruptible(
+            Effect.gen(function* () {
+              for (const timer of runtimeIdleTimers.values()) {
+                clearTimeout(timer);
+              }
+              runtimeIdleTimers.clear();
+              for (const threadId of new Set([
+                ...liveRuntimeTaskIds.keys(),
+                ...runtimeTaskSettlementWaiters.keys(),
+              ])) {
+                clearLiveRuntimeTasks(threadId);
+              }
+              runtimeIdleOwners.clear();
+              runtimeIdleStopsInFlight.clear();
+              stopIdleRuntimeSession = null;
+              yield* runStopAll().pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("failed to stop provider sessions", {
+                    cause: Cause.pretty(cause),
+                  }),
+                ),
+              );
+              // stopAll can enqueue an exit behind a journal write already in flight.
+              // Give active-session exits a bounded chance to reach the journal and
+              // subscribers before interrupting the adapter pumps.
+              yield* awaitShutdownSessionExits;
+              yield* Scope.close(runtimeEventProducerScope, Exit.void);
+              // Downstream subscribers transfer every published event into their
+              // own drainable workers before the publication owner is shut down.
+              yield* awaitRuntimeEventFanoutDrained;
+              yield* PubSub.shutdown(runtimeEventPubSub);
+            }),
           ),
-          // stopAll can enqueue an exit behind a journal write already in flight.
-          // Give active-session exits a bounded chance to reach the journal and
-          // subscribers before interrupting the adapter pumps.
-          Effect.andThen(awaitShutdownSessionExits),
-          Effect.andThen(Scope.close(runtimeEventProducerScope, Exit.void)),
-          // Downstream subscribers transfer every published event into their
-          // own drainable workers before the publication owner is shut down.
-          Effect.andThen(awaitRuntimeEventFanoutDrained),
-          Effect.andThen(PubSub.shutdown(runtimeEventPubSub)),
         ),
       ),
     );
