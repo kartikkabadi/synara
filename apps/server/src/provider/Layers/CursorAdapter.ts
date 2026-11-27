@@ -85,6 +85,7 @@ import {
   resolveAcpTurnInteractionMode,
   settleAcpPendingApprovalsAsCancelled,
   settleAcpPendingUserInputsAsEmptyAnswers,
+  waitForAcpQueuedTurnEventsDrained,
 } from "../acp/AcpAdapterSessionSupport.ts";
 import type * as AcpErrors from "../acp/AcpErrors.ts";
 import { forkViaAcpRuntime } from "../acp/acpFork.ts";
@@ -214,6 +215,8 @@ const CURSOR_TURN_IDLE_TIMEOUT_MS = resolveAcpTurnIdleTimeoutMs({
   defaultMs: 600_000,
 });
 const CURSOR_TURN_WATCHDOG_INTERVAL_MS = 15_000;
+const CURSOR_TURN_SETTLE_DRAIN_MAX_WAIT_MS = 1_000;
+const CURSOR_TURN_SETTLE_DRAIN_POLL_MS = 25;
 const ACP_PLAN_MODE_ALIASES = ["plan", "architect"];
 const ACP_IMPLEMENT_MODE_ALIASES = ["code", "agent", "default", "chat", "implement"];
 const ACP_APPROVAL_MODE_ALIASES = ["ask"];
@@ -264,6 +267,13 @@ interface CursorSessionContext {
   readonly pendingUserInputs: Map<ApprovalRequestId, PendingUserInput>;
   readonly turns: Array<{ id: TurnId; items: Array<unknown> }>;
   readonly assistantItemTurnIds: Map<string, TurnId>;
+  // Tool-call ids seen during a settled turn, mapped to that turn. A backlogged
+  // consumer can process a queued update after activeTurnId moved on; this keeps
+  // the row on its originating turn instead of the next one.
+  readonly turnToolCallIds: Map<string, TurnId>;
+  // Count of ACP session updates fully handled by the notification consumer,
+  // compared against acp.sessionUpdatesEnqueuedCount before a turn settles.
+  sessionUpdatesProcessed: number;
   lastPlanFingerprint: string | undefined;
   completedPlanFingerprint: string | undefined;
   activeInteractionMode: ProviderInteractionMode | undefined;
@@ -289,6 +299,14 @@ function cursorNativeSessionRefs(
   return sessionId === undefined ? undefined : { providerThreadId: sessionId };
 }
 
+export function resolveCursorToolCallTurnId(input: {
+  readonly activeTurnId: TurnId | undefined;
+  readonly turnToolCallIds: ReadonlyMap<string, TurnId>;
+  readonly toolCallId: string;
+}): TurnId | undefined {
+  return input.turnToolCallIds.get(input.toolCallId) ?? input.activeTurnId;
+}
+
 function clearCursorActiveTurn(ctx: CursorSessionContext, turnId: TurnId): boolean {
   if (ctx.activeTurnId !== turnId) {
     return false;
@@ -302,6 +320,14 @@ function clearCursorActiveTurn(ctx: CursorSessionContext, turnId: TurnId): boole
   ctx.session = session;
   return true;
 }
+
+const waitForCursorQueuedTurnEventsDrained = (ctx: CursorSessionContext) =>
+  waitForAcpQueuedTurnEventsDrained({
+    sessionUpdatesEnqueuedCount: ctx.acp.sessionUpdatesEnqueuedCount,
+    sessionUpdatesProcessed: () => ctx.sessionUpdatesProcessed,
+    maxWaitMs: CURSOR_TURN_SETTLE_DRAIN_MAX_WAIT_MS,
+    pollMs: CURSOR_TURN_SETTLE_DRAIN_POLL_MS,
+  });
 
 function resolveCursorAssistantItemTurnId(
   ctx: CursorSessionContext,
@@ -1101,6 +1127,8 @@ export function makeCursorAdapter(
             pendingUserInputs,
             turns: [],
             assistantItemTurnIds: new Map(),
+            turnToolCallIds: new Map(),
+            sessionUpdatesProcessed: 0,
             lastPlanFingerprint: undefined,
             completedPlanFingerprint: undefined,
             activeInteractionMode: undefined,
@@ -1181,13 +1209,24 @@ export function makeCursorAdapter(
                     if (failedToolDetail !== undefined && ctx.activeTurnId !== undefined) {
                       ctx.activeTurnFailedToolDetail = failedToolDetail;
                     }
+                    // A queued update for a tool call a settled turn already
+                    // rendered keeps that turn's id even when the next turn is
+                    // already active, so it resolves its own row.
+                    const toolCallTurnId = resolveCursorToolCallTurnId({
+                      activeTurnId: ctx.activeTurnId,
+                      turnToolCallIds: ctx.turnToolCallIds,
+                      toolCallId: event.toolCall.toolCallId,
+                    });
+                    if (toolCallTurnId !== undefined && toolCallTurnId === ctx.activeTurnId) {
+                      ctx.turnToolCallIds.set(event.toolCall.toolCallId, toolCallTurnId);
+                    }
                     yield* offerRuntimeEvent(
                       input.lifecycleGeneration,
                       makeAcpToolCallEvent({
                         stamp: yield* makeEventStamp(),
                         provider: PROVIDER,
                         threadId: ctx.threadId,
-                        turnId: ctx.activeTurnId,
+                        turnId: toolCallTurnId,
                         toolCall: event.toolCall,
                         rawPayload: event.rawPayload,
                       }),
@@ -1239,7 +1278,13 @@ export function makeCursorAdapter(
                     );
                     return;
                 }
-              }),
+              }).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    ctx.sessionUpdatesProcessed += 1;
+                  }),
+                ),
+              ),
             ),
             // The drain's lifetime is the session's, not the caller's. Forking it
             // as a child of the fiber that called startSession killed it the moment
@@ -1448,6 +1493,7 @@ export function makeCursorAdapter(
           Effect.matchEffect({
             onFailure: (error) =>
               Effect.gen(function* () {
+                yield* waitForCursorQueuedTurnEventsDrained(ctx);
                 if (ctx.activeTurnId !== turnId) {
                   return;
                 }
@@ -1481,6 +1527,7 @@ export function makeCursorAdapter(
               }),
             onSuccess: (result) =>
               Effect.gen(function* () {
+                yield* waitForCursorQueuedTurnEventsDrained(ctx);
                 const failedToolDetail = ctx.activeTurnFailedToolDetail;
                 if (ctx.activeTurnId !== turnId) {
                   return;

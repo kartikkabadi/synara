@@ -7,12 +7,17 @@ import {
   type ProviderInstanceId,
   type ProviderRuntimeEvent,
   ThreadId,
+  TurnId,
 } from "@synara/contracts";
 import { describe, expect, it } from "vitest";
 
 import type * as Acp from "@agentclientprotocol/sdk";
 
-import { cursorPromptUsageSnapshot, stampCursorTerminalEventInstance } from "./CursorAdapter.ts";
+import {
+  cursorPromptUsageSnapshot,
+  resolveCursorToolCallTurnId,
+  stampCursorTerminalEventInstance,
+} from "./CursorAdapter.ts";
 import { makeAcpTokenUsageEvent } from "../acp/AcpCoreRuntimeEvents.ts";
 
 describe("CursorAdapter terminal event identity", () => {
@@ -113,5 +118,34 @@ describe("CursorAdapter ACP usage", () => {
       maxTokens: 256_000,
       totalProcessedTokens: 400,
     });
+  });
+});
+
+describe("CursorAdapter tool-call turn attribution", () => {
+  it("keeps a queued tool update on its originating turn after the next turn starts", () => {
+    const turnA = TurnId.makeUnsafe("turn-a");
+    const turnB = TurnId.makeUnsafe("turn-b");
+
+    expect(
+      resolveCursorToolCallTurnId({
+        activeTurnId: turnB,
+        turnToolCallIds: new Map([["call-a", turnA]]),
+        toolCallId: "call-a",
+      }),
+    ).toBe(turnA);
+    expect(
+      resolveCursorToolCallTurnId({
+        activeTurnId: turnB,
+        turnToolCallIds: new Map(),
+        toolCallId: "call-b",
+      }),
+    ).toBe(turnB);
+    expect(
+      resolveCursorToolCallTurnId({
+        activeTurnId: undefined,
+        turnToolCallIds: new Map([["call-a", turnA]]),
+        toolCallId: "call-a",
+      }),
+    ).toBe(turnA);
   });
 });
