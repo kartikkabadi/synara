@@ -660,6 +660,18 @@ export class DeviceManager {
       if (attachment.attachLedger.state === "deferred") {
         attachment.attachLedger.transition("connecting");
         await this.publish(threadId);
+        // Publishing yields: the thread may have switched devices, or the
+        // viewer that woke this attempt may have closed. A stale attempt must
+        // not write the shared stream demand for the device it no longer owns.
+        if (attachment.attachToken !== token || attachment.attachedDeviceUdid !== udid) return;
+        if (
+          attachment.attachmentSource === "agent" &&
+          this.transport.deviceSubscriberCount(udid) === 0
+        ) {
+          attachment.attachLedger.transition("deferred");
+          await this.publish(threadId);
+          return;
+        }
       }
 
       try {

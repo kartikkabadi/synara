@@ -146,6 +146,41 @@ describe("concurrent stream demand", () => {
     await manager.dispose();
   });
 
+  it("does not let a superseded deferred attach replace the new device's stream", async () => {
+    const { backend, manager } = makeManager();
+    backend.bootExternally(DEVICE_A);
+    backend.bootExternally(DEVICE_B);
+    await manager.attach(THREAD_A, DEVICE_A, "agent");
+    await until(() => manager.deviceAttachmentState(THREAD_A) === "deferred", "deferred attach");
+
+    // Park the publish that marks the woken retry as connecting, so the same
+    // thread can switch to another device while that attempt is inside it.
+    const gate = deferred();
+    const listDevices = backend.listDevices.bind(backend);
+    let armed = true;
+    backend.listDevices = async (options) => {
+      if (armed) {
+        armed = false;
+        await gate.promise;
+      }
+      return listDevices(options);
+    };
+    manager.subscribeFrames(DEVICE_A, viewer());
+    await until(() => manager.deviceAttachmentState(THREAD_A) === "connecting", "the woken attach");
+
+    await manager.attach(THREAD_A, DEVICE_B);
+    await until(() => backend.hasStream(DEVICE_B), "device B streaming");
+
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // The stale attempt must not write the shared demand back to A: doing so
+    // switches the native stream away from the pane the user is now watching.
+    expect(backend.hasStream(DEVICE_B)).toBe(true);
+    expect(backend.hasStream(DEVICE_A)).toBe(false);
+    expect(manager.deviceStreamState).toBe("active");
+    await manager.dispose();
+  });
+
   it.each(["first", "second"] as const)(
     "keeps the winning demand when the %s attach detaches",
     async (loser) => {
