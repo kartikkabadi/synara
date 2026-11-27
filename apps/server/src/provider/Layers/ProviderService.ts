@@ -80,6 +80,7 @@ import {
   type ProviderAdapterError,
   type ProviderServiceError,
   ProviderAdapterProcessError,
+  ProviderTurnRetiredError,
   ProviderUnsupportedError,
   ProviderValidationError,
 } from "../Errors.ts";
@@ -1860,20 +1861,38 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         dispatchStateByThread.delete(threadId);
       }
     };
-    const rememberSuccessfulTurnDispatch = (input: StartedTurnPersistenceInput): void => {
+    const rememberSuccessfulTurnDispatch = (input: StartedTurnPersistenceInput): boolean => {
       const state = getDispatchState(input.threadId);
       if (input.generation < state.exitGenerationFloor) {
         // The session exited while this dispatch was in flight. The adapter
         // may still answer, but that turn can no longer own the binding.
         state.settlements.get(input.generation)?.discard();
         state.settlements.delete(input.generation);
-        return;
+        return false;
       }
       state.outstandingTurnIds.add(input.turnId);
       state.successfulResults.set(input.generation, input);
       // The adapter accepted the turn; the binding row is not written yet.
       state.settlements.get(input.generation)?.succeed();
+      return true;
     };
+    // A discarded dispatch must not be reported as a started turn: the caller
+    // would bind its queue reservation (and any follow-up work) to a turn id
+    // that can never run or settle. Fail instead so the caller releases it
+    // through the normal failed-start path.
+    const requireRetainedTurnDispatch = (
+      input: StartedTurnPersistenceInput,
+      operation: string,
+    ): Effect.Effect<void, ProviderTurnRetiredError> =>
+      rememberSuccessfulTurnDispatch(input)
+        ? Effect.void
+        : Effect.fail(
+            new ProviderTurnRetiredError({
+              operation,
+              threadId: String(input.threadId),
+              turnId: input.turnId,
+            }),
+          );
     const hasAmbiguousTerminalTurn = (threadId: ThreadId): boolean => {
       const state = dispatchStateByThread.get(threadId);
       return (
@@ -4315,7 +4334,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 : {}),
               lastRuntimeEvent: "provider.sendTurn",
             };
-            rememberSuccessfulTurnDispatch(persistenceInput);
+            yield* requireRetainedTurnDispatch(persistenceInput, "ProviderService.sendTurn");
             // A turn can settle before this write lands (e.g. a pre-start
             // cancellation completes inside the adapter fork); re-marking the
             // thread as running then would strand it with a stale active turn.
@@ -4409,7 +4428,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 : {}),
               lastRuntimeEvent: "provider.steerTurn",
             };
-            rememberSuccessfulTurnDispatch(persistenceInput);
+            yield* requireRetainedTurnDispatch(persistenceInput, "ProviderService.steerTurn");
             yield* persistStartedTurn(persistenceInput);
             return turn;
           }),
@@ -4451,7 +4470,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
               lastRuntimeEvent: "provider.startReview",
             };
-            rememberSuccessfulTurnDispatch(persistenceInput);
+            yield* requireRetainedTurnDispatch(persistenceInput, "ProviderService.startReview");
             yield* persistStartedTurn(persistenceInput);
             return turn;
           }),
@@ -5676,7 +5695,10 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
             lastRuntimeEvent: "provider.startClaudeCompaction",
           };
-          rememberSuccessfulTurnDispatch(persistenceInput);
+          yield* requireRetainedTurnDispatch(
+            persistenceInput,
+            "ProviderService.startClaudeCompaction",
+          );
           yield* persistStartedTurn(persistenceInput);
           return turn;
         }),

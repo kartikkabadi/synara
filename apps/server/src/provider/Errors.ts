@@ -153,6 +153,27 @@ export class ProviderSessionDirectoryPersistenceError extends Schema.TaggedError
   }
 }
 
+/**
+ * ProviderTurnRetiredError - The adapter accepted a turn, but its session
+ * exited before the turn could own the binding.
+ *
+ * The dispatch is dropped rather than persisted, so reporting a start would
+ * hand the caller a turn id that can never run or settle.
+ */
+export class ProviderTurnRetiredError extends Schema.TaggedErrorClass<ProviderTurnRetiredError>()(
+  "ProviderTurnRetiredError",
+  {
+    operation: Schema.String,
+    threadId: Schema.String,
+    turnId: Schema.String,
+    cause: Schema.optional(Schema.Defect),
+  },
+) {
+  override get message(): string {
+    return `Provider turn ${this.turnId} was retired before it could start (${this.operation}): the provider session exited during dispatch`;
+  }
+}
+
 export type ProviderAdapterError =
   | ProviderAdapterValidationError
   | ProviderAdapterSessionNotFoundError
@@ -165,5 +186,6 @@ export type ProviderServiceError =
   | ProviderUnsupportedError
   | ProviderSessionNotFoundError
   | ProviderSessionDirectoryPersistenceError
+  | ProviderTurnRetiredError
   | ProviderAdapterError
   | CheckpointServiceError;

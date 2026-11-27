@@ -11733,7 +11733,9 @@ routing.layer("ProviderServiceLive dispatch exit floor", (it) => {
       routing.codex.sendTurn.mockImplementationOnce(() =>
         Deferred.await(gate).pipe(Effect.as({ threadId, turnId: lateTurnId })),
       );
-      const late = yield* provider.sendTurn({ threadId, input: "late" }).pipe(Effect.forkChild);
+      const late = yield* provider
+        .sendTurn({ threadId, input: "late" })
+        .pipe(Effect.result, Effect.forkChild);
       yield* sleep(10);
 
       // The session exits while dispatch A is still waiting on the adapter.
@@ -11748,7 +11750,16 @@ routing.layer("ProviderServiceLive dispatch exit floor", (it) => {
       });
       yield* sleep(20);
       yield* Deferred.succeed(gate, undefined);
-      yield* Fiber.join(late);
+      const retired = yield* Fiber.join(late);
+      // The dead turn must not be reported as a started turn: a caller that
+      // bound its queue reservation to it would wait forever.
+      assert.equal(retired._tag, "Failure");
+      if (retired._tag === "Failure") {
+        assert.equal(retired.failure._tag, "ProviderTurnRetiredError");
+        if (retired.failure._tag === "ProviderTurnRetiredError") {
+          assert.equal(retired.failure.turnId, String(lateTurnId));
+        }
+      }
 
       // A newer dispatch fails. The dead late result must not be promoted.
       routing.codex.sendTurn.mockImplementationOnce(() =>
