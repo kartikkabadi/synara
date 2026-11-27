@@ -21,6 +21,7 @@ import {
   setPinnedMessageLabel,
 } from "@synara/shared/pinnedMessages";
 import {
+  canApplyPendingInteractionRequest,
   createStalePendingInteractionMatcher,
   isPendingInteractionAwaitingResponse,
 } from "@synara/shared/pendingInteractions";
@@ -2014,12 +2015,15 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
             ) {
               return;
             }
+            // Same generation: a replay may only restart an unanswered row. New
+            // generation: the id names a new request instance and may reset any status.
             if (
               Option.isSome(existingRow) &&
-              (existingRow.value.status === "responding" ||
-                existingRow.value.status === "confirmed" ||
-                existingRow.value.status === "uncertain") &&
-              existingRow.value.lifecycleGeneration === lifecycleGeneration
+              !canApplyPendingInteractionRequest({
+                status: existingRow.value.status,
+                existingGeneration: existingRow.value.lifecycleGeneration,
+                incomingGeneration: lifecycleGeneration,
+              })
             ) {
               return;
             }

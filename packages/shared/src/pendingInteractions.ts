@@ -57,18 +57,39 @@ interface PendingInteractionEdge {
   readonly to: PendingInteractionStatus;
 }
 
+/** How a request arrival relates to the instance already stored for that request id. */
+export type PendingInteractionRequestGeneration = "same" | "new";
+
+/**
+ * Request edges, split by generation. A same-generation replay may only restart an
+ * unanswered row; a new generation may start from any status because the id names a new
+ * request instance.
+ */
+export const PENDING_INTERACTION_REQUEST_EDGES: ReadonlyArray<{
+  readonly from: PendingInteractionStatus;
+  readonly generation: PendingInteractionRequestGeneration;
+  readonly to: "pending";
+}> = [
+  { from: "pending", generation: "same", to: "pending" },
+  { from: "retryable", generation: "same", to: "pending" },
+  ...PENDING_INTERACTION_STATUSES.map((from) => ({
+    from,
+    generation: "new" as const,
+    to: "pending" as const,
+  })),
+];
+
 /**
  * Every status move the projection may produce, as (from, event) -> to. A response failure
  * has three outcomes, and two events (`resolve`, `stale`) settle the same way from different
  * evidence, so the machine is an edge list rather than a function of (from, event).
  */
 export const PENDING_INTERACTION_EDGES: ReadonlyArray<PendingInteractionEdge> = [
-  // A request, including a new lifecycle generation reusing a request id.
-  ...PENDING_INTERACTION_STATUSES.map((from) => ({
-    from,
-    event: "request" as const,
-    to: "pending" as const,
-  })),
+  // Request arrival; the precise generation rule is `canApplyPendingInteractionRequest`.
+  // One (status, event) edge per status: the generation split is a guard, not a second row.
+  ...Array.from(new Set(PENDING_INTERACTION_REQUEST_EDGES.map((edge) => edge.from))).map(
+    (from) => ({ from, event: "request" as const, to: "pending" as const }),
+  ),
   // Claiming an answer that is not in flight, or reclaiming one whose grace window expired.
   { from: "pending", event: "claim", to: "responding" },
   { from: "retryable", event: "claim", to: "responding" },
@@ -109,6 +130,23 @@ export function pendingInteractionStatusesAfter(
   return PENDING_INTERACTION_EDGES.filter(
     (edge) => edge.from === status && edge.event === event,
   ).map((edge) => edge.to);
+}
+
+/**
+ * May a request arrival move the stored row? Same generation: only an unanswered row
+ * (`pending` / `retryable`) restarts. New generation: the id names a new instance, so any
+ * status resets. This is the rule the projector applies before writing `pending`.
+ */
+export function canApplyPendingInteractionRequest(input: {
+  readonly status: PendingInteractionStatus;
+  readonly existingGeneration: string | null | undefined;
+  readonly incomingGeneration: string | null | undefined;
+}): boolean {
+  const sameGeneration = (input.existingGeneration ?? null) === (input.incomingGeneration ?? null);
+  const requiredGeneration: PendingInteractionRequestGeneration = sameGeneration ? "same" : "new";
+  return PENDING_INTERACTION_REQUEST_EDGES.some(
+    (edge) => edge.from === input.status && edge.generation === requiredGeneration,
+  );
 }
 
 /** Statuses that declare `event`, in declaration order; the partitions below must agree. */

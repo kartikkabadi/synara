@@ -1,5 +1,7 @@
 import {
   createStalePendingInteractionMatcher,
+  PENDING_INTERACTION_AWAITING_STATUSES,
+  PENDING_INTERACTION_CLAIMABLE_STATUSES,
   respondingInteractionReclaimCutoff,
 } from "@synara/shared/pendingInteractions";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -17,6 +19,14 @@ import {
   ProjectionPendingInteractionRepository,
   type ProjectionPendingInteractionRepositoryShape,
 } from "../Services/ProjectionPendingInteractions.ts";
+
+// The claim's immediate set is the machine's claimable set minus `responding`, which has
+// to clear the grace window; both come from the same declaration.
+const CLAIMABLE_WITHOUT_GRACE = PENDING_INTERACTION_CLAIMABLE_STATUSES.filter(
+  (status) => status !== "responding",
+);
+const AWAITING_SQL_STATUSES = PENDING_INTERACTION_AWAITING_STATUSES as ReadonlyArray<string>;
+const CLAIMABLE_WITHOUT_GRACE_SQL = CLAIMABLE_WITHOUT_GRACE as ReadonlyArray<string>;
 
 const makeProjectionPendingInteractionRepository = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -135,7 +145,7 @@ const makeProjectionPendingInteractionRepository = Effect.gen(function* () {
       SELECT
         COALESCE(SUM(CASE
           WHEN interaction_kind = 'approval'
-            AND status IN ('pending', 'retryable')
+            AND status IN ${sql.in(AWAITING_SQL_STATUSES)}
             AND EXISTS (
               SELECT 1
               FROM projection_thread_activities AS activity
@@ -148,7 +158,7 @@ const makeProjectionPendingInteractionRepository = Effect.gen(function* () {
         END), 0) AS "pendingApprovalCount",
         COALESCE(SUM(CASE
           WHEN interaction_kind = 'userInput'
-            AND status IN ('pending', 'retryable')
+            AND status IN ${sql.in(AWAITING_SQL_STATUSES)}
             AND EXISTS (
               SELECT 1
               FROM projection_thread_activities AS activity
@@ -179,7 +189,7 @@ const makeProjectionPendingInteractionRepository = Effect.gen(function* () {
         AND interaction_kind = ${input.interactionKind}
         AND request_id = ${input.requestId}
         AND (
-          status IN ('pending', 'retryable', 'uncertain')
+          status IN ${sql.in(CLAIMABLE_WITHOUT_GRACE_SQL)}
           OR (
             status = 'responding'
             AND (

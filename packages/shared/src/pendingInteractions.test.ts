@@ -7,6 +7,7 @@ import {
   PENDING_INTERACTION_EDGES,
   PENDING_INTERACTION_EVENTS,
   PENDING_INTERACTION_STATUSES,
+  canApplyPendingInteractionRequest,
   canTransitionPendingInteraction,
   isPendingInteractionAwaitingResponse,
   isPendingInteractionResponseClaimable,
@@ -158,5 +159,77 @@ describe("pending interaction machine", () => {
     ).toBe(false);
     // A reused request id with a new lifecycle generation can reopen it.
     expect(canTransitionPendingInteraction("confirmed", "pending")).toBe(true);
+  });
+});
+
+describe("request arrival generations", () => {
+  it.each(["pending", "retryable"] as const)(
+    "restarts an unanswered %s row on a same-generation replay",
+    (status) => {
+      expect(
+        canApplyPendingInteractionRequest({
+          status,
+          existingGeneration: "gen-1",
+          incomingGeneration: "gen-1",
+        }),
+      ).toBe(true);
+    },
+  );
+
+  it.each(["responding", "confirmed", "uncertain"] as const)(
+    "does not reset a %s row on a same-generation replay",
+    (status) => {
+      expect(
+        canApplyPendingInteractionRequest({
+          status,
+          existingGeneration: "gen-1",
+          incomingGeneration: "gen-1",
+        }),
+      ).toBe(false);
+    },
+  );
+
+  it.each(["pending", "responding", "confirmed", "retryable", "uncertain"] as const)(
+    "resets a %s row when a new generation reuses the request id",
+    (status) => {
+      expect(
+        canApplyPendingInteractionRequest({
+          status,
+          existingGeneration: "gen-1",
+          incomingGeneration: "gen-2",
+        }),
+      ).toBe(true);
+    },
+  );
+
+  it("treats null and undefined generations as the same request instance", () => {
+    expect(
+      canApplyPendingInteractionRequest({
+        status: "confirmed",
+        existingGeneration: null,
+        incomingGeneration: undefined,
+      }),
+    ).toBe(false);
+    expect(
+      canApplyPendingInteractionRequest({
+        status: "pending",
+        existingGeneration: undefined,
+        incomingGeneration: null,
+      }),
+    ).toBe(true);
+    // A first generation is not "new": there is no stored instance to replace.
+    expect(
+      canApplyPendingInteractionRequest({
+        status: "confirmed",
+        existingGeneration: "gen-1",
+        incomingGeneration: null,
+      }),
+    ).toBe(true);
+  });
+
+  it("keeps the coarse request edge for every status", () => {
+    for (const status of PENDING_INTERACTION_STATUSES) {
+      expect(pendingInteractionStatusesAfter(status, "request")).toEqual(["pending"]);
+    }
   });
 });

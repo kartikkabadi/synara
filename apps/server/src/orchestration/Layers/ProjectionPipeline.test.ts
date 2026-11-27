@@ -4238,6 +4238,86 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       ]);
     }),
   );
+  it.effect("keeps a confirmed interaction through a replayed same-generation request", () =>
+    Effect.gen(function* () {
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const eventStore = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const appendAndProject = makeAppendAndProject(eventStore, projectionPipeline);
+      const threadId = ThreadId.makeUnsafe("thread-interaction-replay");
+      const requestId = ApprovalRequestId.makeUnsafe("request-replay-generation");
+      const requestedAt = "2026-02-26T15:00:02.000Z";
+
+      yield* appendAndProject({
+        type: "project.created",
+        ...envelope("evt-replay-1", "cmd-replay-1"),
+        ...projectCreated(
+          ProjectId.makeUnsafe("project-interaction-replay"),
+          "Project Replay",
+          "/tmp/project-interaction-replay",
+          "2026-02-26T15:00:00.000Z",
+        ),
+      });
+      yield* appendAndProject({
+        type: "thread.created",
+        ...envelope("evt-replay-2", "cmd-replay-2"),
+        ...threadCreated(
+          threadId,
+          ProjectId.makeUnsafe("project-interaction-replay"),
+          "Thread Replay",
+          { provider: "codex", model: "gpt-5-codex" },
+          "2026-02-26T15:00:01.000Z",
+        ),
+      });
+
+      // A confirmed row for generation 1, as a later response would leave it.
+      yield* sql`
+        INSERT INTO projection_pending_interactions (
+          interaction_kind, request_id, thread_id, turn_id, lifecycle_generation,
+          status, decision, created_at, resolved_at
+        )
+        VALUES (
+          'approval', ${requestId}, ${threadId}, ${null}, 'gen-1',
+          'confirmed', 'accept', ${requestedAt}, ${requestedAt}
+        )
+      `;
+
+      const replayRequest = (eventId: string, commandId: string, generation: string) => ({
+        type: "thread.activity-appended" as const,
+        ...envelope(eventId, commandId),
+        aggregateKind: "thread" as const,
+        aggregateId: threadId,
+        occurredAt: requestedAt,
+        payload: {
+          threadId,
+          activity: {
+            id: EventId.makeUnsafe(`${eventId}-activity`),
+            tone: "approval" as const,
+            kind: "approval.requested" as const,
+            summary: "Approval requested",
+            payload: { requestId, requestKind: "command", lifecycleGeneration: generation },
+            turnId: null,
+            createdAt: requestedAt,
+          },
+        },
+      });
+
+      const readStatus = () =>
+        sql<{ readonly status: string }>`
+          SELECT status FROM projection_pending_interactions
+          WHERE thread_id = ${threadId} AND request_id = ${requestId}
+        `;
+
+      // A replay of the arrival for the same instance must not reset a settled row.
+      yield* appendAndProject(replayRequest("evt-replay-same", "cmd-replay-same", "gen-1"));
+      assert.deepEqual(yield* readStatus(), [{ status: "confirmed" }]);
+
+      // A new generation reuses the request id for a new instance and resets it.
+      yield* appendAndProject(replayRequest("evt-replay-new", "cmd-replay-new", "gen-2"));
+      assert.deepEqual(yield* readStatus(), [{ status: "pending" }]);
+    }),
+  );
+
   it.effect("keeps a terminal turn terminal when a later checkpoint disagrees", () =>
     Effect.gen(function* () {
       const projectionPipeline = yield* OrchestrationProjectionPipeline;
