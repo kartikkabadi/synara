@@ -280,6 +280,10 @@
       "types": "./src/usageLimitMachine.ts",
       "import": "./src/usageLimitMachine.ts"
     },
+    "./threadGoalPursuit": {
+      "types": "./src/threadGoalPursuit.ts",
+      "import": "./src/threadGoalPursuit.ts"
+    },
     "./cacheReviewLifecycle": {
       "types": "./src/cacheReviewLifecycle.ts",
       "import": "./src/cacheReviewLifecycle.ts"

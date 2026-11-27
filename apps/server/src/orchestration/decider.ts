@@ -109,6 +109,13 @@ import {
   canApplyClaudeCacheReviewEvent,
   canCloseClaudeCacheReview,
 } from "@synara/shared/cacheReviewLifecycle";
+import {
+  canApplyThreadGoalPursuitEvent,
+  hasThreadGoal,
+  isThreadGoalActive,
+  isThreadGoalPaused,
+  resolveThreadGoalPursuitState,
+} from "@synara/shared/threadGoalPursuit";
 
 /** A targeted Stop must not inherit ownership from a newer admitted send. */
 function isDifferentUsageLimitStopTarget(
@@ -577,9 +584,11 @@ function resolveThreadGoalPatch(
   goalPausedAt?: string | null;
   goalAchievements?: readonly ThreadGoalAchievement[];
 } {
+  const pursuit = resolveThreadGoalPursuitState(currentThread);
   const activeGoal = (currentThread.goal ?? "").trim();
   if (command.goalAchieved === true) {
-    if (activeGoal.length === 0) {
+    // achieve is only declared from active and paused.
+    if (!canApplyThreadGoalPursuitEvent(pursuit, "achieve")) {
       return {};
     }
     const startedMs = Date.parse(currentThread.goalStartedAt ?? "");
@@ -605,21 +614,28 @@ function resolveThreadGoalPatch(
   }
   if (command.goal !== undefined) {
     if (command.goal.trim().length === 0) {
-      return { goal: command.goal, goalStartedAt: null, goalPausedAt: null };
+      // clear is declared from active, paused and achieved.
+      return canApplyThreadGoalPursuitEvent(pursuit, "clear")
+        ? { goal: command.goal, goalStartedAt: null, goalPausedAt: null }
+        : {};
     }
-    if (activeGoal.length > 0) {
-      return { goal: command.goal };
-    }
-    return { goal: command.goal, goalStartedAt: occurredAt, goalPausedAt: null };
+    // An edit of a set goal keeps the running clock and the pause state; setting from
+    // none or achieved starts the pursuit clock now.
+    return canApplyThreadGoalPursuitEvent(pursuit, "edit")
+      ? { goal: command.goal }
+      : { goal: command.goal, goalStartedAt: occurredAt, goalPausedAt: null };
   }
-  if (command.goalPaused === undefined || activeGoal.length === 0) {
+  if (command.goalPaused === undefined || !hasThreadGoal(pursuit)) {
     return {};
   }
   const pausedAt = currentThread.goalPausedAt ?? null;
   if (command.goalPaused) {
-    return pausedAt === null ? { goalPausedAt: occurredAt } : {};
+    // pause is idempotent once the clock is frozen.
+    return canApplyThreadGoalPursuitEvent(pursuit, "pause") && pausedAt === null
+      ? { goalPausedAt: occurredAt }
+      : {};
   }
-  if (pausedAt === null) {
+  if (!canApplyThreadGoalPursuitEvent(pursuit, "resume") || pausedAt === null) {
     return {};
   }
   const startedMs = Date.parse(currentThread.goalStartedAt ?? "");
@@ -752,7 +768,7 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
     case "thread.usage-limit.defer": {
       const thread = yield* requireThread({ readModel, command, threadId: command.threadId });
       const recovery = thread.usageLimitRecovery;
-      const pausedAt = (thread.goal ?? "").trim() ? nowIso() : undefined;
+      const pausedAt = hasThreadGoal(resolveThreadGoalPursuitState(thread)) ? nowIso() : undefined;
       return usageLimitMetadataEvent(
         command,
         recovery?.id === command.recoveryId &&
@@ -808,8 +824,7 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
           ? {
               usageLimitRecovery: null,
               ...(recovery.goalPausedAt !== undefined &&
-              thread.goalPausedAt == null &&
-              thread.goal?.trim()
+              isThreadGoalActive(resolveThreadGoalPursuitState(thread))
                 ? { goalPausedAt: nowIso() }
                 : {}),
             }
@@ -830,8 +845,7 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
               usageLimitRecoveryCancelledTurnId:
                 thread.session?.activeTurnId ?? thread.latestTurn?.turnId ?? null,
               ...(thread.usageLimitRecovery?.goalPausedAt !== undefined &&
-              thread.goalPausedAt == null &&
-              thread.goal?.trim()
+              isThreadGoalActive(resolveThreadGoalPursuitState(thread))
                 ? { goalPausedAt: nowIso() }
                 : {}),
             }
@@ -876,11 +890,11 @@ const decideCommand = Effect.fn("decideOrchestrationCommand")(function* ({
         (thread.modelSelection.instanceId ?? thread.modelSelection.provider) !==
           recovery.providerInstanceId ||
         thread.modelSelection.model !== recovery.model ||
-        ((thread.goal ?? "").trim() && thread.goalPausedAt != null)
+        isThreadGoalPaused(resolveThreadGoalPursuitState(thread))
       ) {
         return usageLimitMetadataEvent(command, {});
       }
-      const pausedAt = (thread.goal ?? "").trim() ? nowIso() : undefined;
+      const pausedAt = hasThreadGoal(resolveThreadGoalPursuitState(thread)) ? nowIso() : undefined;
       return usageLimitMetadataEvent(command, {
         usageLimitRecovery: {
           ...recovery,
