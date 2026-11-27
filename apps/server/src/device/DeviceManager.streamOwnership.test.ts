@@ -263,6 +263,45 @@ describe("explicit lifecycle state", () => {
     expect(manager.deviceAttachmentState(THREAD_A)).toBe("detached");
   });
 
+  it("does not restart an agent attachment's capture when its viewer closes during the reopen", async () => {
+    const { backend, manager } = makeManager();
+    backend.bootExternally(DEVICE_A);
+    await manager.attach(THREAD_A, DEVICE_A, "agent");
+    await until(() => manager.deviceAttachmentState(THREAD_A) === "deferred", "deferred attach");
+    const unwatch = manager.subscribeFrames(DEVICE_A, viewer());
+    await until(() => backend.hasStream(DEVICE_A), "the first stream");
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("live");
+
+    // Closing the last viewer stops capture but keeps the attachment live.
+    unwatch();
+    await until(() => !backend.hasStream(DEVICE_A), "capture stopped");
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("live");
+
+    // Reopening wakes the attach; closing again while connecting is being
+    // published used to resume capture for nobody, because no other stream was
+    // active for the ownership check to protect.
+    const gate = deferred();
+    const listDevices = backend.listDevices.bind(backend);
+    let armed = true;
+    backend.listDevices = async (options) => {
+      if (armed) {
+        armed = false;
+        await gate.promise;
+      }
+      return listDevices(options);
+    };
+    const reopen = manager.subscribeFrames(DEVICE_A, viewer());
+    await until(() => manager.deviceAttachmentState(THREAD_A) === "connecting", "the reopen");
+    reopen();
+    gate.resolve();
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(backend.hasStream(DEVICE_A)).toBe(false);
+    expect(manager.deviceStreamState).toBe("idle");
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("live");
+    await manager.dispose();
+  });
+
   it("restarts a live attachment's capture through a wait phase after a transient failure", async () => {
     const backend = new FakeDeviceBackend();
     const manager = new DeviceManager({ backend, attachDeadlineMs: 200, attachRetryMs: 1 });

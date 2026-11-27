@@ -691,7 +691,15 @@ export class DeviceManager {
         attachment.attachLedger.transition("connecting");
         await this.publish(threadId);
         if (attachment.attachToken !== token || attachment.attachedDeviceUdid !== udid) return;
-        if (this.wouldStealStream(udid)) {
+        // Publishing yields, and the viewer that woke this attempt may have
+        // closed. An agent attachment with nobody watching must not restart
+        // capture; the ownership check alone cannot catch it when no other
+        // device owns the stream.
+        if (
+          (attachment.attachmentSource === "agent" &&
+            this.transport.deviceSubscriberCount(udid) === 0) ||
+          this.wouldStealStream(udid)
+        ) {
           attachment.attachLedger.transition("live");
           await this.publish(threadId);
           return;
