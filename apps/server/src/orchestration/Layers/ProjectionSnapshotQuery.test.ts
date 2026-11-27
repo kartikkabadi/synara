@@ -619,6 +619,60 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
     }),
   );
 
+  it.effect("reads the saved latest-turn pointer in thread detail and shell reads", () =>
+    Effect.gen(function* () {
+      const query = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = "latest-pointer-thread";
+      yield* sql`DELETE FROM projection_projects`;
+      yield* sql`DELETE FROM projection_threads`;
+      yield* sql`DELETE FROM projection_state`;
+      yield* sql`DELETE FROM projection_turns`;
+      yield* sql`DELETE FROM projection_thread_sessions`;
+      yield* sql`DELETE FROM projection_thread_messages`;
+      yield* sql`DELETE FROM projection_thread_activities`;
+      yield* sql`DELETE FROM projection_thread_proposed_plans`;
+      yield* sql`
+          INSERT INTO projection_projects (
+            project_id, title, workspace_root, scripts_json, created_at, updated_at
+          ) VALUES ('latest-pointer-project', 'Pointer', '/tmp/latest-pointer', '[]',
+            '2026-09-11T00:00:00.000Z', '2026-09-11T00:00:00.000Z')
+        `;
+      yield* sql`
+          INSERT INTO projection_threads (
+            thread_id, project_id, title, model_selection_json, latest_turn_id,
+            created_at, updated_at
+          ) VALUES (
+            ${threadId}, 'latest-pointer-project', 'Pointer',
+            '{"provider":"pi","model":"openai/gpt-4o"}', 'turn-b',
+            '2026-09-11T00:00:00.000Z', '2026-09-11T00:00:00.000Z'
+          )
+        `;
+      // Turn A completed on a provider whose clock ran ahead; the handed-off provider B
+      // started the current turn with an earlier timestamp, so only the pointer names it.
+      yield* sql`
+          INSERT INTO projection_turns (
+            thread_id, turn_id, state, requested_at, completed_at, checkpoint_files_json
+          ) VALUES
+            (${threadId}, 'turn-a', 'completed', '2026-09-11T00:05:00.000Z',
+              '2026-09-11T00:06:00.000Z', '[]'),
+            (${threadId}, 'turn-b', 'running', '2026-09-11T00:01:00.000Z', NULL, '[]')
+        `;
+
+      for (const snapshot of [yield* query.getSnapshot(), yield* query.getCommandReadModel()]) {
+        assert.equal(
+          snapshot.threads.find((thread) => thread.id === threadId)?.latestTurn?.turnId,
+          "turn-b",
+        );
+      }
+      const detail = Option.getOrThrow(yield* query.getThreadDetailById(threadId));
+      assert.equal(detail.latestTurn?.turnId, "turn-b");
+      assert.equal(detail.latestTurn?.state, "running");
+      const shell = Option.getOrThrow(yield* query.getThreadShellById(threadId));
+      assert.equal(shell.latestTurn?.turnId, "turn-b");
+    }),
+  );
+
   it.effect(
     "selects the latest turn per thread with stable ties and preserves historical update time",
     () =>

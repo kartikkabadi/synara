@@ -2755,8 +2755,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
-  // Same row per thread as `getLatestTurnRowByThread`: the newest turn by
-  // (requested_at, turn_id), ranked inside the batch instead of one query each.
+  // Same row per thread as `getLatestTurnRowByThread`: the thread's latest-turn pointer,
+  // then the newest turn by (requested_at, turn_id), ranked inside the batch instead of one
+  // query each.
   const listLatestTurnRowsByThreads = SqlSchema.findAll({
     Request: ThreadIdsLookupInput,
     Result: ProjectionLatestTurnDbRowSchema,
@@ -2774,14 +2775,22 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           source_proposed_plan_id AS "sourceProposedPlanId"
         FROM (
           SELECT
-            *,
+            turns.*,
             ROW_NUMBER() OVER (
-              PARTITION BY thread_id
-              ORDER BY requested_at DESC, turn_id DESC
+              PARTITION BY turns.thread_id
+              -- The thread's latest-turn pointer is the projection's own answer to which
+              -- turn is current. Ordering by provider time alone would let a handed-off
+              -- provider whose clock runs behind put its first turn behind the previous
+              -- one. A null pointer keeps the newest-row fallback.
+              ORDER BY
+                CASE WHEN turns.turn_id = threads.latest_turn_id THEN 0 ELSE 1 END,
+                turns.requested_at DESC,
+                turns.turn_id DESC
             ) AS turn_rank
-          FROM projection_turns
-          WHERE thread_id IN ${sql.in(threadIds)}
-            AND turn_id IS NOT NULL
+          FROM projection_turns AS turns
+          LEFT JOIN projection_threads AS threads ON threads.thread_id = turns.thread_id
+          WHERE turns.thread_id IN ${sql.in(threadIds)}
+            AND turns.turn_id IS NOT NULL
         )
         WHERE turn_rank = 1
         ORDER BY thread_id ASC
@@ -2819,19 +2828,24 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     execute: ({ threadId }) =>
       sql`
         SELECT
-          thread_id AS "threadId",
-          turn_id AS "turnId",
-          state,
-          requested_at AS "requestedAt",
-          started_at AS "startedAt",
-          completed_at AS "completedAt",
-          assistant_message_id AS "assistantMessageId",
-          source_proposed_plan_thread_id AS "sourceProposedPlanThreadId",
-          source_proposed_plan_id AS "sourceProposedPlanId"
-        FROM projection_turns
-        WHERE thread_id = ${threadId}
-          AND turn_id IS NOT NULL
-        ORDER BY requested_at DESC, turn_id DESC
+          turns.thread_id AS "threadId",
+          turns.turn_id AS "turnId",
+          turns.state,
+          turns.requested_at AS "requestedAt",
+          turns.started_at AS "startedAt",
+          turns.completed_at AS "completedAt",
+          turns.assistant_message_id AS "assistantMessageId",
+          turns.source_proposed_plan_thread_id AS "sourceProposedPlanThreadId",
+          turns.source_proposed_plan_id AS "sourceProposedPlanId"
+        FROM projection_turns AS turns
+        LEFT JOIN projection_threads AS threads ON threads.thread_id = turns.thread_id
+        WHERE turns.thread_id = ${threadId}
+          AND turns.turn_id IS NOT NULL
+        -- Prefer the thread's own latest-turn pointer; the newest row is the fallback.
+        ORDER BY
+          CASE WHEN turns.turn_id = threads.latest_turn_id THEN 0 ELSE 1 END,
+          turns.requested_at DESC,
+          turns.turn_id DESC
         LIMIT 1
       `,
   });
