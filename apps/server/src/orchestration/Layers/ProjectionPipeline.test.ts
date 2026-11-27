@@ -502,6 +502,98 @@ it.layer(
     }),
   );
 
+  it.effect("does not carry a rolled-back session decision into the sequence it reuses", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.makeUnsafe("thread-reused-sequence");
+      const createdAt = "2026-10-16T00:00:00.000Z";
+      const finishedTurnId = TurnId.makeUnsafe("turn-reused-finished");
+      const nextTurnId = TurnId.makeUnsafe("turn-reused-next");
+      let readModel = createEmptyReadModel(createdAt);
+      const append = makeScenarioAppender(
+        (event) =>
+          Effect.gen(function* () {
+            const savedEvent = yield* eventStore.append(event);
+            readModel = yield* projectEvent(readModel, savedEvent).pipe(Effect.orDie);
+            yield* projectionPipeline.projectEvent(savedEvent);
+          }),
+        "reused-sequence",
+      );
+      yield* append({
+        type: "thread.created",
+        ...threadCreated(
+          threadId,
+          ProjectId.makeUnsafe("project-reused-sequence"),
+          "Reused sequence",
+          { provider: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+      const sessionSet = (
+        sequence: number,
+        label: string,
+        status: OrchestrationSession["status"],
+        activeTurnId: TurnId | null,
+        updatedAt: string,
+      ) =>
+        ({
+          type: "thread.session-set",
+          sequence,
+          eventId: EventId.makeUnsafe(`evt-reused-${label}`),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: updatedAt,
+          commandId: CommandId.makeUnsafe(`cmd-reused-${label}`),
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          payload: {
+            threadId,
+            session: codexSession(threadId, status, activeTurnId, updatedAt),
+          },
+        }) as OrchestrationEvent;
+      const projectBoth = (event: OrchestrationEvent) =>
+        Effect.gen(function* () {
+          yield* projectionPipeline.projectEvent(event);
+          readModel = yield* projectEvent(readModel, event);
+        });
+
+      yield* append(
+        sessionSet(3, "running", "running", finishedTurnId, "2026-10-16T00:01:00.000Z"),
+      );
+      yield* append(sessionSet(4, "ready", "ready", null, "2026-10-16T00:01:30.000Z"));
+
+      // A write that rolled back, and SQLite handed its sequence number to the next event.
+      // This update is refused because its turn already finished.
+      const reusedSequence = 5;
+      yield* projectBoth(
+        sessionSet(
+          reusedSequence,
+          "rolled-back",
+          "running",
+          finishedTurnId,
+          "2026-10-16T00:01:40.000Z",
+        ),
+      );
+      // The event that reuses the sequence starts a fresh turn and must be taken by both.
+      yield* projectBoth(
+        sessionSet(reusedSequence, "reused", "running", nextTurnId, "2026-10-16T00:02:00.000Z"),
+      );
+
+      const liveThread = readModel.threads.find((entry) => entry.id === threadId)!;
+      assert.equal(liveThread.latestTurn?.turnId, nextTurnId);
+      assert.equal(liveThread.session?.activeTurnId, nextTurnId);
+      const pointerRows = yield* sql<{ readonly latestTurnId: string | null }>`
+        SELECT latest_turn_id AS "latestTurnId"
+        FROM projection_threads
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(pointerRows, [{ latestTurnId: nextTurnId }]);
+    }),
+  );
+
   it.effect("records a same-millisecond error in both the live turn and the turn row", () =>
     Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;

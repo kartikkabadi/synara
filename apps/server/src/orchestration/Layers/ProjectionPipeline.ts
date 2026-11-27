@@ -140,7 +140,14 @@ interface ProjectorDefinition {
   readonly apply: (
     event: OrchestrationEvent,
     attachmentSideEffects: AttachmentSideEffects,
+    context?: ProjectorEventContext,
   ) => Effect.Effect<void, ProjectionRepositoryError>;
+}
+
+/** Per-execution facts for one event, passed to every writer of that event. */
+interface ProjectorEventContext {
+  /** The single session decision for a `thread.session-set`, taken before any writer runs. */
+  readonly sessionSetDecision?: SessionSetDecision;
 }
 
 interface AttachmentSideEffects {
@@ -538,23 +545,13 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig;
 
   /**
-   * One acceptance decision for a `thread.session-set`, read from the projection the write
-   * targets: the latest turn it holds (the comparison point even after that turn settled and
-   * cleared the session's active turn id) and the runtime that owns the session row. The
-   * thread-shell, session-row and turn-row writes all ask this before writing.
-   */
-  /**
    * The one decision for a `thread.session-set`, computed from the state before the first
-   * projector writes for that event and then given to every writer. Projectors run in
+   * projector writes for that event and then given to every writer of it. Projectors run in
    * declaration order, so a later one would otherwise judge the update against the session
    * row an earlier one just wrote, and a status change in the same millisecond would be
-   * mistaken for a replay.
+   * mistaken for a replay. The decision travels with the event execution, never in a cache:
+   * a rolled-back write can hand its sequence number to a different event.
    */
-  let sessionSetDecision: {
-    readonly sequence: number;
-    readonly decision: SessionSetDecision;
-  } | null = null;
-
   const computeSessionSetDecision = (
     event: Extract<OrchestrationEvent, { type: "thread.session-set" }>,
   ) =>
@@ -581,24 +578,19 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
     });
 
   /** Decide once per event, before any of its writers run. */
-  const primeSessionSetDecision = (event: OrchestrationEvent) =>
-    event.type !== "thread.session-set" || sessionSetDecision?.sequence === event.sequence
-      ? Effect.void
-      : computeSessionSetDecision(event).pipe(
-          Effect.tap((decision) =>
-            Effect.sync(() => {
-              sessionSetDecision = { sequence: event.sequence, decision };
-            }),
-          ),
-          Effect.asVoid,
-        );
+  const decideForExecution = (event: OrchestrationEvent) =>
+    event.type === "thread.session-set"
+      ? computeSessionSetDecision(event).pipe(
+          Effect.map((sessionSetDecision): ProjectorEventContext => ({ sessionSetDecision })),
+        )
+      : Effect.succeed<ProjectorEventContext>({});
 
-  const acceptsSessionSet = (event: Extract<OrchestrationEvent, { type: "thread.session-set" }>) =>
+  const acceptsSessionSet = (
+    event: Extract<OrchestrationEvent, { type: "thread.session-set" }>,
+    context: ProjectorEventContext | undefined,
+  ) =>
     Effect.gen(function* () {
-      const decision =
-        sessionSetDecision?.sequence === event.sequence
-          ? sessionSetDecision.decision
-          : yield* computeSessionSetDecision(event);
+      const decision = context?.sessionSetDecision ?? (yield* computeSessionSetDecision(event));
       return decision.kind !== "refuse";
     });
 
@@ -641,7 +633,11 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
     }
   });
 
-  const applyThreadsProjection: ProjectorDefinition["apply"] = (event, attachmentSideEffects) =>
+  const applyThreadsProjection: ProjectorDefinition["apply"] = (
+    event,
+    attachmentSideEffects,
+    context,
+  ) =>
     Effect.gen(function* () {
       switch (event.type) {
         case "thread.session-stop-requested":
@@ -1060,7 +1056,11 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
 
   // Shell notifications read these persisted fields at the published event's
   // sequence. Commit their indexed summaries after the other hot projectors.
-  const applyThreadShellSummariesProjection: ProjectorDefinition["apply"] = (event) =>
+  const applyThreadShellSummariesProjection: ProjectorDefinition["apply"] = (
+    event,
+    _attachmentSideEffects,
+    context,
+  ) =>
     Effect.gen(function* () {
       switch (event.type) {
         case "thread.message-sent": {
@@ -1127,7 +1127,7 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
           if (Option.isNone(existingRow)) {
             return;
           }
-          if (event.type === "thread.session-set" && !(yield* acceptsSessionSet(event))) {
+          if (event.type === "thread.session-set" && !(yield* acceptsSessionSet(event, context))) {
             return;
           }
           const nextRow = yield* withRefreshedActionablePlanSummary({
@@ -1481,6 +1481,7 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
   const applyThreadSessionsProjection: ProjectorDefinition["apply"] = (
     event,
     _attachmentSideEffects,
+    context,
   ) =>
     Effect.gen(function* () {
       switch (event.type) {
@@ -1521,7 +1522,7 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
         }
 
         case "thread.session-set":
-          if (!(yield* acceptsSessionSet(event))) {
+          if (!(yield* acceptsSessionSet(event, context))) {
             return;
           }
           yield* projectionThreadSessionRepository.upsert({
@@ -1547,6 +1548,7 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
   const applyThreadTurnsProjection: ProjectorDefinition["apply"] = (
     event,
     _attachmentSideEffects,
+    context,
   ) =>
     Effect.gen(function* () {
       switch (event.type) {
@@ -1595,7 +1597,7 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
           const { threadId, session, pendingResumeMessageId } = event.payload;
           // The same acceptance decision as the thread shell and session row: a refused
           // update must not open, reopen or settle a turn row either.
-          if (!(yield* acceptsSessionSet(event))) {
+          if (!(yield* acceptsSessionSet(event, context))) {
             // A running report for a turn this thread already finished proves the message
             // that left a pending start marker was consumed. A rebuild can replay that
             // request after the turn row exists, and the marker would otherwise outlive the
@@ -2288,9 +2290,9 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
         prunedThreadRelativePaths: new Map<string, Set<string>>(),
       };
 
-      yield* primeSessionSetDecision(event);
+      const context = yield* decideForExecution(event);
       yield* Effect.forEach(selectedProjectors, (projector) =>
-        projector.apply(event, attachmentSideEffects),
+        projector.apply(event, attachmentSideEffects, context),
       );
       const cursorProjectors: ProjectorName[] = [];
       for (const projector of selectedProjectors) {
@@ -2640,11 +2642,11 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
       for (const event of events) {
         yield* sql.withTransaction(
           Effect.gen(function* () {
-            yield* primeSessionSetDecision(event);
+            const context = yield* decideForExecution(event);
             for (const [index, projector] of group.entries()) {
               if (event.sequence <= (cursors[index] ?? 0)) continue;
               if (projector.shouldApply?.(event) ?? true) {
-                yield* projector.apply(event, attachmentSideEffects);
+                yield* projector.apply(event, attachmentSideEffects, context);
               }
             }
             for (const [index, projector] of group.entries()) {
