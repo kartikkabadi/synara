@@ -1494,6 +1494,9 @@ export class TerminalManagerRuntime extends EventEmitter<TerminalManagerEvents> 
         this.emitActivityEvent(session);
       }
     } catch (error) {
+      // A failure after the spawn still leaves registered handles behind; they
+      // belong to the process being torn down, never to the failed session.
+      this.cleanupProcessHandles(session);
       if (ptyProcess) {
         this.killProcessWithEscalation(ptyProcess, session.threadId, session.terminalId);
       }

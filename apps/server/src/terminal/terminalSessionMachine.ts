@@ -15,15 +15,16 @@
 // `starting` is re-entered by a restart (a stop, then a fresh spawn), which is
 // also how `exited` and `error` recover. `exited` is idempotent: a close after
 // the process already ended must be a no-op, not an illegal edge. `running`
-// never goes straight to `starting` without a stop, and a spawn failure can
-// only land in `error` from `starting`.
+// may fall to `error` when setup fails after the PTY spawned (listener
+// registration or a synchronous start request) and the manager tears the
+// process down instead of leaving a half-started session.
 
 import type { TerminalSessionStatus } from "@synara/contracts";
 
 /** Every legal edge between session statuses. */
 export const TERMINAL_SESSION_TRANSITIONS = {
   starting: ["starting", "running", "error", "exited"],
-  running: ["starting", "exited"],
+  running: ["starting", "error", "exited"],
   exited: ["starting", "exited"],
   error: ["starting", "error", "exited"],
 } as const satisfies Record<TerminalSessionStatus, ReadonlyArray<TerminalSessionStatus>>;

@@ -64,6 +64,7 @@ class FakePtyProcess implements PtyProcess {
   }
 
   onData(callback: (data: string) => void): () => void {
+    if (this.failDataListener) throw new Error("listener registration failed");
     this.dataListeners.add(callback);
     return () => {
       this.dataListeners.delete(callback);
@@ -76,6 +77,9 @@ class FakePtyProcess implements PtyProcess {
       this.exitListeners.delete(callback);
     };
   }
+
+  /** Registration can fail after the PTY is already running (setup bug or adapter). */
+  failDataListener = false;
 
   emitData(data: string): void {
     for (const listener of this.dataListeners) {
@@ -96,7 +100,10 @@ class FakePtyAdapter implements PtyAdapterShape {
   readonly spawnFailures: Error[] = [];
   private nextPid = 9000;
 
-  constructor(private readonly mode: "sync" | "async" = "sync") {}
+  constructor(
+    private readonly mode: "sync" | "async" = "sync",
+    private readonly failDataListener = false,
+  ) {}
 
   spawn(input: PtySpawnInput): Effect.Effect<PtyProcess, PtySpawnError> {
     this.spawnInputs.push(input);
@@ -111,6 +118,7 @@ class FakePtyAdapter implements PtyAdapterShape {
       );
     }
     const process = new FakePtyProcess(this.nextPid++);
+    process.failDataListener = this.failDataListener;
     this.processes.push(process);
     if (this.mode === "async") {
       return Effect.tryPromise({
@@ -197,6 +205,18 @@ describe("TerminalManager", () => {
     for (const dir of tempDirs.splice(0, tempDirs.length)) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("reports a setup failure after spawn as error and clears registered handles", async () => {
+    const adapter = new FakePtyAdapter("sync", true);
+    const { manager, ptyAdapter } = makeManager(5, { ptyAdapter: adapter });
+    const snapshot = await manager.open(openInput());
+    expect(snapshot.status).toBe("error");
+    expect(snapshot.pid).toBeNull();
+    // The failed process was killed and no listener kept the dead session alive.
+    expect(ptyAdapter.processes[0]?.killed).toBe(true);
+    await expect(manager.close({ threadId: "thread-1" })).resolves.toBeUndefined();
+    manager.dispose();
   });
 
   it("moves the session through starting, running and exited", async () => {

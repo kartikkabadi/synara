@@ -24,6 +24,7 @@ const LEGAL_EDGES: ReadonlyArray<readonly [TerminalSessionStatus, TerminalSessio
   ["starting", "error"],
   ["starting", "exited"],
   ["running", "starting"],
+  ["running", "error"],
   ["running", "exited"],
   ["exited", "starting"],
   ["exited", "exited"],
