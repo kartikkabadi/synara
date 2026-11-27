@@ -2342,26 +2342,9 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
           ),
         );
       }
-      for (const threadId of attachmentSideEffects.deletedThreadIds) {
-        yield* managedAttachments.markCleanupByThread({
-          ownerThreadId: threadId,
-          reason: "thread-deleted",
-          requestedAt: event.occurredAt,
-        });
-      }
-      for (const [threadId, relativePaths] of attachmentSideEffects.prunedThreadRelativePaths) {
-        yield* managedAttachments.markUnreferencedClaimedForCleanup({
-          ownerThreadId: threadId,
-          retainedAttachmentIds: [...relativePaths]
-            .map(parseAttachmentIdFromRelativePath)
-            .filter(
-              (attachmentId): attachmentId is string =>
-                attachmentId?.startsWith("att_v2_") === true,
-            ),
-          reason: "projection-pruned",
-          requestedAt: event.occurredAt,
-        });
-      }
+      // One call for both paths: the live projector and the rebuild queue exactly the same
+      // durable cleanup, including the inline-visual job, inside the deletion's transaction.
+      yield* queueAttachmentCleanup(attachmentSideEffects, event.occurredAt);
 
       return attachmentSideEffects;
     });
@@ -2388,7 +2371,12 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
             ${threadId}, ${requestedAt}, 0, ${requestedAt}, NULL, ${requestedAt}, ${requestedAt}
           )
           ON CONFLICT (thread_id) DO NOTHING
-        `;
+        `.pipe(
+          Effect.asVoid,
+          Effect.mapError(
+            toPersistenceSqlError("ProjectionPipeline.queueInlineVisualCleanup:query"),
+          ),
+        );
       }
       for (const [threadId, relativePaths] of attachmentSideEffects.prunedThreadRelativePaths) {
         yield* managedAttachments.markUnreferencedClaimedForCleanup({

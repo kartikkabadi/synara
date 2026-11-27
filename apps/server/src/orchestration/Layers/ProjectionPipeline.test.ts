@@ -1039,6 +1039,85 @@ it.layer(
     Layer.provideMerge(NodeServices.layer),
   ),
 )("replay cleanup transaction", (it) => {
+  it.effect("queues the visual job when a live deletion's direct removal fails", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const sql = yield* SqlClient.SqlClient;
+      const serverConfig = yield* ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const projectId = ProjectId.makeUnsafe("project-live-visual-cleanup");
+      const threadId = ThreadId.makeUnsafe("thread-live-visual-cleanup");
+      const createdAt = "2026-10-20T00:00:00.000Z";
+      const now = "2026-10-20T00:01:00.000Z";
+      let readModel = createEmptyReadModel(createdAt);
+      const append = makeScenarioAppender(
+        (event) =>
+          Effect.gen(function* () {
+            const savedEvent = yield* eventStore.append(event);
+            readModel = yield* projectEvent(readModel, savedEvent).pipe(Effect.orDie);
+            yield* projectionPipeline.projectEvent(savedEvent);
+          }),
+        "live-visual-cleanup",
+      );
+
+      // A regular file where the visuals root belongs makes the direct removal fail with
+      // ENOTDIR, the way a permission or IO error would, while the deletion still commits.
+      const visualsRoot = path.join(serverConfig.attachmentsDir, "visuals");
+      yield* fileSystem.makeDirectory(serverConfig.attachmentsDir, { recursive: true });
+      yield* fileSystem.writeFileString(visualsRoot, "not a directory");
+
+      yield* append({
+        type: "project.created",
+        ...projectCreated(projectId, "Live visuals", "/tmp/live-visual-cleanup", createdAt),
+      });
+      yield* append({
+        type: "thread.created",
+        ...threadCreated(
+          threadId,
+          projectId,
+          "Live visuals thread",
+          { provider: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+      yield* append({
+        type: "thread.deleted",
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: now,
+        payload: { threadId, deletedAt: now },
+      });
+
+      const jobs = yield* sql<{ readonly threadId: string }>`
+        SELECT thread_id AS "threadId"
+        FROM projection_visual_cleanup_jobs
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(jobs, [{ threadId }]);
+
+      // The failed removal left the folder behind; the next sweep clears it from the job.
+      yield* fileSystem.remove(visualsRoot, { force: true });
+      const visualsDirectory = inlineVisualThreadDirectory({
+        attachmentsDir: serverConfig.attachmentsDir,
+        threadId,
+      })!;
+      yield* fileSystem.makeDirectory(visualsDirectory, { recursive: true });
+      yield* fileSystem.writeFileString(path.join(visualsDirectory, "visual.html"), "<p>x</p>");
+
+      yield* runManagedAttachmentCleanupBatch;
+
+      assert.isTrue((yield* Effect.result(fileSystem.stat(visualsDirectory)))._tag === "Failure");
+      const remaining = yield* sql<{ readonly threadId: string }>`
+        SELECT thread_id AS "threadId"
+        FROM projection_visual_cleanup_jobs
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(remaining, []);
+    }),
+  );
+
   it.effect("removes a deleted thread's visual folder from its durable job after a crash", () =>
     Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;
