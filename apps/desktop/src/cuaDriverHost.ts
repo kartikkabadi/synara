@@ -34,6 +34,10 @@ import {
 import type { ComputerShieldHost } from "./computerShield";
 import type { ComputerInputMonitorState, PhysicalComputerInput } from "./escapeKillSwitchMonitor";
 import {
+  CuaDriverGenerationLedger,
+  type CuaDriverGenerationState,
+} from "./cuaDriverGenerationMachine";
+import {
   cuaActionDiagnosticMessage,
   parseCuaActionDiagnostics,
 } from "@synara/shared/cuaActionDiagnostics";
@@ -449,6 +453,13 @@ export class CuaDriverHost {
   private browserObservationRequired = false;
   private readonly browserRecoveryObservations = new Map<string, number>();
   private desktopEpoch = 0;
+  /** The explicit phase of the driver generation this host is on. */
+  private readonly generationLedger = new CuaDriverGenerationLedger();
+
+  /** The driver generation's explicit phase; see `cuaDriverGenerationMachine.ts`. */
+  get driverGenerationState(): CuaDriverGenerationState {
+    return this.generationLedger.state;
+  }
   /**
    * Monotonic count of OS desktop interruptions this host has observed —
    * one per `pauseDesktop` signal (lock, sleep, session resign, or the
@@ -1420,6 +1431,7 @@ export class CuaDriverHost {
           generation.inputInFlight = true;
           generation.browserInputInFlight = isBrowser;
           generation.inputTask = task;
+          this.generationLedger.transition("input-in-flight");
         }
         generation.inputEverDispatched ||= generation.inputInFlight;
         const clipboardArgs = args as Record<string, unknown>;
@@ -1469,6 +1481,7 @@ export class CuaDriverHost {
           generation.inputInFlight = false;
           generation.browserInputInFlight = false;
           generation.inputTask = undefined;
+          this.generationLedger.transition("session-open");
         }
         if (isDriverSessionDeath(attemptReply)) {
           if (isBrowser && label) {
@@ -1982,6 +1995,7 @@ export class CuaDriverHost {
       // Idle compact cursors sleep without repainting; model latency must not
       // make the only agent indicator disappear. Upstream cannot parse these flags.
       const expectsPatched = this.options.nativeRevision !== null;
+      this.generationLedger.transition("spawning");
       const child = spawn(
         this.options.binaryPath,
         [
@@ -2134,6 +2148,7 @@ export class CuaDriverHost {
         if (process.platform !== "win32") await chmod(endpoint, 0o600);
         if (generation.retired || generation.didExit)
           throw new Error("Cua Driver stopped during startup.");
+        this.generationLedger.transition("handshake");
         return generation;
       } catch (error) {
         await this.retire(generation);
@@ -2188,6 +2203,7 @@ export class CuaDriverHost {
       );
       if (!motion.ok || motion.result?.isError)
         throw new Error("Cua cursor initialization failed.");
+      this.generationLedger.transition("session-open");
       // The user's cursor colors, read at the same once-per-generation timing
       // as the motion feel. Stock sends nothing at all, so a default install
       // keeps the driver's own monochrome art; an unpatched upstream driver
@@ -2256,6 +2272,7 @@ export class CuaDriverHost {
   private retire(generation: Generation): Promise<void> {
     if (generation.retirement) return generation.retirement;
     generation.retired = true;
+    this.generationLedger.transition("retiring");
     this.browserTargets.clear();
     this.browserRecoveryObservations.clear();
     if (this.nativeInputCleanupPending === generation) this.nativeInputCleanupPending = undefined;
@@ -2292,9 +2309,11 @@ export class CuaDriverHost {
         // of a replacement compounding the uncertainty.
         if (await releaseHeldInput()) {
           if (this.generation === generation) this.generation = undefined;
+          this.generationLedger.transition("retired");
           await rm(generation.socket, { force: true });
           return;
         }
+        this.generationLedger.transition("admission-closed");
         throw new Error(
           "Cua Driver exited during input without confirming native cleanup. Computer admission is closed.",
         );
@@ -2327,9 +2346,11 @@ export class CuaDriverHost {
             const cleared = !generation.inputInFlight || (await releaseHeldInput());
             if (cleared) {
               if (this.generation === generation) this.generation = undefined;
+              this.generationLedger.transition("retired");
               await rm(generation.socket, { force: true });
               return;
             }
+            this.generationLedger.transition("admission-closed");
             throw new Error(
               "Cua Driver exited during input without confirming native cleanup. Computer admission is closed.",
             );
@@ -2342,6 +2363,7 @@ export class CuaDriverHost {
             // closing admission for the host's lifetime.
             await this.terminate(generation);
             if (this.generation === generation) this.generation = undefined;
+            this.generationLedger.transition("retired");
             await rm(generation.socket, { force: true });
             return;
           }
@@ -2350,6 +2372,7 @@ export class CuaDriverHost {
           // helper posts the OS-level ups before admission closes on this
           // uncertainty. The driver is not killed or replaced.
           await releaseHeldInput();
+          this.generationLedger.transition("admission-closed");
           throw new Error(
             "Cua Driver did not confirm native input cleanup. Computer admission is closed; the driver was not killed or replaced.",
           );
@@ -2361,6 +2384,7 @@ export class CuaDriverHost {
       // releases and native context restoration before termination is allowed.
       await this.terminate(generation);
       if (this.generation === generation) this.generation = undefined;
+      this.generationLedger.transition("retired");
       await rm(generation.socket, { force: true });
     });
     generation.retirement = this.retiring;
@@ -2588,6 +2612,7 @@ export class CuaDriverHost {
     generation.inputInFlight = false;
     generation.browserInputInFlight = false;
     generation.inputTask = undefined;
+    this.generationLedger.transition("session-open");
     if (this.nativeInputCleanupPending === generation) this.nativeInputCleanupPending = undefined;
   }
 

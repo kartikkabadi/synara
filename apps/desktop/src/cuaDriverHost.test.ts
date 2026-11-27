@@ -354,6 +354,22 @@ async function waitForEvent(
 }
 
 describe("Cua macOS host retirement", () => {
+  it("moves the generation ledger through spawn, input and retirement", async () => {
+    const f = await fixture();
+    expect(f.host.driverGenerationState).toBe("absent");
+    const reply = await cuaRequest<CuaReply>(f.endpoint, {
+      method: "call",
+      name: "press_key",
+      args: { key: "enter", _synara_foreground_observation_ms: 0 },
+    });
+    expect(reply.ok).toBe(true);
+    // The action's cleanup was acknowledged, so the generation is back to a
+    // resting session state rather than staying input-in-flight.
+    expect(f.host.driverGenerationState).toBe("session-open");
+    await f.host.stop();
+    expect(f.host.driverGenerationState).toBe("retired");
+  });
+
   it("starts the compact cursor once per generation and owns the observation budget", async () => {
     const f = await fixture();
     for (let i = 0; i < 2; i++) {
