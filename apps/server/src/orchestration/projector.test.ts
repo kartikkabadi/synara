@@ -1922,4 +1922,60 @@ describe("orchestration projector", () => {
     expect(finalized.threads[0]?.messages[1]?.text).toBe("Hello, world!");
     expect(finalized.threads[0]?.messages[1]?.streaming).toBe(false);
   });
+
+  it("accepts a restart under the session key and rejects an undeclared status jump", async () => {
+    const created = await projectThreadCreated("2026-02-27T00:00:00.000Z");
+    const sessionAt = "2026-02-27T00:01:00.000Z";
+    const stopped = await Effect.runPromise(
+      projectEvent(
+        created,
+        makeSessionSetEvent({
+          sequence: 2,
+          commandId: "cmd-session-stop",
+          occurredAt: sessionAt,
+          status: "stopped",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: sessionAt,
+        }),
+      ),
+    );
+    expect(stopped.threads[0]?.session?.status).toBe("stopped");
+
+    // stopped has no edge to ready: a stale update must not rewrite the ended runtime.
+    const jumped = await Effect.runPromise(
+      projectEvent(
+        stopped,
+        makeSessionSetEvent({
+          sequence: 3,
+          commandId: "cmd-session-jump",
+          occurredAt: "2026-02-27T00:02:00.000Z",
+          status: "ready",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: "2026-02-27T00:02:00.000Z",
+        }),
+      ),
+    );
+    expect(jumped.threads[0]?.session?.status).toBe("stopped");
+
+    // A new prompt starts a replacement runtime under the same thread-keyed row.
+    const restartedAt = "2026-02-27T00:03:00.000Z";
+    const restarted = await Effect.runPromise(
+      projectEvent(
+        stopped,
+        makeSessionSetEvent({
+          sequence: 3,
+          commandId: "cmd-session-restart",
+          occurredAt: restartedAt,
+          status: "starting",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: restartedAt,
+        }),
+      ),
+    );
+    expect(restarted.threads[0]?.session?.status).toBe("starting");
+    expect(restarted.threads[0]?.session?.updatedAt).toBe(restartedAt);
+  });
 });

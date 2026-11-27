@@ -16,9 +16,14 @@
 //     │         │           │             └─> interrupted
 //     │         └───────────┴─> interrupted | stopped | error
 //     └─> running | stopped | error
-//   stopped is the only terminal status: nothing leaves it. Every other status can
-//   still change, so `isTerminalThreadSessionStatus` is the single "runtime ended"
-//   predicate (the retired/subagent liveness variants are defined from it).
+//   Every status may re-observe itself: a session update repeats its status when only the
+//   turn id, error or activity time changed.
+//
+//   stopped is terminal for the runtime it described: nothing that runtime launched
+//   survives it. It is not terminal for the thread, because the next prompt starts a new
+//   runtime under the same thread-keyed session row. That one edge is a replacement, not a
+//   status update, so it has its own predicate (`isThreadSessionRestart`) while
+//   `isTerminalThreadSessionStatus` still answers "the runtime ended" for liveness.
 //
 // TURN (pending | OrchestrationLatestTurnState)
 //   pending ─> running ─> completed | interrupted | error
@@ -46,25 +51,40 @@ export const THREAD_SESSION_STATUSES = [
   "error",
 ] as const satisfies ReadonlyArray<OrchestrationSessionStatus>;
 
-/** Every status a session may move to from the keyed status. */
+/**
+ * Every status a session may move to from the keyed status. Self edges are re-observations
+ * of the same runtime. `stopped -> starting` is the restart replacement: the row identity
+ * (thread key) survives, the runtime does not.
+ */
 export const THREAD_SESSION_TRANSITIONS = {
   // A row exists before the provider boots, and hydration can first observe it running.
-  idle: ["starting", "running", "stopped", "error"],
-  starting: ["running", "ready", "interrupted", "stopped", "error"],
-  running: ["ready", "interrupted", "stopped", "error"],
+  idle: ["idle", "starting", "running", "stopped", "error"],
+  starting: ["starting", "running", "ready", "interrupted", "stopped", "error"],
+  running: ["running", "ready", "interrupted", "stopped", "error"],
   // A ready runtime starts another turn without leaving the session row.
-  ready: ["starting", "running", "interrupted", "stopped", "error"],
+  ready: ["ready", "starting", "running", "interrupted", "stopped", "error"],
   // A wrongly settled session can be restored by live reconciliation.
-  interrupted: ["starting", "running", "ready", "stopped", "error"],
-  // The provider runtime ended. A later run opens a new session row.
-  stopped: [],
+  interrupted: ["interrupted", "starting", "running", "ready", "stopped", "error"],
+  // The runtime ended. Only a replacement runtime may start in its place.
+  stopped: ["stopped", "starting"],
   // Reconnecting or retrying reuses the same row.
-  error: ["starting", "running", "ready", "interrupted", "stopped"],
+  error: ["error", "starting", "running", "ready", "interrupted", "stopped"],
 } as const satisfies Record<OrchestrationSessionStatus, ReadonlyArray<OrchestrationSessionStatus>>;
 
-/** The provider runtime has ended; nothing it launched can still be running. */
+/**
+ * The provider runtime has ended; nothing it launched can still be running. This is not the
+ * same as "the row is closed": a restart (see `isThreadSessionRestart`) reuses the row.
+ */
 export function isTerminalThreadSessionStatus(status: OrchestrationSessionStatus): boolean {
-  return THREAD_SESSION_TRANSITIONS[status].length === 0;
+  return status === "stopped";
+}
+
+/** The one edge that starts a new runtime under the same thread-keyed session row. */
+export function isThreadSessionRestart(
+  from: OrchestrationSessionStatus,
+  to: OrchestrationSessionStatus,
+): boolean {
+  return from === "stopped" && to === "starting";
 }
 
 export function canTransitionThreadSessionStatus(

@@ -13,6 +13,7 @@ import {
   isTerminalThreadSessionStatus,
   isTerminalThreadTurnState,
   isThreadLive,
+  isThreadSessionRestart,
   nextRunningThreadTurnState,
   toOrchestrationLatestTurnState,
   type ThreadTurnState,
@@ -36,13 +37,19 @@ describe("thread session machine", () => {
     }
   });
 
-  it("makes stopped the only terminal session status, and leaves it nowhere to go", () => {
+  it("makes stopped the only terminal runtime, with restart as its one way out", () => {
     for (const status of sessionStatuses) {
       expect(isTerminalThreadSessionStatus(status), status).toBe(status === "stopped");
       if (isTerminalThreadSessionStatus(status)) {
-        expect(THREAD_SESSION_TRANSITIONS[status]).toEqual([]);
+        // A stopped runtime can only be re-observed or replaced by a new runtime.
         for (const to of sessionStatuses) {
-          expect(canTransitionThreadSessionStatus(status, to), `${status} -> ${to}`).toBe(false);
+          expect(canTransitionThreadSessionStatus(status, to), `${status} -> ${to}`).toBe(
+            to === "stopped" || to === "starting",
+          );
+        }
+        expect(isThreadSessionRestart(status, "starting")).toBe(true);
+        for (const to of sessionStatuses) {
+          if (to !== "starting") expect(isThreadSessionRestart(status, to)).toBe(false);
         }
       } else {
         // Every non-terminal status must be able to reach at least one next state,

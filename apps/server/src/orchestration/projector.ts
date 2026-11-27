@@ -55,6 +55,7 @@ import {
 import { resolveStableMessageTurnId } from "./messageTurnId.ts";
 import { deriveTurnStopActivity } from "@synara/shared/turnStopActivity";
 import { resolveLatestTurnSessionDecision } from "@synara/shared/latestTurnProjection";
+import { canTransitionThreadSessionStatus } from "@synara/shared/threadLifecycle";
 import { maxIso, toLatestTurnState } from "./turnLifecycle.ts";
 import {
   canAdoptFirstTurnProvider,
@@ -1272,6 +1273,16 @@ export function projectEvent(
           event.type,
           "session",
         );
+
+        // The session row is keyed by thread, so a new runtime reuses it only through the
+        // declared restart edge (stopped -> starting). Any other undeclared move is a stale
+        // or corrupt update and must not rewrite a runtime the thread still owns.
+        if (
+          thread.session !== null &&
+          !canTransitionThreadSessionStatus(thread.session.status, session.status)
+        ) {
+          return nextBase;
+        }
 
         return {
           ...nextBase,
