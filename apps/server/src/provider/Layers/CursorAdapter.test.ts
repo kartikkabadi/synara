@@ -15,6 +15,7 @@ import type * as Acp from "@agentclientprotocol/sdk";
 
 import {
   cursorPromptUsageSnapshot,
+  recordCursorToolCallUpdate,
   resolveCursorToolCallTurnId,
   stampCursorTerminalEventInstance,
 } from "./CursorAdapter.ts";
@@ -147,5 +148,35 @@ describe("CursorAdapter tool-call turn attribution", () => {
         toolCallId: "call-a",
       }),
     ).toBe(turnA);
+  });
+
+  it("does not let a queued failure from a settled turn become the active turn's error", () => {
+    const turnA = TurnId.makeUnsafe("turn-a-failed");
+    const turnB = TurnId.makeUnsafe("turn-b-active");
+    const ctx = {
+      activeTurnId: turnB,
+      turnToolCallIds: new Map<string, TurnId>([["call-a", turnA]]),
+      activeTurnFailedToolDetail: undefined as string | undefined,
+    };
+
+    // Turn A's tool failure arrives while B is the active turn.
+    const owner = recordCursorToolCallUpdate(ctx, {
+      toolCallId: "call-a",
+      failedToolDetail: "turn A failed",
+    });
+
+    expect(owner).toBe(turnA);
+    // B's completion must not report A's error.
+    expect(ctx.activeTurnFailedToolDetail).toBeUndefined();
+
+    // The active turn's own failure is still recorded for its completion.
+    expect(
+      recordCursorToolCallUpdate(ctx, {
+        toolCallId: "call-b",
+        failedToolDetail: "turn B failed",
+      }),
+    ).toBe(turnB);
+    expect(ctx.turnToolCallIds.get("call-b")).toBe(turnB);
+    expect(ctx.activeTurnFailedToolDetail).toBe("turn B failed");
   });
 });

@@ -308,6 +308,34 @@ export function resolveCursorToolCallTurnId(input: {
   return input.turnToolCallIds.get(input.toolCallId) ?? input.activeTurnId;
 }
 
+/**
+ * Applies one `ToolCallUpdated` event to the session's tool-call ownership.
+ *
+ * Order matters. The update's turn is resolved first, and only an update that
+ * belongs to the active turn may record its failure detail. A queued update for
+ * a settled turn can arrive while the next turn is already active; writing its
+ * failure detail straight to the active turn would make that turn's completion
+ * report the previous turn's error.
+ */
+export function recordCursorToolCallUpdate(
+  ctx: Pick<CursorSessionContext, "activeTurnId" | "turnToolCallIds" | "activeTurnFailedToolDetail">,
+  input: { readonly toolCallId: string; readonly failedToolDetail: string | undefined },
+): TurnId | undefined {
+  const turnId = resolveCursorToolCallTurnId({
+    activeTurnId: ctx.activeTurnId,
+    turnToolCallIds: ctx.turnToolCallIds,
+    toolCallId: input.toolCallId,
+  });
+  if (turnId === undefined || turnId !== ctx.activeTurnId) {
+    return turnId;
+  }
+  ctx.turnToolCallIds.set(input.toolCallId, turnId);
+  if (input.failedToolDetail !== undefined) {
+    ctx.activeTurnFailedToolDetail = input.failedToolDetail;
+  }
+  return turnId;
+}
+
 function clearCursorActiveTurn(ctx: CursorSessionContext, turnId: TurnId): boolean {
   if (ctx.activeTurnId !== turnId) {
     return false;
@@ -1199,28 +1227,22 @@ export function makeCursorAdapter(
                       "session/update",
                     );
                     return;
-                  case "ToolCallUpdated":
+                  case "ToolCallUpdated": {
                     yield* logNative(
                       ctx.threadId,
                       "session/update",
                       event.rawPayload,
                       "acp.jsonrpc",
                     );
-                    const failedToolDetail = readAcpFailedToolDetail(event.toolCall);
-                    if (failedToolDetail !== undefined && ctx.activeTurnId !== undefined) {
-                      ctx.activeTurnFailedToolDetail = failedToolDetail;
-                    }
-                    // A queued update for a tool call a settled turn already
-                    // rendered keeps that turn's id even when the next turn is
-                    // already active, so it resolves its own row.
-                    const toolCallTurnId = resolveCursorToolCallTurnId({
-                      activeTurnId: ctx.activeTurnId,
-                      turnToolCallIds: ctx.turnToolCallIds,
+                    // Ownership resolves before any write: a queued failure
+                    // from a settled turn must not become the active turn's
+                    // error. A queued update for a tool call a settled turn
+                    // already rendered keeps that turn's id even when the next
+                    // turn is already active, so it resolves its own row.
+                    const toolCallTurnId = recordCursorToolCallUpdate(ctx, {
                       toolCallId: event.toolCall.toolCallId,
+                      failedToolDetail: readAcpFailedToolDetail(event.toolCall),
                     });
-                    if (toolCallTurnId !== undefined && toolCallTurnId === ctx.activeTurnId) {
-                      ctx.turnToolCallIds.set(event.toolCall.toolCallId, toolCallTurnId);
-                    }
                     yield* offerRuntimeEvent(
                       input.lifecycleGeneration,
                       makeAcpToolCallEvent({
@@ -1233,6 +1255,7 @@ export function makeCursorAdapter(
                       }),
                     );
                     return;
+                  }
                   case "ContentDelta":
                     yield* logNative(
                       ctx.threadId,
