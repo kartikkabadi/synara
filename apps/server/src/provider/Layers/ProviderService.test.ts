@@ -11790,12 +11790,16 @@ routing.layer("ProviderServiceLive dispatch exit floor", (it) => {
 });
 
 /**
- * Provider service whose directory can intercept the exit handler's binding
- * write while the handler holds the binding lock. Everything else is the real
+ * Provider service whose directory can intercept the exit handler's binding read
+ * or write while the handler holds the binding lock. Everything else is the real
  * in-memory directory.
  */
 function makeExitWriteGatedService(input: {
-  readonly upsert: (
+  readonly getBinding?: (
+    threadId: ThreadId,
+    delegate: () => ReturnType<ProviderSessionDirectoryShape["getBinding"]>,
+  ) => ReturnType<ProviderSessionDirectoryShape["getBinding"]>;
+  readonly upsert?: (
     binding: Parameters<ProviderSessionDirectoryShape["upsert"]>[0],
     delegate: () => ReturnType<ProviderSessionDirectoryShape["upsert"]>,
   ) => ReturnType<ProviderSessionDirectoryShape["upsert"]>;
@@ -11810,7 +11814,14 @@ function makeExitWriteGatedService(input: {
       const directory = yield* ProviderSessionDirectory;
       return {
         ...directory,
-        upsert: (binding) => input.upsert(binding, () => directory.upsert(binding)),
+        getBinding: (threadId) =>
+          input.getBinding
+            ? input.getBinding(threadId, () => directory.getBinding(threadId))
+            : directory.getBinding(threadId),
+        upsert: (binding) =>
+          input.upsert
+            ? input.upsert(binding, () => directory.upsert(binding))
+            : directory.upsert(binding),
       } satisfies ProviderSessionDirectoryShape;
     }),
   ).pipe(Layer.provide(directoryLayer));
@@ -12011,6 +12022,107 @@ it.effect("retires a dispatch when the exit write fails before the adapter repli
 
       // Nothing claims the dead turn: neither the failed exit write nor the
       // retired dispatch may touch the row.
+      const after = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.deepEqual(after, rowBeforeExit);
+      assert.notEqual(
+        asRuntimePayloadRecord(after.runtimePayload).activeTurnId,
+        `turn-${String(threadId)}`,
+      );
+    }).pipe(Effect.provide(providerLayer));
+  }),
+);
+
+it.effect("retires a dispatch when the exit cannot read its binding", () =>
+  Effect.gen(function* () {
+    const threadId = asThreadId("dispatch-exit-read-failure");
+    const exitReadEntered = yield* Deferred.make<void>();
+    const failExitRead = yield* Deferred.make<void>();
+    let exitGateArmed = false;
+    // The journal correlates the event with one binding read before the handler
+    // runs; the handler's own read is the next one for the thread.
+    let exitGateReads = 0;
+    let exitGateConsumed = false;
+
+    // The exit takes the binding lock, then its own read fails. The retirement
+    // floor must still be raised, or the late reply revives a dead turn.
+    const { codex, layer: providerLayer } = makeExitWriteGatedService({
+      getBinding: (target, delegate) => {
+        if (exitGateArmed && target === threadId) {
+          exitGateReads += 1;
+        }
+        if (exitGateArmed && !exitGateConsumed && target === threadId && exitGateReads > 1) {
+          exitGateConsumed = true;
+          return Deferred.succeed(exitReadEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(failExitRead)),
+            Effect.andThen(
+              Effect.fail(
+                new ProviderSessionDirectoryPersistenceError({
+                  operation: "ProviderSessionDirectory.getBinding",
+                  detail: "injected exit read failure",
+                }),
+              ),
+            ),
+          );
+        }
+        return delegate();
+      },
+    });
+
+    yield* Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      yield* provider.startSession(threadId, {
+        threadId,
+        provider: "codex",
+        runtimeMode: "full-access",
+      });
+      yield* codex.waitForRuntimeSubscribers();
+      const rowBeforeExit = Option.getOrThrow(yield* directory.getBinding(threadId));
+
+      // Dispatch A is in flight and waiting on the adapter.
+      const reply = codex.sendTurn.getMockImplementation();
+      assert.ok(reply);
+      const dispatchInFlight = yield* Deferred.make<void>();
+      const releaseAdapterReply = yield* Deferred.make<void>();
+      codex.sendTurn.mockImplementationOnce((input) =>
+        Deferred.succeed(dispatchInFlight, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseAdapterReply)),
+          Effect.andThen(reply(input)),
+        ),
+      );
+      const send = yield* provider
+        .sendTurn({ threadId, input: "raced" })
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(dispatchInFlight);
+
+      exitGateArmed = true;
+      codex.emit({
+        type: "session.exited",
+        eventId: asEventId("dispatch-exit-read-failure-event"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: rowBeforeExit.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { exitKind: "graceful" },
+      });
+      // The exit holds the binding lock, parked on its own failing read.
+      yield* Deferred.await(exitReadEntered);
+
+      // The reply lands, the pre-lock check passes, and the persist queues
+      // behind the exit's failing read.
+      yield* Deferred.succeed(releaseAdapterReply, undefined);
+      yield* sleep(20);
+      yield* Deferred.succeed(failExitRead, undefined);
+
+      const outcome = yield* Fiber.join(send);
+      assert.isTrue(exitGateConsumed, "the exit handler's own read must be the one that failed");
+      assert.equal(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") {
+        assert.equal(outcome.failure._tag, "ProviderTurnRetiredError");
+      }
+
+      // Nothing claims the dead turn: the failed read owned no row to write,
+      // and the retired dispatch must not write one either.
       const after = Option.getOrThrow(yield* directory.getBinding(threadId));
       assert.deepEqual(after, rowBeforeExit);
       assert.notEqual(

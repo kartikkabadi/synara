@@ -2215,7 +2215,18 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             ) {
               recordRecentlyCompletedTurn(event.threadId, String(event.turnId));
             }
-            const binding = Option.getOrUndefined(yield* directory.getBinding(event.threadId));
+            const exitedBinding = yield* Effect.exit(directory.getBinding(event.threadId));
+            if (Exit.isFailure(exitedBinding)) {
+              if (event.type === "session.exited") {
+                // The exit is authoritative even when its own row cannot be
+                // read. With the binding unreadable no dispatch on this thread
+                // could persist either, so retiring them costs no row and keeps
+                // a late reply from reviving a turn whose runtime is gone.
+                invalidateTurnDispatchesForExit(event.threadId);
+              }
+              return yield* Effect.failCause(exitedBinding.cause);
+            }
+            const binding = Option.getOrUndefined(exitedBinding.value);
             if (!binding) {
               reconcileRuntimeIdleTimer(event);
               return;
