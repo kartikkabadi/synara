@@ -51,8 +51,12 @@ import {
 } from "../../persistence/Services/ProjectionThreadProposedPlans.ts";
 import { ProjectionThreadSessionRepository } from "../../persistence/Services/ProjectionThreadSessions.ts";
 import {
+  canTransitionProjectionTurn,
   isStartedProjectionTurn,
+  PROJECTION_TURN_STATE_BY_PHASE,
+  projectionTurnPhaseOf,
   type ProjectionTurn,
+  type ProjectionTurnPhase,
   ProjectionTurnRepository,
 } from "../../persistence/Services/ProjectionTurns.ts";
 import {
@@ -1735,12 +1739,27 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
             onSome: (turn) =>
               turn.state === "interrupted" || turn.state === "error" ? turn.state : null,
           });
-          const nextState = isProviderDiffPlaceholder
-            ? Option.match(existingTurn, {
-                onNone: () => "running" as const,
-                onSome: (turn) => turn.state,
-              })
-            : (sessionSettledState ?? (event.payload.status === "error" ? "error" : "completed"));
+          // Checkpoints describe filesystem state; the turn phase table decides whether a
+          // checkpoint may move the row at all. A completed or errored turn is terminal:
+          // a later checkpoint for the same turn (an error capture against a turn the
+          // session already completed, or the reverse) is stored as checkpoint evidence,
+          // never as a lifecycle correction. Only an explicit provider outcome may correct
+          // a terminal state.
+          const existingPhase = Option.match(existingTurn, {
+            onNone: () => null,
+            onSome: (turn) => projectionTurnPhaseOf(turn),
+          });
+          const candidatePhase: ProjectionTurnPhase = isProviderDiffPlaceholder
+            ? (existingPhase ?? "running")
+            : sessionSettledState === "interrupted"
+              ? "interrupted"
+              : sessionSettledState === "error" || event.payload.status === "error"
+                ? "error"
+                : "completed";
+          const phaseKept =
+            existingPhase !== null && !canTransitionProjectionTurn(existingPhase, candidatePhase);
+          const nextPhase = phaseKept ? existingPhase : candidatePhase;
+          const nextState = PROJECTION_TURN_STATE_BY_PHASE[nextPhase];
           yield* projectionTurnRepository.clearCheckpointTurnConflict({
             threadId: event.payload.threadId,
             turnId: event.payload.turnId,
@@ -1763,9 +1782,12 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
               checkpointFiles: event.payload.files,
               startedAt: existingTurn.value.startedAt ?? event.payload.completedAt,
               requestedAt: existingTurn.value.requestedAt ?? event.payload.completedAt,
-              completedAt: isProviderDiffPlaceholder
-                ? existingTurn.value.completedAt
-                : event.payload.completedAt,
+              // A kept terminal phase keeps its completion time; the checkpoint's
+              // completedAt is evidence about the capture, not a new settlement.
+              completedAt:
+                isProviderDiffPlaceholder || phaseKept
+                  ? existingTurn.value.completedAt
+                  : event.payload.completedAt,
             });
             return;
           }

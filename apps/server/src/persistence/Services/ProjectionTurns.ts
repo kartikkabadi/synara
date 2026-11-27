@@ -77,6 +77,15 @@ export const PROJECTION_TURN_PHASE_BY_STATE = {
   error: "error",
 } as const satisfies Record<ProjectionTurnState, ProjectionTurnPhase>;
 
+/** The stored state for a phase; `pending-start` is the placeholder state `pending`. */
+export const PROJECTION_TURN_STATE_BY_PHASE = {
+  "pending-start": "pending",
+  running: "running",
+  interrupted: "interrupted",
+  completed: "completed",
+  error: "error",
+} as const satisfies Record<ProjectionTurnPhase, ProjectionTurnState>;
+
 /**
  * Every phase a row may move to from the keyed phase. Self edges are idempotent
  * re-projections. The placeholder can be replaced by a started turn; a started

@@ -4238,6 +4238,118 @@ it.layer(BaseTestLayer)("OrchestrationProjectionPipeline", (it) => {
       ]);
     }),
   );
+  it.effect("keeps a terminal turn terminal when a later checkpoint disagrees", () =>
+    Effect.gen(function* () {
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const eventStore = yield* OrchestrationEventStore;
+      const sql = yield* SqlClient.SqlClient;
+      const appendAndProject = makeAppendAndProject(eventStore, projectionPipeline);
+      const threadId = ThreadId.makeUnsafe("thread-terminal-checkpoint");
+
+      yield* appendAndProject({
+        type: "project.created",
+        ...envelope("evt-terminal-1", "cmd-terminal-1"),
+        ...projectCreated(
+          ProjectId.makeUnsafe("project-terminal"),
+          "Project Terminal",
+          "/tmp/project-terminal",
+          "2026-02-26T14:00:00.000Z",
+        ),
+      });
+      yield* appendAndProject({
+        type: "thread.created",
+        ...envelope("evt-terminal-2", "cmd-terminal-2"),
+        ...threadCreated(
+          threadId,
+          ProjectId.makeUnsafe("project-terminal"),
+          "Thread Terminal",
+          { provider: "codex", model: "gpt-5-codex" },
+          "2026-02-26T14:00:01.000Z",
+        ),
+      });
+
+      const turnDiff = (
+        index: number,
+        status: "ready" | "error",
+        completedAt: string,
+      ): Parameters<typeof appendAndProject>[0] => ({
+        type: "thread.turn-diff-completed",
+        ...envelope(`evt-terminal-diff-${index}`, `cmd-terminal-diff-${index}`),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: completedAt,
+        payload: {
+          threadId,
+          turnId: TurnId.makeUnsafe("turn-terminal"),
+          checkpointTurnCount: index,
+          checkpointRef: CheckpointRef.makeUnsafe(
+            `refs/historical/checkpoints/thread-terminal-checkpoint/turn/${index}`,
+          ),
+          status,
+          files: [],
+          assistantMessageId: MessageId.makeUnsafe("assistant-terminal"),
+          completedAt,
+        },
+      });
+
+      const readTurn = () =>
+        sql<{
+          readonly state: string;
+          readonly checkpointStatus: string;
+          readonly completedAt: string;
+        }>`
+          SELECT state, checkpoint_status AS "checkpointStatus", completed_at AS "completedAt"
+          FROM projection_turns
+          WHERE thread_id = 'thread-terminal-checkpoint'
+        `;
+
+      // The session completed the turn, then an error checkpoint for the same turn landed.
+      yield* appendAndProject(turnDiff(1, "ready", "2026-02-26T14:00:02.000Z"));
+      assert.deepEqual(yield* readTurn(), [
+        { state: "completed", checkpointStatus: "ready", completedAt: "2026-02-26T14:00:02.000Z" },
+      ]);
+      yield* appendAndProject(turnDiff(2, "error", "2026-02-26T14:00:03.000Z"));
+      assert.deepEqual(yield* readTurn(), [
+        // The checkpoint result is stored independently; the lifecycle row stays terminal.
+        { state: "completed", checkpointStatus: "error", completedAt: "2026-02-26T14:00:02.000Z" },
+      ]);
+
+      // The reverse: a ready checkpoint cannot reopen an errored turn either.
+      yield* appendAndProject({
+        type: "thread.created",
+        ...envelope("evt-terminal-3", "cmd-terminal-3"),
+        ...threadCreated(
+          ThreadId.makeUnsafe("thread-terminal-reverse"),
+          ProjectId.makeUnsafe("project-terminal"),
+          "Thread Terminal Reverse",
+          { provider: "codex", model: "gpt-5-codex" },
+          "2026-02-26T14:00:04.000Z",
+        ),
+      });
+      yield* appendAndProject({
+        ...turnDiff(1, "error", "2026-02-26T14:00:05.000Z"),
+        ...envelope("evt-terminal-reverse-1", "cmd-terminal-reverse-1"),
+        aggregateId: ThreadId.makeUnsafe("thread-terminal-reverse"),
+        payload: {
+          ...turnDiff(1, "error", "2026-02-26T14:00:05.000Z").payload,
+          threadId: ThreadId.makeUnsafe("thread-terminal-reverse"),
+        },
+      });
+      yield* appendAndProject({
+        ...turnDiff(2, "ready", "2026-02-26T14:00:06.000Z"),
+        ...envelope("evt-terminal-reverse-2", "cmd-terminal-reverse-2"),
+        aggregateId: ThreadId.makeUnsafe("thread-terminal-reverse"),
+        payload: {
+          ...turnDiff(2, "ready", "2026-02-26T14:00:06.000Z").payload,
+          threadId: ThreadId.makeUnsafe("thread-terminal-reverse"),
+        },
+      });
+      const reverseRows = yield* sql<{ readonly state: string }>`
+        SELECT state FROM projection_turns WHERE thread_id = 'thread-terminal-reverse'
+      `;
+      assert.deepEqual(reverseRows, [{ state: "error" }]);
+    }),
+  );
 });
 
 it.effect("restores pending turn-start metadata across projection pipeline restart", () =>
