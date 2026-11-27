@@ -7,7 +7,6 @@ import {
   CommandId,
   type OrchestrationEvent,
   type ProjectionPendingInteractionStatus,
-  type TurnId,
 } from "@synara/contracts";
 import { resolveHumanMessageAt } from "@synara/shared/threadSummary";
 import { isSidechatThread } from "@synara/shared/sidechatThread";
@@ -27,10 +26,6 @@ import {
 } from "@synara/shared/pendingInteractions";
 import { resolveModelSelectionInstanceId } from "@synara/shared/providerInstances";
 import { isStaleSessionUpdate } from "@synara/shared/latestTurnProjection";
-import {
-  PROJECTION_TURN_PHASE_BY_STATE,
-  isTerminalProjectionTurnPhase,
-} from "../../persistence/Services/ProjectionTurns.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem, Layer, Option, Path, Stream } from "effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -542,16 +537,18 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
   const serverConfig = yield* ServerConfig;
 
   /**
-   * One acceptance rule for a durable `thread.session-set`. The thread-shell write (the
-   * latest-turn pointer) and the session row each answer it against the one turn they already
-   * point at, so a delayed event cannot write a session the live model already moved past.
+   * One acceptance decision for a `thread.session-set`, read from the projection the write
+   * targets: the latest turn it holds (the comparison point even after that turn settled and
+   * cleared the session's active turn id) and the runtime that owns the session row. The
+   * thread-shell, session-row and turn-row writes all ask this before writing.
    */
-  const acceptsLatestTurnMove = (
-    event: Extract<OrchestrationEvent, { type: "thread.session-set" }>,
-    existingRow: { readonly latestTurnId: TurnId | null },
-  ) =>
+  const acceptsSessionSet = (event: Extract<OrchestrationEvent, { type: "thread.session-set" }>) =>
     Effect.gen(function* () {
-      const latestTurnId = existingRow.latestTurnId;
+      const [threadRow, sessionRow] = yield* Effect.all([
+        projectionThreadRepository.getById({ threadId: event.payload.threadId }),
+        projectionThreadSessionRepository.getByThreadId({ threadId: event.payload.threadId }),
+      ]);
+      const latestTurnId = Option.getOrNull(threadRow)?.latestTurnId ?? null;
       const latestTurn =
         latestTurnId === null
           ? null
@@ -563,37 +560,8 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
             );
       return !isStaleSessionUpdate({
         session: event.payload.session,
-        currentTurnId: latestTurnId,
-        currentTurnInstant:
-          latestTurn === null ? null : (latestTurn.startedAt ?? latestTurn.requestedAt),
-        currentTurnIsTerminal: isTerminalProjectionTurnPhase(
-          latestTurn === null ? "pending-start" : PROJECTION_TURN_PHASE_BY_STATE[latestTurn.state],
-        ),
-      });
-    });
-
-  const acceptsSessionRow = (event: Extract<OrchestrationEvent, { type: "thread.session-set" }>) =>
-    Effect.gen(function* () {
-      const sessionRow = yield* projectionThreadSessionRepository.getByThreadId({
-        threadId: event.payload.threadId,
-      });
-      const currentTurnId = Option.getOrNull(sessionRow)?.activeTurnId ?? null;
-      // Compare turn instants, never the session row's own clock: an optimistic
-      // server-written row and a provider runtime event do not share a clock.
-      const currentTurn =
-        currentTurnId === null
-          ? null
-          : Option.getOrNull(
-              yield* projectionTurnRepository.getByTurnId({
-                threadId: event.payload.threadId,
-                turnId: currentTurnId,
-              }),
-            );
-      return !isStaleSessionUpdate({
-        session: event.payload.session,
-        currentTurnId,
-        currentTurnInstant:
-          currentTurn === null ? null : (currentTurn.startedAt ?? currentTurn.requestedAt),
+        latestTurn,
+        currentSession: Option.getOrNull(sessionRow),
       });
     });
 
@@ -1122,10 +1090,7 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
           if (Option.isNone(existingRow)) {
             return;
           }
-          if (
-            event.type === "thread.session-set" &&
-            !(yield* acceptsLatestTurnMove(event, existingRow.value))
-          ) {
+          if (event.type === "thread.session-set" && !(yield* acceptsSessionSet(event))) {
             return;
           }
           const nextRow = yield* withRefreshedActionablePlanSummary({
@@ -1519,7 +1484,7 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
         }
 
         case "thread.session-set":
-          if (!(yield* acceptsSessionRow(event))) {
+          if (!(yield* acceptsSessionSet(event))) {
             return;
           }
           yield* projectionThreadSessionRepository.upsert({
@@ -1591,6 +1556,11 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
 
         case "thread.session-set": {
           const { threadId, session, pendingResumeMessageId } = event.payload;
+          // The same acceptance decision as the thread shell and session row: a refused
+          // update must not open, reopen or settle a turn row either.
+          if (!(yield* acceptsSessionSet(event))) {
+            return;
+          }
           if (session.status === "starting" && pendingResumeMessageId !== undefined) {
             // Link the prepared baseline to the next provider turn without projecting a chat message.
             yield* projectionTurnRepository.replacePendingTurnStart({

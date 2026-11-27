@@ -364,13 +364,17 @@ it.layer(
       yield* sessionSet("running", olderTurnId, "2026-10-10T00:01:00.000Z");
       yield* sessionSet("ready", null, "2026-10-10T00:01:30.000Z");
       yield* sessionSet("running", currentTurnId, "2026-10-10T00:02:00.000Z");
+      // The current turn completes and its completion clears the session's active turn id.
+      yield* sessionSet("ready", null, "2026-10-10T00:02:30.000Z");
       // The runtime emitted this snapshot for the older turn before the current one began;
       // it reached the journal later, so it carries a later sequence and an older instant.
       yield* sessionSet("running", olderTurnId, "2026-10-10T00:01:10.000Z");
 
       const liveThread = readModel.threads.find((thread) => thread.id === threadId)!;
       assert.equal(liveThread.latestTurn?.turnId, currentTurnId);
-      assert.equal(liveThread.session?.activeTurnId, currentTurnId);
+      assert.equal(liveThread.latestTurn?.state, "completed");
+      assert.equal(liveThread.session?.status, "ready");
+      assert.equal(liveThread.session?.activeTurnId, null);
 
       const pointerRows = yield* sql<{ readonly latestTurnId: string | null }>`
         SELECT latest_turn_id AS "latestTurnId"
@@ -378,18 +382,35 @@ it.layer(
         WHERE thread_id = ${threadId}
       `;
       assert.deepEqual(pointerRows, [{ latestTurnId: currentTurnId }]);
-      const sessionRows = yield* sql<{ readonly activeTurnId: string | null }>`
-        SELECT active_turn_id AS "activeTurnId"
+      const sessionRows = yield* sql<{
+        readonly status: string;
+        readonly activeTurnId: string | null;
+      }>`
+        SELECT status, active_turn_id AS "activeTurnId"
         FROM projection_thread_sessions
         WHERE thread_id = ${threadId}
       `;
-      assert.deepEqual(sessionRows, [{ activeTurnId: currentTurnId }]);
+      assert.deepEqual(sessionRows, [{ status: "ready", activeTurnId: null }]);
+      const turnRows = yield* sql<{ readonly turnId: string; readonly state: string }>`
+        SELECT turn_id AS "turnId", state
+        FROM projection_turns
+        WHERE thread_id = ${threadId}
+        ORDER BY turn_id ASC
+      `;
+      assert.deepEqual(
+        [...turnRows].sort((left, right) => left.turnId.localeCompare(right.turnId)),
+        [
+          { turnId: currentTurnId, state: "completed" },
+          { turnId: olderTurnId, state: "completed" },
+        ],
+      );
 
       // A reload reads the durable rows, so it must agree with the live model.
       const snapshot = yield* snapshotQuery.getSnapshot();
       const reloaded = snapshot.threads.find((thread) => thread.id === threadId)!;
       assert.equal(reloaded.latestTurn?.turnId, currentTurnId);
-      assert.equal(reloaded.session?.activeTurnId, currentTurnId);
+      assert.equal(reloaded.session?.status, "ready");
+      assert.equal(reloaded.session?.activeTurnId, null);
     }),
   );
 });

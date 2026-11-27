@@ -56,7 +56,6 @@ import { resolveStableMessageTurnId } from "./messageTurnId.ts";
 import { deriveTurnStopActivity } from "@synara/shared/turnStopActivity";
 import {
   isStaleSessionUpdate,
-  isTerminalProjectedTurn,
   resolveLatestTurnSessionDecision,
 } from "@synara/shared/latestTurnProjection";
 import { canTransitionThreadSessionStatus } from "@synara/shared/threadLifecycle";
@@ -1316,11 +1315,8 @@ export function projectEvent(
         if (
           isStaleSessionUpdate({
             session,
-            currentTurnId: thread.latestTurn?.turnId ?? null,
-            currentTurnInstant: thread.latestTurn
-              ? (thread.latestTurn.startedAt ?? thread.latestTurn.requestedAt)
-              : null,
-            currentTurnIsTerminal: isTerminalProjectedTurn(thread.latestTurn),
+            latestTurn: thread.latestTurn,
+            currentSession: thread.session,
           })
         ) {
           return nextBase;

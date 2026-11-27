@@ -29,7 +29,10 @@ import {
 
 import { advanceMessageTextSegments } from "./messageTextSegments";
 import { isBackgroundWorkActivity, isSessionRunningTurn } from "./session-logic";
-import { resolveLatestTurnSessionDecision } from "@synara/shared/latestTurnProjection";
+import {
+  isStaleSessionUpdate,
+  resolveLatestTurnSessionDecision,
+} from "@synara/shared/latestTurnProjection";
 import {
   MAX_THREAD_MESSAGES,
   arraysShallowEqual,
@@ -1375,6 +1378,26 @@ function applyOrchestrationEvent(
         state,
         event.payload.threadId,
         (thread) => {
+          // The same decision the server makes before its writes: a running update for a turn
+          // the thread already finished must not mark the session busy again after the
+          // completion cleared its active turn id.
+          if (
+            isStaleSessionUpdate({
+              session: event.payload.session,
+              latestTurn: thread.latestTurn,
+              // The store's session names its runtime as `provider`, not `providerName`.
+              currentSession:
+                thread.session === null
+                  ? null
+                  : {
+                      providerName: thread.session.provider,
+                      providerInstanceId: thread.session.providerInstanceId,
+                      activeTurnId: thread.session.activeTurnId ?? null,
+                    },
+            })
+          ) {
+            return thread;
+          }
           const session = normalizeThreadSession(event.payload.session, thread.session);
           const error = normalizeThreadErrorMessage(event.payload.session.lastError);
           const latestTurn = reconcileLatestTurnFromSession(thread, event.payload.session, error);

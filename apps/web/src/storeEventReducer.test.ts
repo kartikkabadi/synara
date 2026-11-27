@@ -2874,6 +2874,49 @@ describe("usage-limit recovery metadata", () => {
     }
   });
 
+  it("keeps an idle session idle when a stale running update arrives after the turn completed", () => {
+    // The turn completed and its completion cleared the session's active turn id. The
+    // latest turn is the only remaining comparison point, so the delayed update for the
+    // older turn must not mark the thread busy again.
+    const completed = makeLatestTurn({
+      turnId: TurnId.makeUnsafe("turn-2"),
+      state: "completed",
+      requestedAt: "2026-02-27T02:00:00.000Z",
+      startedAt: "2026-02-27T02:00:00.000Z",
+      completedAt: "2026-02-27T03:00:00.000Z",
+    });
+    const initial = makeState(
+      makeThread({
+        latestTurn: completed,
+        session: {
+          provider: "codex",
+          status: "ready",
+          createdAt: "2026-02-27T00:00:00.000Z",
+          updatedAt: "2026-02-27T03:00:00.000Z",
+          orchestrationStatus: "ready",
+        },
+      }),
+    );
+    const stale = makeSessionSetEvent(
+      {
+        status: "running",
+        activeTurnId: TurnId.makeUnsafe("turn-1"),
+        updatedAt: "2026-02-27T01:00:00.000Z",
+      },
+      { occurredAt: "2026-02-27T01:00:00.000Z" },
+    );
+    for (const reduce of [applyOrchestrationEvents, applyOrchestrationEventsHotPath]) {
+      const thread = threadsOf(reduce(initial, [stale]))[0]!;
+      expect(thread.session?.status).toBe("ready");
+      expect(thread.session?.activeTurnId).toBeUndefined();
+      expect(thread.latestTurn).toMatchObject({
+        turnId: "turn-2",
+        state: "completed",
+        completedAt: "2026-02-27T03:00:00.000Z",
+      });
+    }
+  });
+
   it("ignores a replayed running session for an older turn", () => {
     const running = makeLatestTurn({ state: "running" });
     const initial = makeState(makeThread({ latestTurn: running }));

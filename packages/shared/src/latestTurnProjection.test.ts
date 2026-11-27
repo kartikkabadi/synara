@@ -158,12 +158,20 @@ describe("latest turn session decision", () => {
 });
 
 describe("stale session update", () => {
+  const turn = (turnId: string, state: string, startedAt = AT): ProjectedLatestTurnView => ({
+    turnId,
+    state,
+    requestedAt: startedAt,
+    startedAt,
+    completedAt: state === "running" ? null : LATER,
+    assistantMessageId: null,
+  });
+
   it("applies an update that names the turn the projection already points at", () => {
     expect(
       isStaleSessionUpdate({
         session: session("running", "turn-2"),
-        currentTurnId: "turn-2",
-        currentTurnInstant: AT,
+        latestTurn: turn("turn-2", "running"),
       }),
     ).toBe(false);
   });
@@ -172,8 +180,7 @@ describe("stale session update", () => {
     expect(
       isStaleSessionUpdate({
         session: session("running", "turn-1", EARLIER),
-        currentTurnId: "turn-2",
-        currentTurnInstant: AT,
+        latestTurn: turn("turn-2", "running"),
       }),
     ).toBe(true);
   });
@@ -182,19 +189,38 @@ describe("stale session update", () => {
     expect(
       isStaleSessionUpdate({
         session: session("running", "turn-1", LATER),
-        currentTurnId: "turn-1",
-        currentTurnInstant: AT,
-        currentTurnIsTerminal: true,
+        latestTurn: turn("turn-1", "completed"),
       }),
     ).toBe(true);
+  });
+
+  it("refuses a delayed update after the current turn settled and cleared its turn id", () => {
+    // The session row is idle again: the latest turn is the only comparison point left.
+    expect(
+      isStaleSessionUpdate({
+        session: session("running", "turn-1", EARLIER),
+        latestTurn: turn("turn-2", "completed"),
+        currentSession: { providerName: "codex", activeTurnId: null, updatedAt: LATER },
+      }),
+    ).toBe(true);
+  });
+
+  it("applies the first turn of a different runtime even with an older clock", () => {
+    expect(
+      isStaleSessionUpdate({
+        session: { ...session("running", "turn-9", EARLIER), providerName: "claudeAgent" },
+        latestTurn: turn("turn-1", "running"),
+        currentSession: { providerName: "codex", activeTurnId: null, updatedAt: LATER },
+      }),
+    ).toBe(false);
   });
 
   it("accepts a newer turn even when it is the first one projected", () => {
     expect(
       isStaleSessionUpdate({
         session: session("running", "turn-2", LATER),
-        currentTurnId: null,
-        currentTurnInstant: null,
+        latestTurn: null,
+        currentSession: null,
       }),
     ).toBe(false);
   });
@@ -203,8 +229,7 @@ describe("stale session update", () => {
     expect(
       isStaleSessionUpdate({
         session: session("ready", null, EARLIER),
-        currentTurnId: "turn-2",
-        currentTurnInstant: AT,
+        latestTurn: turn("turn-2", "running"),
       }),
     ).toBe(false);
   });

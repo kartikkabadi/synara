@@ -122,35 +122,71 @@ export function resolveLatestTurnSessionDecision(input: {
   return { kind: "settle", state: settled, completedAt: session.updatedAt };
 }
 
+/** Which runtime produced a session update. Two sessions share an owner when they name it. */
+export interface SessionOwnership {
+  readonly providerName?: string | null | undefined;
+  readonly providerInstanceId?: string | null | undefined;
+}
+
 /**
- * May a `thread.session-set` update be applied at all? Each projection answers it against
- * the turn it already points at, so a delayed runtime snapshot cannot move a thread backwards
- * while a replay of the same events still builds the model forward:
+ * Same runtime when both name the same provider instance; otherwise the same provider. Two
+ * different owners have unrelated clocks, so their instants must never be compared.
+ */
+function sameRuntimeOwner(left: SessionOwnership, right: SessionOwnership): boolean {
+  const leftInstance = left.providerInstanceId ?? null;
+  const rightInstance = right.providerInstanceId ?? null;
+  if (leftInstance !== null && rightInstance !== null) return leftInstance === rightInstance;
+  const leftProvider = left.providerName ?? null;
+  const rightProvider = right.providerName ?? null;
+  // An unknown owner cannot prove a runtime change, so the turn comparison stands.
+  if (leftProvider === null || rightProvider === null) return true;
+  return leftProvider === rightProvider;
+}
+
+/**
+ * May a `thread.session-set` update be applied at all? One decision for the live model, the
+ * durable session row, the durable turn row and the browser store, answered from the latest
+ * turn the projection holds and the runtime that owns the row:
  *
- *   same turn   the projection already points at this turn; a running update for a settled
- *               turn is a replay of the start, never a reason to reopen it.
- *   older turn  the update names a different turn and predates the instant the projection
- *               accepted the current one: a snapshot from a runtime the thread moved past.
+ *   same turn   a running update for a settled turn is a replay of its start, never a reason
+ *               to reopen it or to mark the thread busy again.
+ *   older turn  the update names another turn and predates the projected turn's start, so it
+ *               is a snapshot from a runtime the thread already moved past. This holds after
+ *               the projected turn settled and cleared the session's active turn id, which is
+ *               why the latest turn, not the session row, is the comparison point.
+ *   other owner a different provider instance has its own clock: its first turn is applied.
  *
- * An update with no active turn id (ready, stopped, interrupted) carries no turn to compare,
- * so it is always applicable; the callers' session table and turn table guard that case.
+ * An update with no active turn id (ready, stopped, interrupted) carries no turn to compare
+ * and is always applicable; the session and turn tables guard those moves.
  */
 export function isStaleSessionUpdate(input: {
-  readonly session: SessionUpdateView;
-  /** The turn the projection currently points at, or null when it points at nothing yet. */
-  readonly currentTurnId?: string | null;
-  /** The instant the projection accepted that turn: its start, or the session row's time. */
-  readonly currentTurnInstant?: string | null;
-  /** The pointed-at turn has already settled. */
-  readonly currentTurnIsTerminal?: boolean;
+  readonly session: SessionUpdateView & SessionOwnership;
+  /** The latest turn the projection holds, or null when it holds none yet. */
+  readonly latestTurn?: ProjectedLatestTurnView | null;
+  /** The session row already projected for this thread, which names its runtime owner. */
+  readonly currentSession?: (SessionOwnership & { readonly activeTurnId?: string | null }) | null;
 }): boolean {
   const activeTurnId = input.session.activeTurnId ?? null;
   if (activeTurnId === null) return false;
-  if (activeTurnId === (input.currentTurnId ?? null)) {
-    return input.currentTurnIsTerminal === true;
+  const currentSession = input.currentSession ?? null;
+  const latestTurn = input.latestTurn ?? null;
+
+  if (latestTurn !== null) {
+    if (activeTurnId === latestTurn.turnId) return isTerminalProjectedTurn(latestTurn);
+    if (input.session.updatedAt >= (latestTurn.startedAt ?? latestTurn.requestedAt)) return false;
+    // An older instant than the projected turn only proves staleness when one runtime
+    // produced both; a handoff or a replacement runtime has its own clock.
+    return currentSession === null || sameRuntimeOwner(input.session, currentSession);
   }
-  const currentTurnInstant = input.currentTurnInstant ?? null;
-  return currentTurnInstant !== null && input.session.updatedAt < currentTurnInstant;
+
+  // No projected turn to compare: the session row's own active turn is the only evidence.
+  const currentTurnId = currentSession?.activeTurnId ?? null;
+  if (currentSession === null || currentTurnId === null) return false;
+  if (activeTurnId === currentTurnId) return false;
+  return (
+    sameRuntimeOwner(input.session, currentSession) &&
+    input.session.updatedAt < currentSession.updatedAt
+  );
 }
 
 function settledStateForSession(
