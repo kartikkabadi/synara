@@ -443,7 +443,7 @@ export function useChatQueuedTurns({
       return;
     }
     if (
-      transition.gate.sawInterruptGap !== queuedSteerGate.sawInterruptGap ||
+      transition.gate.state !== queuedSteerGate.state ||
       transition.gate.gapStartedAt !== queuedSteerGate.gapStartedAt ||
       transition.gate.armedActiveTurnId !== queuedSteerGate.armedActiveTurnId
     ) {

@@ -97,7 +97,7 @@ describe("shouldHoldQueuedComposerAutoDispatch", () => {
       shouldHoldQueuedComposerAutoDispatch({
         ...idleRelease,
         queuedSteerGate: {
-          sawInterruptGap: true,
+          state: "holding",
           gapStartedAt: 1_000,
           armedActiveTurnId: "turn-original",
         },

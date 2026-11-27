@@ -11,6 +11,7 @@ import type { QueuedComposerTurn } from "../composerDraftStore";
 import {
   createLocalDispatchSnapshot,
   LOCAL_DISPATCH_TURN_TAKEOVER_TIMEOUT_MS,
+  type QueuedSteerGate,
 } from "../components/ChatView.logic";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { resetComposerDraftStore } from "../composerDraftStoreTestFixtures";
@@ -176,7 +177,7 @@ describe("shouldAutoDispatchQueuedComposerTurn", () => {
       shouldAutoDispatchQueuedComposerTurn({
         ...OPEN_GATES,
         steerGate: {
-          sawInterruptGap: false,
+          state: "armed",
           gapStartedAt: null,
           armedActiveTurnId: "turn-original",
         },
@@ -1045,8 +1046,8 @@ describe("queued composer drain watcher", () => {
         session: makeSession("ready"),
       }),
     );
-    const armedGate = {
-      sawInterruptGap: false,
+    const armedGate: QueuedSteerGate = {
+      state: "armed",
       gapStartedAt: null,
       armedActiveTurnId: "turn-original",
     };

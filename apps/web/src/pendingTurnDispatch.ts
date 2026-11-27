@@ -7,6 +7,12 @@
 
 import type { ThreadId } from "@synara/contracts";
 
+import {
+  assertPendingTurnDispatchTransition,
+  pendingTurnDispatchStateOf,
+  type PendingTurnDispatchState,
+} from "./lib/queuedTurnGateMachine";
+
 // The catch-up watchdog otherwise re-syncs only threads the store already
 // believes are busy. A lost `thread.session-set(running)` event corrupts
 // exactly that belief, so the watchdog needs a signal that does not come from
@@ -28,22 +34,34 @@ const pendingDispatchArmedAtByThreadId = new Map<ThreadId, number>();
 // watchdog ever observes a busy state (nothing else clears that marker).
 export const PENDING_TURN_DISPATCH_MAX_AGE_MS = 30_000;
 
+export function pendingTurnDispatchState(
+  threadId: ThreadId,
+  now = Date.now(),
+): PendingTurnDispatchState {
+  return pendingTurnDispatchStateOf({
+    armedAt: pendingDispatchArmedAtByThreadId.get(threadId),
+    now,
+    maxAgeMs: PENDING_TURN_DISPATCH_MAX_AGE_MS,
+  });
+}
+
 export function markPendingTurnDispatch(threadId: ThreadId): void {
+  assertPendingTurnDispatchTransition(pendingTurnDispatchState(threadId), "armed");
   pendingDispatchArmedAtByThreadId.set(threadId, Date.now());
 }
 
 export function clearPendingTurnDispatch(threadId: ThreadId): void {
-  pendingDispatchArmedAtByThreadId.delete(threadId);
+  const state = pendingTurnDispatchState(threadId);
+  if (pendingDispatchArmedAtByThreadId.delete(threadId)) {
+    assertPendingTurnDispatchTransition(state, "cleared");
+  }
 }
 
 export function hasPendingTurnDispatch(threadId: ThreadId): boolean {
-  const armedAt = pendingDispatchArmedAtByThreadId.get(threadId);
-  if (armedAt === undefined) {
-    return false;
-  }
-  if (Date.now() - armedAt > PENDING_TURN_DISPATCH_MAX_AGE_MS) {
+  const state = pendingTurnDispatchState(threadId);
+  if (state === "expired") {
     pendingDispatchArmedAtByThreadId.delete(threadId);
     return false;
   }
-  return true;
+  return state === "armed";
 }

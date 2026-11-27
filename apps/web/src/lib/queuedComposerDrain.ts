@@ -590,7 +590,7 @@ function advanceSteerGates(): number | null {
     }
     const nextGate = transition.gate;
     if (
-      nextGate.sawInterruptGap !== gate.sawInterruptGap ||
+      nextGate.state !== gate.state ||
       nextGate.gapStartedAt !== gate.gapStartedAt ||
       nextGate.armedActiveTurnId !== gate.armedActiveTurnId
     ) {

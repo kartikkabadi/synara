@@ -66,6 +66,7 @@ import {
   threadSettingsDispatchFields,
   turnNeedsProviderHandoff,
   turnStartDispatchFields,
+  type QueuedSteerGate,
   type TurnDispatchSettings,
 } from "../ChatView.logic";
 import type { ChatTurnSubmissionInput } from "./chatSendTypes";
@@ -715,8 +716,8 @@ export function useChatTurnExecution({
             activeThread?.session?.supportsNativeTurnSteering,
           )
         ) {
-          const nextSteerGate = {
-            sawInterruptGap: false,
+          const nextSteerGate: QueuedSteerGate = {
+            state: "armed",
             gapStartedAt: null,
             armedActiveTurnId: activeThread?.session?.activeTurnId ?? null,
           };

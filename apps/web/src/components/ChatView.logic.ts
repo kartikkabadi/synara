@@ -52,6 +52,7 @@ import {
   type TerminalContextDraft,
 } from "../lib/terminalContext";
 import { filterPastedTextsWithText, type PastedTextDraft } from "../lib/composerPastedText";
+import { assertQueuedSteerGateTransition } from "../lib/queuedTurnGateMachine";
 import {
   normalizePullRequestContexts,
   type PullRequestContextDraft,
@@ -1661,8 +1662,12 @@ export function hasLiveTurnTakenOver(input: {
  * auto-dispatch through that gap.
  */
 export interface QueuedSteerGate {
-  /** The abort gap has been observed (phase left "running" after the steer). */
-  sawInterruptGap: boolean;
+  /**
+   * `armed` while the original turn is still running, `holding` once the
+   * interrupt gap is observed. The other two machine outcomes (`cleared`,
+   * `expired`) drop the gate instead of storing it.
+   */
+  state: "armed" | "holding";
   /** Epoch ms when the gap started; null while the original turn still runs. */
   gapStartedAt: number | null;
   /** Active turn id at steer time; a different live id means the steered turn started. */
@@ -1673,7 +1678,7 @@ export interface QueuedSteerGate {
 export const QUEUED_STEER_GATE_TIMEOUT_MS = 15_000;
 
 export type QueuedSteerGateTransition =
-  | { kind: "clear" }
+  | { kind: "clear"; state: "cleared" | "expired" }
   | { kind: "hold"; gate: QueuedSteerGate; expiresInMs: number | null };
 
 export function resolveQueuedSteerGateTransition(input: {
@@ -1683,14 +1688,22 @@ export function resolveQueuedSteerGateTransition(input: {
   activeTurnId: string | null;
   now: number;
 }): QueuedSteerGateTransition {
+  const clear = (state: "cleared" | "expired"): QueuedSteerGateTransition => {
+    assertQueuedSteerGateTransition(input.gate.state, state);
+    return { kind: "clear", state };
+  };
+  const hold = (next: QueuedSteerGate, expiresInMs: number | null): QueuedSteerGateTransition => {
+    assertQueuedSteerGateTransition(input.gate.state, next.state);
+    return { kind: "hold", gate: next, expiresInMs };
+  };
   if (input.phase === "disconnected" || input.sessionErrored) {
     // The steer will not produce a follow-up turn; release the queue.
-    return { kind: "clear" };
+    return clear("cleared");
   }
   if (input.phase === "running") {
-    if (input.gate.sawInterruptGap) {
+    if (input.gate.state === "holding") {
       // The steered turn is live; normal live-turn guards take over from here.
-      return { kind: "clear" };
+      return clear("cleared");
     }
     // A fast interrupt→steered-turn handoff may never render an idle gap: the
     // active turn id flipping while still "running" is the same signal.
@@ -1699,35 +1712,33 @@ export function resolveQueuedSteerGateTransition(input: {
       input.activeTurnId !== null &&
       input.activeTurnId !== input.gate.armedActiveTurnId
     ) {
-      return { kind: "clear" };
+      return clear("cleared");
     }
     // Original turn still running (interrupt not processed yet): keep holding.
-    return {
-      kind: "hold",
-      gate: {
-        sawInterruptGap: false,
+    return hold(
+      {
+        state: "armed",
         gapStartedAt: null,
         armedActiveTurnId: input.gate.armedActiveTurnId ?? input.activeTurnId,
       },
-      expiresInMs: null,
-    };
+      null,
+    );
   }
   const gapStartedAt = input.gate.gapStartedAt ?? input.now;
   const expiresInMs = QUEUED_STEER_GATE_TIMEOUT_MS - (input.now - gapStartedAt);
   if (expiresInMs <= 0) {
     // The steered turn never started (lost interrupt, provider failure that
     // didn't surface as a session error). Fail open so the queue can't stall.
-    return { kind: "clear" };
+    return clear("expired");
   }
-  return {
-    kind: "hold",
-    gate: {
-      sawInterruptGap: true,
+  return hold(
+    {
+      state: "holding",
       gapStartedAt,
       armedActiveTurnId: input.gate.armedActiveTurnId,
     },
     expiresInMs,
-  };
+  );
 }
 
 export function shouldHoldQueuedComposerAutoDispatch(input: {

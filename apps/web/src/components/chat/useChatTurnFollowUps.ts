@@ -341,8 +341,8 @@ export function useChatTurnFollowUps({
           activeThread?.session?.supportsNativeTurnSteering,
         )
       ) {
-        const nextSteerGate = {
-          sawInterruptGap: false,
+        const nextSteerGate: QueuedSteerGate = {
+          state: "armed",
           gapStartedAt: null,
           armedActiveTurnId: activeThread?.session?.activeTurnId ?? null,
         };

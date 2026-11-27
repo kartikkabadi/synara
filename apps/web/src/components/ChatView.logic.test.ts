@@ -71,6 +71,7 @@ import {
   resolveEnvironmentPanelPreferenceUpdate,
   resolveGitRepoUiState,
   resolveQueuedSteerGateTransition,
+  type QueuedSteerGate,
   resolveRuntimeModeAfterApprovalDecision,
   resolveSettledThreadBranchMismatch,
   resolveThreadDetailHydration,
@@ -2694,8 +2695,8 @@ describe("persistModelSelectionBeforeRuntimeMode", () => {
 });
 
 describe("resolveQueuedSteerGateTransition", () => {
-  const armedGate = {
-    sawInterruptGap: false,
+  const armedGate: QueuedSteerGate = {
+    state: "armed",
     gapStartedAt: null,
     armedActiveTurnId: "turn-original",
   };
@@ -2718,7 +2719,7 @@ describe("resolveQueuedSteerGateTransition", () => {
 
   it("adopts the live turn id when the gate was armed before the projection caught up", () => {
     const transition = resolveQueuedSteerGateTransition({
-      gate: { sawInterruptGap: false, gapStartedAt: null, armedActiveTurnId: null },
+      gate: { state: "armed", gapStartedAt: null, armedActiveTurnId: null },
       phase: "running",
       sessionErrored: false,
       activeTurnId: "turn-original",
@@ -2739,7 +2740,7 @@ describe("resolveQueuedSteerGateTransition", () => {
       activeTurnId: "turn-steered",
       now,
     });
-    expect(transition).toEqual({ kind: "clear" });
+    expect(transition).toEqual({ kind: "clear", state: "cleared" });
   });
 
   it("starts the gap timer when the interrupt lands and the phase leaves running", () => {
@@ -2752,14 +2753,14 @@ describe("resolveQueuedSteerGateTransition", () => {
     });
     expect(transition).toEqual({
       kind: "hold",
-      gate: { ...armedGate, sawInterruptGap: true, gapStartedAt: now },
+      gate: { ...armedGate, state: "holding", gapStartedAt: now },
       expiresInMs: QUEUED_STEER_GATE_TIMEOUT_MS,
     });
   });
 
   it("keeps counting down from the original gap start on re-evaluation", () => {
     const transition = resolveQueuedSteerGateTransition({
-      gate: { ...armedGate, sawInterruptGap: true, gapStartedAt: now },
+      gate: { ...armedGate, state: "holding", gapStartedAt: now },
       phase: "ready",
       sessionErrored: false,
       activeTurnId: null,
@@ -2767,31 +2768,31 @@ describe("resolveQueuedSteerGateTransition", () => {
     });
     expect(transition).toEqual({
       kind: "hold",
-      gate: { ...armedGate, sawInterruptGap: true, gapStartedAt: now },
+      gate: { ...armedGate, state: "holding", gapStartedAt: now },
       expiresInMs: QUEUED_STEER_GATE_TIMEOUT_MS - 5_000,
     });
   });
 
   it("clears once the steered turn starts running after the gap", () => {
     const transition = resolveQueuedSteerGateTransition({
-      gate: { ...armedGate, sawInterruptGap: true, gapStartedAt: now },
+      gate: { ...armedGate, state: "holding", gapStartedAt: now },
       phase: "running",
       sessionErrored: false,
       activeTurnId: "turn-steered",
       now: now + 1_000,
     });
-    expect(transition).toEqual({ kind: "clear" });
+    expect(transition).toEqual({ kind: "clear", state: "cleared" });
   });
 
   it("fails open when the steered turn never starts within the timeout", () => {
     const transition = resolveQueuedSteerGateTransition({
-      gate: { ...armedGate, sawInterruptGap: true, gapStartedAt: now },
+      gate: { ...armedGate, state: "holding", gapStartedAt: now },
       phase: "ready",
       sessionErrored: false,
       activeTurnId: null,
       now: now + QUEUED_STEER_GATE_TIMEOUT_MS,
     });
-    expect(transition).toEqual({ kind: "clear" });
+    expect(transition).toEqual({ kind: "clear", state: "expired" });
   });
 
   it("clears on session error or disconnect so the queue cannot stall", () => {
@@ -2803,16 +2804,16 @@ describe("resolveQueuedSteerGateTransition", () => {
         activeTurnId: null,
         now,
       }),
-    ).toEqual({ kind: "clear" });
+    ).toEqual({ kind: "clear", state: "cleared" });
     expect(
       resolveQueuedSteerGateTransition({
-        gate: { ...armedGate, sawInterruptGap: true, gapStartedAt: now },
+        gate: { ...armedGate, state: "holding", gapStartedAt: now },
         phase: "disconnected",
         sessionErrored: false,
         activeTurnId: null,
         now,
       }),
-    ).toEqual({ kind: "clear" });
+    ).toEqual({ kind: "clear", state: "cleared" });
   });
 });
 
