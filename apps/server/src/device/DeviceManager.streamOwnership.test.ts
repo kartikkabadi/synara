@@ -61,6 +61,29 @@ describe("a viewerless attach", () => {
   });
 });
 
+describe("repeat detach", () => {
+  it("returns the detached snapshot for a second close and an archive", async () => {
+    const { backend, manager } = makeManager();
+    backend.bootExternally(DEVICE_A);
+    await manager.attach(THREAD_A, DEVICE_A);
+    manager.subscribeFrames(DEVICE_A, viewer());
+    await until(() => backend.hasStream(DEVICE_A), "device A streaming");
+
+    await expect(manager.detach(THREAD_A)).resolves.toMatchObject({
+      attachedDeviceUdid: null,
+    });
+    // A second close of the same thread is the same detached state, not an
+    // illegal detached -> detached edge.
+    await expect(manager.detach(THREAD_A)).resolves.toMatchObject({
+      attachedDeviceUdid: null,
+    });
+    expect(manager.deviceAttachmentState(THREAD_A)).toBe("detached");
+
+    // Archiving a thread that is already detached takes the same path.
+    await expect(manager.handleThreadRemoved(THREAD_A)).resolves.toBeUndefined();
+  });
+});
+
 describe("concurrent stream demand", () => {
   it("treats a repeat demand for the same device as one start", async () => {
     const { backend, manager } = makeManager();

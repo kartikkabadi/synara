@@ -730,7 +730,10 @@ export class DeviceManager {
     const attachment = this.threadState(threadId);
     const udid = attachment.attachedDeviceUdid;
     attachment.attachedDeviceUdid = null;
-    attachment.attachLedger.transition("detached");
+    // A repeat close (or an archive of an already detached thread) is the
+    // same resting state, not a new edge.
+    if (attachment.attachLedger.state !== "detached")
+      attachment.attachLedger.transition("detached");
     // Abandons any attach still retrying in the background, so it cannot
     // resurrect a phase or an error on a thread that is no longer watching.
     attachment.attachToken += 1;
