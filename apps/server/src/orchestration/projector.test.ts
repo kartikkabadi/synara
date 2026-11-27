@@ -4,11 +4,17 @@ import {
   ProjectId,
   SpaceId,
   ThreadId,
+  type OrchestrationCommand,
   type OrchestrationEvent,
 } from "@synara/contracts";
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 
+import {
+  resolveCheckpointRevertState,
+  threadHasCheckpointRevertInProgress,
+} from "./checkpointRevertLifecycle.ts";
+import { decideOrchestrationCommand } from "./decider.ts";
 import { createEmptyReadModel, projectEvent } from "./projector.ts";
 
 function makeEvent(input: {
@@ -1977,5 +1983,144 @@ describe("orchestration projector", () => {
     );
     expect(restarted.threads[0]?.session?.status).toBe("starting");
     expect(restarted.threads[0]?.session?.updatedAt).toBe(restartedAt);
+  });
+});
+
+describe("checkpoint revert guard retention", () => {
+  const createdAt = "2026-08-01T10:00:00.000Z";
+  const threadId = "thread-revert-window";
+
+  const makeActivityEvent = (
+    sequence: number,
+    kind: string,
+    activityId: string,
+    at: string,
+    payload: Record<string, unknown> = {},
+  ) =>
+    makeEvent({
+      sequence,
+      type: "thread.activity-appended",
+      aggregateKind: "thread",
+      aggregateId: threadId,
+      occurredAt: at,
+      commandId: `cmd-activity-${sequence}`,
+      payload: {
+        threadId,
+        activity: {
+          id: activityId,
+          tone: kind.endsWith(".failed") ? "error" : "info",
+          kind,
+          summary: `activity ${sequence}`,
+          payload,
+          turnId: null,
+          createdAt: at,
+        },
+      },
+    });
+
+  it("keeps the in-flight revert start when later activities overflow the window", async () => {
+    const created = await Effect.runPromise(
+      projectEvent(
+        createEmptyReadModel(createdAt),
+        makeEvent({
+          sequence: 1,
+          type: "thread.created",
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: createdAt,
+          commandId: "cmd-create-revert-window",
+          payload: {
+            threadId,
+            projectId: "project-1",
+            title: "Revert window",
+            modelSelection: { provider: "codex", model: "gpt-5-codex" },
+            runtimeMode: "full-access",
+            branch: null,
+            worktreePath: null,
+            createdAt,
+            updatedAt: createdAt,
+          },
+        }),
+      ),
+    );
+
+    const started = await Effect.runPromise(
+      projectEvent(
+        created,
+        makeActivityEvent(2, "checkpoint.revert.started", "activity-revert-start", createdAt, {
+          turnCount: 3,
+          scope: "thread",
+        }),
+      ),
+    );
+
+    // A revert queued behind the workspace lease outlives the activity window: 600
+    // interleaved activities must not evict the start that blocks Delete and a second Undo.
+    const flooded = await Array.from({ length: 600 }, (_, index) =>
+      makeActivityEvent(
+        3 + index,
+        "provider.tool.completed",
+        `activity-filler-${index}`,
+        `2026-08-01T10:01:${String(index % 60).padStart(2, "0")}.000Z`,
+      ),
+    ).reduce<Promise<ReturnType<typeof createEmptyReadModel>>>(
+      (statePromise, event) =>
+        statePromise.then((state) => Effect.runPromise(projectEvent(state, event))),
+      Promise.resolve(started),
+    );
+
+    const thread = flooded.threads[0]!;
+    expect(thread.activities).toHaveLength(500);
+    expect(thread.activities.some((activity) => activity.kind === "checkpoint.revert.started")).toBe(
+      true,
+    );
+    expect(resolveCheckpointRevertState(thread.activities)).toBe("started");
+    expect(threadHasCheckpointRevertInProgress(thread)).toBe(true);
+
+    // The guard, not just the activity row: Delete and a second Undo still refuse.
+    await expect(
+      Effect.runPromise(
+        decideOrchestrationCommand({
+          readModel: flooded,
+          command: {
+            type: "thread.delete",
+            commandId: CommandId.makeUnsafe("cmd-delete-during-revert"),
+            threadId: ThreadId.makeUnsafe(threadId),
+          } as OrchestrationCommand,
+        }),
+      ),
+    ).rejects.toThrow(/checkpoint revert in progress/);
+    await expect(
+      Effect.runPromise(
+        decideOrchestrationCommand({
+          readModel: flooded,
+          command: {
+            type: "thread.checkpoint.revert",
+            commandId: CommandId.makeUnsafe("cmd-undo-during-revert"),
+            threadId: ThreadId.makeUnsafe(threadId),
+            turnCount: 2,
+            createdAt,
+          } as OrchestrationCommand,
+        }),
+      ),
+    ).rejects.toThrow(/checkpoint revert in progress/);
+
+    // The matching outcome releases the guard even though it arrives after the flood.
+    const succeeded = await Effect.runPromise(
+      projectEvent(
+        flooded,
+        makeActivityEvent(
+          700,
+          "checkpoint.revert.succeeded",
+          "activity-revert-succeeded",
+          "2026-08-01T10:05:00.000Z",
+          { turnCount: 3 },
+        ),
+      ),
+    );
+    const settled = succeeded.threads[0]!;
+    expect(resolveCheckpointRevertState(settled.activities)).toBe("succeeded");
+    expect(threadHasCheckpointRevertInProgress(settled)).toBe(false);
+    expect(settled.activities).toHaveLength(500);
   });
 });

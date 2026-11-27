@@ -35,6 +35,15 @@ export const CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND = "checkpoint.revert.failed"
 export const CHECKPOINT_REVERT_STATES = ["idle", "started", "succeeded", "failed"] as const;
 export type CheckpointRevertState = (typeof CHECKPOINT_REVERT_STATES)[number];
 
+/** True for the three activity kinds this machine reads, and only those. */
+export function isCheckpointRevertLifecycleActivityKind(kind: string): boolean {
+  return (
+    kind === CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND ||
+    kind === CHECKPOINT_REVERT_SUCCEEDED_ACTIVITY_KIND ||
+    kind === CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND
+  );
+}
+
 export const CHECKPOINT_REVERT_EVENTS = ["start", "succeed", "fail"] as const;
 export type CheckpointRevertEvent = (typeof CHECKPOINT_REVERT_EVENTS)[number];
 

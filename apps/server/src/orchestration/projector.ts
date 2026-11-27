@@ -56,6 +56,7 @@ import { resolveStableMessageTurnId } from "./messageTurnId.ts";
 import { deriveTurnStopActivity } from "@synara/shared/turnStopActivity";
 import { resolveLatestTurnSessionDecision } from "@synara/shared/latestTurnProjection";
 import { canTransitionThreadSessionStatus } from "@synara/shared/threadLifecycle";
+import { isCheckpointRevertLifecycleActivityKind } from "./checkpointRevertLifecycle.ts";
 import { maxIso, toLatestTurnState } from "./turnLifecycle.ts";
 import {
   canAdoptFirstTurnProvider,
@@ -312,6 +313,26 @@ function compareThreadActivities(
   return left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id);
 }
 
+/**
+ * The activity window is history, but revert lifecycle rows are guards: if the unresolved
+ * `started` row falls out of the window, Delete, rollback and a second Undo pass while the
+ * first revert still owns the workspace. Keep the newest lifecycle row inside the window at
+ * its ordered position, so the guard survives any number of interleaved activities.
+ */
+function trimThreadActivities(
+  activities: ReadonlyArray<OrchestrationThread["activities"][number]>,
+): ReadonlyArray<OrchestrationThread["activities"][number]> {
+  if (activities.length <= MAX_THREAD_ACTIVITIES) return activities;
+  const latestLifecycle = activities.findLast((entry) =>
+    isCheckpointRevertLifecycleActivityKind(entry.kind),
+  );
+  const tail = activities.slice(-MAX_THREAD_ACTIVITIES);
+  if (latestLifecycle === undefined || tail.includes(latestLifecycle)) return tail;
+  return [...activities.slice(-(MAX_THREAD_ACTIVITIES - 1)), latestLifecycle].toSorted(
+    compareThreadActivities,
+  );
+}
+
 function upsertThreadActivity(
   activities: ReadonlyArray<OrchestrationThread["activities"][number]>,
   activity: OrchestrationThread["activities"][number],
@@ -320,7 +341,7 @@ function upsertThreadActivity(
   if (existingIndex >= 0 && compareThreadActivities(activities[existingIndex]!, activity) === 0) {
     const next = [...activities];
     next[existingIndex] = activity;
-    return next.slice(-MAX_THREAD_ACTIVITIES);
+    return trimThreadActivities(next);
   }
 
   const withoutExisting =
@@ -329,7 +350,7 @@ function upsertThreadActivity(
       : [...activities.slice(0, existingIndex), ...activities.slice(existingIndex + 1)];
   const last = withoutExisting.at(-1);
   if (!last || compareThreadActivities(last, activity) <= 0) {
-    return [...withoutExisting, activity].slice(-MAX_THREAD_ACTIVITIES);
+    return trimThreadActivities([...withoutExisting, activity]);
   }
 
   let low = 0;
@@ -342,9 +363,11 @@ function upsertThreadActivity(
       high = middle;
     }
   }
-  return [...withoutExisting.slice(0, low), activity, ...withoutExisting.slice(low)].slice(
-    -MAX_THREAD_ACTIVITIES,
-  );
+  return trimThreadActivities([
+    ...withoutExisting.slice(0, low),
+    activity,
+    ...withoutExisting.slice(low),
+  ]);
 }
 
 export function createEmptyReadModel(nowIso: string): OrchestrationReadModel {
