@@ -2814,6 +2814,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     context: CodexSessionContext,
     pendingRequest: PendingApprovalRequest,
     decision: ProviderApprovalDecision,
+    options?: { readonly write?: boolean },
   ): Promise<void> {
     const requestedPermissions = pendingRequest.requestedPermissions ?? {};
     const grantedPermissions = {
@@ -2844,10 +2845,14 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
               scope: decision === "acceptForSession" ? ("session" as const) : ("turn" as const),
             }
           : { decision };
-    await this.writeMessage(context, {
-      id: pendingRequest.jsonRpcId,
-      result,
-    });
+    // An exited child can no longer read an answer, so the abnormal-exit path
+    // settles locally: the resolution event is what closes the UI card.
+    if (options?.write !== false) {
+      await this.writeMessage(context, {
+        id: pendingRequest.jsonRpcId,
+        result,
+      });
+    }
 
     this.emitEvent({
       id: EventId.makeUnsafe(randomUUID()),
@@ -2937,16 +2942,19 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     context: CodexSessionContext,
     pendingRequest: PendingUserInputRequest,
     answers: ProviderUserInputAnswers,
+    options?: { readonly write?: boolean },
   ): Promise<void> {
     const codexAnswers = toCodexUserInputAnswers(answers);
     // The pending entry survives a failed write so the request stays answerable;
     // dropping it first would strand codex on an id nobody can respond to.
-    await this.writeMessage(context, {
-      id: pendingRequest.jsonRpcId,
-      result: {
-        answers: codexAnswers,
-      },
-    });
+    if (options?.write !== false) {
+      await this.writeMessage(context, {
+        id: pendingRequest.jsonRpcId,
+        result: {
+          answers: codexAnswers,
+        },
+      });
+    }
     context.pendingUserInputs.delete(pendingRequest.requestId);
 
     this.emitEvent({
@@ -2989,6 +2997,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     context: CodexSessionContext,
     reason: string,
     owner?: { readonly providerThreadId: string; readonly turnId?: TurnId },
+    options?: { readonly write?: boolean },
   ): Promise<void> {
     const belongs = (pending: PendingApprovalRequest | PendingUserInputRequest) =>
       !owner ||
@@ -3009,7 +3018,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
 
     for (const pendingRequest of pendingApprovals) {
       try {
-        await this.resolveApprovalRequest(context, pendingRequest, "cancel");
+        await this.resolveApprovalRequest(context, pendingRequest, "cancel", options);
       } catch (error) {
         log.warn("failed to settle pending codex approval request", {
           threadId: context.session.threadId,
@@ -3023,7 +3032,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
 
     for (const pendingRequest of pendingUserInputs) {
       try {
-        await this.resolveUserInputRequest(context, pendingRequest, {});
+        await this.resolveUserInputRequest(context, pendingRequest, {}, options);
       } catch (error) {
         log.warn("failed to settle pending codex user-input request", {
           threadId: context.session.threadId,
@@ -4269,8 +4278,11 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       context.stdinWriter.close(exitError);
       this.requestRegistry(context).processExited(exitError);
       // The child is gone, so the responses cannot land; settling still clears
-      // the maps and emits the resolutions that close the pending UI cards.
-      void this.settlePendingHumanRequests(context, "session exited");
+      // the maps and emits the resolutions that close the pending UI cards
+      // without writing an answer into the closed stdin pipe.
+      void this.settlePendingHumanRequests(context, "session exited", undefined, {
+        write: false,
+      });
       this.updateSession(context, {
         status: "closed",
         activeTurnId: undefined,

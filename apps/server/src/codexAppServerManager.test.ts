@@ -7119,3 +7119,85 @@ describe("collab child routing after the parent turn ends", () => {
     expect(harness.context.collabReceiverParents.has("child_provider_0")).toBe(false);
   });
 });
+
+it("resolves parked Codex approvals locally when the child exits", async () => {
+  const manager = new CodexAppServerManager();
+  const threadId = asThreadId("thread_exit_pending_approval");
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    pid: 90_001,
+    exitCode: null,
+    signalCode: null,
+    killed: false,
+  }) as unknown as ChildProcessWithoutNullStreams;
+  const context = {
+    lifecycleGeneration: "generation-exit-pending",
+    session: {
+      provider: "codex",
+      status: "ready",
+      threadId,
+      runtimeMode: "approval-required",
+      model: "gpt-5.3-codex",
+      activeTurnId: undefined,
+      resumeCursor: { threadId: "provider-thread" },
+      createdAt: "2026-11-27T00:00:00.000Z",
+      updatedAt: "2026-11-27T00:00:00.000Z",
+    },
+    account: { type: "unknown", planType: null, sparkEnabled: true },
+    child,
+    stdinWriter: new CodexJsonlWriter(child.stdin),
+    stdoutFramer: new CodexJsonlFramer(),
+    pending: new Map(),
+    pendingApprovals: new Map([
+      [
+        ApprovalRequestId.makeUnsafe("req-exit-approval"),
+        {
+          requestId: ApprovalRequestId.makeUnsafe("req-exit-approval"),
+          jsonRpcId: 42,
+          method: "item/commandExecution/requestApproval",
+          requestKind: "command",
+          threadId,
+        },
+      ],
+    ]),
+    pendingUserInputs: new Map(),
+    sessionApprovalOverride: undefined,
+    collabReceiverTurns: new Map(),
+    collabReceiverParents: new Map(),
+    reviewTurnIds: new Set(),
+    stopping: false,
+    teardownFailed: false,
+  } as never;
+  const events: Array<{ method?: string; payload?: unknown }> = [];
+  const internals = manager as unknown as {
+    sessions: Map<ThreadId, unknown>;
+    emitEvent: (event: { method?: string; payload?: unknown }) => void;
+    updateSession: (context: unknown, update: unknown) => void;
+    emitLifecycleEvent: (context: unknown, kind: string, message: string) => void;
+    stopFailedContext: (context: unknown) => void;
+    attachProcessListeners: (context: unknown) => void;
+  };
+  internals.sessions.set(threadId, context);
+  vi.spyOn(internals, "emitEvent").mockImplementation((event) => {
+    events.push(event);
+  });
+  vi.spyOn(internals, "updateSession").mockImplementation(() => {});
+  vi.spyOn(internals, "emitLifecycleEvent").mockImplementation(() => {});
+  vi.spyOn(internals, "stopFailedContext").mockImplementation(() => {});
+
+  internals.attachProcessListeners(context);
+  child.emit("exit", 1, null);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  expect(events).toContainEqual(
+    expect.objectContaining({
+      method: "item/requestApproval/decision",
+      payload: expect.objectContaining({ decision: "cancel" }),
+    }),
+  );
+  expect(
+    (context as unknown as { pendingApprovals: Map<string, unknown> }).pendingApprovals.size,
+  ).toBe(0);
+});
