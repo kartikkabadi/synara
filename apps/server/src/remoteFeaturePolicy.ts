@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { resolveConfiguredAccountUrl } from "@synara/shared/account";
-import { desktopFlavorFromBundleId } from "@synara/shared/betaFeatures";
+import { HOST_SECRETS_SYNC_ENABLED, desktopFlavorFromBundleId } from "@synara/shared/betaFeatures";
 
 export const REMOTE_IMPORT_SUSPENSION_FILE = "remote-suspended-after-import.json";
 
@@ -62,8 +62,22 @@ export function requireAccountProfileSync(): void {
   if (reason) throw new Error(reason);
 }
 
+/**
+ * Host Secrets sync is a deliberate staged rollout, not a finished feature that
+ * is merely hidden.
+ *
+ * The server (`hostSecrets/*`, `wsHostsRpc` sync-key confirmation) and the
+ * account API (`identity/hostSecretStore`) implement the rotation and the
+ * Sync-Key pairing, but no client drives them yet: the web and desktop apps do
+ * not render or call sync-key confirmation. Turning this on would expose a
+ * rotation path nobody can complete.
+ *
+ * The single flip point is `HOST_SECRETS_SYNC_ENABLED` in
+ * `@synara/shared/betaFeatures`. Flip it when a shipped client drives Sync-Key
+ * pairing and rotation; nothing else in this file gates the feature.
+ */
 export function hostSecretsSyncUnavailableReason(): string | undefined {
-  return "Host secrets sync is unavailable in this build.";
+  return HOST_SECRETS_SYNC_ENABLED ? undefined : "Host secrets sync is unavailable in this build.";
 }
 
 export function hostSecretsSyncEnabled(): boolean {

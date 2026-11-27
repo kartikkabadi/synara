@@ -4,11 +4,15 @@ import {
   SYNARA_PRODUCTION_BUNDLE_ID,
   SYNARA_REMOTE_BUNDLE_ID,
 } from "@synara/shared/desktopIdentity";
+import { HOST_SECRETS_SYNC_ENABLED } from "@synara/shared/betaFeatures";
 import {
   accountLiveActivityEnabled,
   accountProfileSyncUnavailableReason,
+  hostSecretsSyncEnabled,
+  hostSecretsSyncUnavailableReason,
   remoteConnectionsUnavailableReason,
   requireAccountProfileSync,
+  requireHostSecretsSync,
 } from "./remoteFeaturePolicy";
 
 afterEach(() => vi.unstubAllEnvs());
@@ -81,5 +85,33 @@ describe("account profile activation", () => {
     vi.stubEnv("SYNARA_DESKTOP_BUNDLE_ID", SYNARA_PRODUCTION_BUNDLE_ID);
     vi.stubEnv("SYNARA_ACCOUNT_PROFILE_SYNC", "1");
     expect(requireAccountProfileSync).not.toThrow();
+  });
+});
+
+describe("Host Secrets sync rollout gate", () => {
+  it("keeps the staged rollout off and names one flip point", () => {
+    // Staged rollout: the server and account API implement rotation and
+    // Sync-Key pairing, but no shipped client drives them yet.
+    expect(HOST_SECRETS_SYNC_ENABLED).toBe(false);
+    expect(hostSecretsSyncEnabled()).toBe(false);
+    expect(hostSecretsSyncUnavailableReason()).toBe("Host secrets sync is unavailable in this build.");
+    expect(requireHostSecretsSync).toThrow("Host secrets sync is unavailable in this build.");
+  });
+
+  it("opens only through the shared flip point", async () => {
+    vi.resetModules();
+    vi.doMock("@synara/shared/betaFeatures", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("@synara/shared/betaFeatures")>();
+      return { ...actual, HOST_SECRETS_SYNC_ENABLED: true };
+    });
+    try {
+      const policy = await import("./remoteFeaturePolicy");
+      expect(policy.hostSecretsSyncEnabled()).toBe(true);
+      expect(policy.hostSecretsSyncUnavailableReason()).toBeUndefined();
+      expect(policy.requireHostSecretsSync).not.toThrow();
+    } finally {
+      vi.doUnmock("@synara/shared/betaFeatures");
+      vi.resetModules();
+    }
   });
 });

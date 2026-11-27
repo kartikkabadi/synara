@@ -120,5 +120,12 @@ export function desktopFlavorFromProtocol(
   }
 }
 
-/** Deferred features retain their data but have no active consumers. */
+/**
+ * Deferred features retain their data but have no active consumers.
+ *
+ * Host Secrets sync is the flip point for the whole feature: the server's
+ * rotation gate (`hostSecretsSyncUnavailableReason`) and its Sync-Key RPC both
+ * read it. Enable only when a shipped client drives Sync-Key pairing and
+ * rotation.
+ */
 export const HOST_SECRETS_SYNC_ENABLED = false;
