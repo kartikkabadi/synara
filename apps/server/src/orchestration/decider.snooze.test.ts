@@ -104,6 +104,24 @@ describe("thread snooze", () => {
     expect(thread.snoozeReminderAt).toBeNull();
   });
 
+  it("records Done from a client that still shows the unsnoozed row", async () => {
+    // Another client snoozed the thread; this client's Done click arrives while the row is
+    // snoozed. The command succeeds, so the stored settlement must change too, and the
+    // snooze deadline must survive.
+    const thread = await apply(makeReadModel({ snoozedUntil: FUTURE }), metaCommand({ isSettled: true }));
+    expect(thread.settledAt).toBe(NOW);
+    expect(thread.snoozedUntil).toBe(FUTURE);
+  });
+
+  it("records the undo of Done from a client that still shows the unsnoozed row", async () => {
+    const thread = await apply(
+      makeReadModel({ snoozedUntil: FUTURE, settledAt: DUE }),
+      metaCommand({ isSettled: false }),
+    );
+    expect(thread.settledAt).toBeNull();
+    expect(thread.snoozedUntil).toBe(FUTURE);
+  });
+
   it("expires the matching due deadline and restores a Done thread", async () => {
     const thread = await apply(
       makeReadModel({ snoozedUntil: DUE, settledAt: DUE }),

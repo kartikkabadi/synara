@@ -10,9 +10,9 @@
 // STATES (unsettled | settled | snoozed | reminded)
 //
 //   unsettled ──settle──> settled ──snooze──> snoozed ──reminder-due──> reminded
-//       ^  │                 │ ^                  │  │                    │  │
-//       │  └──unsettle───────┘ └──cancel-snooze───┘  └──snooze─────────────┘  │ (reschedule)
-//       │                                          │                         │
+//       ^  │                 │ ^                  │  ^ │                    │  │
+//       │  └──unsettle───────┘ └──cancel-snooze───┘  │ └──snooze───────────┘  │ (reschedule)
+//       │                    settle/unsettle ────────┘                        │
 //       └──────────────────cancel-snooze───────────┘ / dismiss-reminder      │
 //                                                  └──────settle <───────────┘
 //
@@ -58,6 +58,10 @@ export const THREAD_SETTLEMENT_EDGES: ReadonlyArray<ThreadSettlementEdge> = [
   // Marking a reminded thread Done is a real move: the reminder is showing, so the same
   // click also dismisses it (`threadSettlementMetadataPatch` clears the reminder instant).
   { from: "reminded", event: "settle", to: "settled" },
+  // A second client can still show the unsnoozed row and send Done (or its undo) while the
+  // thread is snoozed. Both writes are real, and neither may drop the snooze deadline.
+  { from: "snoozed", event: "settle", to: "settled" },
+  { from: "snoozed", event: "unsettle", to: "unsettled" },
   // Snoozing and rescheduling work from any state, including a Done thread.
   ...(["unsettled", "settled", "snoozed", "reminded"] as const).map((from) => ({
     from,

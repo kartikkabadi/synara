@@ -23,6 +23,8 @@ const LEGAL: ReadonlyArray<readonly [ThreadSettlementState, ThreadSettlementEven
   ["settled", "unsettle"],
   ["reminded", "unsettle"],
   ["reminded", "settle"],
+  ["snoozed", "settle"],
+  ["snoozed", "unsettle"],
   ["unsettled", "snooze"],
   ["settled", "snooze"],
   ["snoozed", "snooze"],
@@ -91,6 +93,15 @@ describe("threadSettlementMetadataPatch", () => {
       settledAt: AT,
     });
     expect(threadSettlementMetadataPatch({ state: "settled", event: "unsettle", at: AT })).toEqual({
+      settledAt: null,
+    });
+  });
+
+  it("writes Done and its undo while snoozed without touching the deadline", () => {
+    expect(threadSettlementMetadataPatch({ state: "snoozed", event: "settle", at: AT })).toEqual({
+      settledAt: AT,
+    });
+    expect(threadSettlementMetadataPatch({ state: "snoozed", event: "unsettle", at: AT })).toEqual({
       settledAt: null,
     });
   });
