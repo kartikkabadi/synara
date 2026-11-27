@@ -4,13 +4,13 @@ import { describe, expect, it } from "vitest";
 import {
   CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND,
   CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND,
-  CHECKPOINT_REVERT_STARTED_TTL_MS,
   CHECKPOINT_REVERT_STATES,
   CHECKPOINT_REVERT_SUCCEEDED_ACTIVITY_KIND,
   canTransitionCheckpointRevert,
   checkpointRevertActivityKind,
   checkpointRevertStatesAfter,
   isCheckpointRevertInProgress,
+  hasUnresolvedCheckpointRevertStart,
   resolveCheckpointRevertState,
   threadHasCheckpointRevertInProgress,
   type CheckpointRevertEvent,
@@ -19,7 +19,8 @@ import {
 
 const NOW = Date.parse("2026-11-27T06:00:00.000Z");
 const RECENT = new Date(NOW - 1_000).toISOString();
-const STALE = new Date(NOW - CHECKPOINT_REVERT_STARTED_TTL_MS - 1_000).toISOString();
+// An hour behind: longer than any fixed expiry window the old guard used.
+const LONG_RUNNING = new Date(NOW - 60 * 60 * 1_000).toISOString();
 
 function activity(kind: string, createdAt: string, sequence = 1) {
   return {
@@ -78,55 +79,51 @@ describe("checkpoint revert machine", () => {
 
 describe("resolveCheckpointRevertState", () => {
   it("reads idle with no lifecycle activity", () => {
-    expect(resolveCheckpointRevertState([], NOW)).toBe("idle");
-    expect(resolveCheckpointRevertState([activity("tool.completed", RECENT, 1)], NOW)).toBe("idle");
+    expect(resolveCheckpointRevertState([])).toBe("idle");
+    expect(resolveCheckpointRevertState([activity("tool.completed", RECENT, 1)])).toBe("idle");
   });
 
   it("reads the newest lifecycle activity by sequence, then time, then id", () => {
     expect(
-      resolveCheckpointRevertState(
-        [
-          activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, RECENT, 10),
-          activity(CHECKPOINT_REVERT_SUCCEEDED_ACTIVITY_KIND, RECENT, 11),
-        ],
-        NOW,
-      ),
+      resolveCheckpointRevertState([
+        activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, RECENT, 10),
+        activity(CHECKPOINT_REVERT_SUCCEEDED_ACTIVITY_KIND, RECENT, 11),
+      ]),
     ).toBe("succeeded");
     expect(
-      resolveCheckpointRevertState(
-        [
-          activity(CHECKPOINT_REVERT_SUCCEEDED_ACTIVITY_KIND, RECENT, 10),
-          activity(CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND, RECENT, 12),
-        ],
-        NOW,
-      ),
+      resolveCheckpointRevertState([
+        activity(CHECKPOINT_REVERT_SUCCEEDED_ACTIVITY_KIND, RECENT, 10),
+        activity(CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND, RECENT, 12),
+      ]),
     ).toBe("failed");
   });
 
-  it("treats a fresh start as in progress and a stale start as abandoned", () => {
+  it("keeps a start in progress while no terminal activity follows it, at any age", () => {
     expect(
-      threadHasCheckpointRevertInProgress(
-        { activities: [activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, RECENT)] },
-        NOW,
-      ),
+      threadHasCheckpointRevertInProgress({
+        activities: [activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, RECENT)],
+      }),
     ).toBe(true);
-    // The wedge this machine fixes: no terminal activity ever arrives.
+    // Regression: a revert queued behind the thread lease can outlive any fixed window.
+    // Expiring it by wall clock would let a turn, delete or second revert run while the
+    // first restore is still writing files.
     expect(
-      threadHasCheckpointRevertInProgress(
-        { activities: [activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, STALE)] },
-        NOW,
-      ),
-    ).toBe(false);
+      threadHasCheckpointRevertInProgress({
+        activities: [activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, LONG_RUNNING)],
+      }),
+    ).toBe(true);
     expect(
-      resolveCheckpointRevertState([activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, STALE)], NOW),
-    ).toBe("failed");
+      resolveCheckpointRevertState([
+        activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, LONG_RUNNING),
+      ]),
+    ).toBe("started");
   });
 
-  it("allows a retry after an abandoned start", () => {
-    const abandoned = resolveCheckpointRevertState(
-      [activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, STALE)],
-      NOW,
-    );
-    expect(canTransitionCheckpointRevert(abandoned, "started")).toBe(true);
+  it("closes an abandoned start only when startup proves the owner is gone", () => {
+    const activities = [activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, LONG_RUNNING)];
+    expect(hasUnresolvedCheckpointRevertStart(activities)).toBe(true);
+    const closed = [...activities, activity(CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND, RECENT, 2)];
+    expect(hasUnresolvedCheckpointRevertStart(closed)).toBe(false);
+    expect(threadHasCheckpointRevertInProgress({ activities: closed })).toBe(false);
   });
 });

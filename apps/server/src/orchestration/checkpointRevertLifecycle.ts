@@ -18,21 +18,19 @@
 //   failed     the revert did not complete; retrying is the same `start` edge
 //
 // ABANDONED START
-//   `started` without a terminal activity is only credible while it is recent. A process
-//   that dies between the start and terminal activity (or a revert whose reactor is torn
-//   down) would otherwise wedge turn start indefinitely. After
-//   `CHECKPOINT_REVERT_STARTED_TTL_MS` the state reads `failed`, so the thread can move
-//   again. This is the one behavior change here: turn start no longer blocks on a start
-//   activity that will never be closed.
+//   `started` stays in progress for as long as no terminal activity follows it, at any
+//   age. A revert queued behind the thread lease can legitimately hold a lease for longer
+//   than any fixed window, and expiring by wall clock would let turn start, delete,
+//   rollback or a second revert run while the first is still restoring files. Age is only
+//   evidence when the owner is provably gone: startup reconciliation
+//   (`hasUnresolvedCheckpointRevertStart`) appends the missing terminal activity after a
+//   restart, which is the only place a dead owner is proven.
 
 import type { OrchestrationThreadActivity } from "@synara/contracts";
 
 export const CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND = "checkpoint.revert.started";
 export const CHECKPOINT_REVERT_SUCCEEDED_ACTIVITY_KIND = "checkpoint.revert.succeeded";
 export const CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND = "checkpoint.revert.failed";
-
-/** A start older than this with no terminal activity is treated as failed/abandoned. */
-export const CHECKPOINT_REVERT_STARTED_TTL_MS = 10 * 60 * 1_000;
 
 export const CHECKPOINT_REVERT_STATES = ["idle", "started", "succeeded", "failed"] as const;
 export type CheckpointRevertState = (typeof CHECKPOINT_REVERT_STATES)[number];
@@ -90,12 +88,6 @@ export function checkpointRevertActivityKind(state: CheckpointRevertState): stri
   }
 }
 
-function parseMs(value: string | null | undefined): number | null {
-  if (!value) return null;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? ms : null;
-}
-
 /**
  * The latest lifecycle activity wins, ordered by journal sequence then time then id — the
  * same total order the previous "newest activity" sort used.
@@ -125,17 +117,10 @@ export function resolveCheckpointRevertState(
   activities: ReadonlyArray<
     Pick<OrchestrationThreadActivity, "createdAt" | "id" | "kind" | "sequence">
   >,
-  nowMs: number = Date.now(),
 ): CheckpointRevertState {
   const latest = latestCheckpointRevertActivity(activities);
   if (latest === undefined) return "idle";
-  if (latest.kind === CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND) {
-    const startedAtMs = parseMs(latest.createdAt);
-    if (startedAtMs !== null && nowMs - startedAtMs >= CHECKPOINT_REVERT_STARTED_TTL_MS) {
-      return "failed";
-    }
-    return "started";
-  }
+  if (latest.kind === CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND) return "started";
   if (latest.kind === CHECKPOINT_REVERT_SUCCEEDED_ACTIVITY_KIND) return "succeeded";
   if (latest.kind === CHECKPOINT_REVERT_FAILED_ACTIVITY_KIND) return "failed";
   // Activity kinds outside the set were filtered above; this keeps the union exhaustive.
@@ -143,9 +128,9 @@ export function resolveCheckpointRevertState(
 }
 
 /**
- * The timeline still ends on a start with no terminal activity, at any age. Startup
- * reconciliation uses this to append the missing terminal row even when the blocking
- * guard above has already stopped treating the start as in progress.
+ * The timeline still ends on a start with no terminal activity. Startup reconciliation
+ * uses this to append the missing terminal row: after a restart the owning process is
+ * provably gone, which is the only evidence that closes an abandoned start.
  */
 export function hasUnresolvedCheckpointRevertStart(
   activities: ReadonlyArray<
@@ -157,13 +142,10 @@ export function hasUnresolvedCheckpointRevertStart(
 }
 
 /** True when a revert is in flight and must block turn start, delete or rollback. */
-export function threadHasCheckpointRevertInProgress(
-  thread: {
-    readonly activities: ReadonlyArray<
-      Pick<OrchestrationThreadActivity, "createdAt" | "id" | "kind" | "sequence">
-    >;
-  },
-  nowMs: number = Date.now(),
-): boolean {
-  return isCheckpointRevertInProgress(resolveCheckpointRevertState(thread.activities, nowMs));
+export function threadHasCheckpointRevertInProgress(thread: {
+  readonly activities: ReadonlyArray<
+    Pick<OrchestrationThreadActivity, "createdAt" | "id" | "kind" | "sequence">
+  >;
+}): boolean {
+  return isCheckpointRevertInProgress(resolveCheckpointRevertState(thread.activities));
 }
