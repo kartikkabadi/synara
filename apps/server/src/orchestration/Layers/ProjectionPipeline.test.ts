@@ -414,6 +414,93 @@ it.layer(
     }),
   );
 
+  it.effect("rebuilds a thread whose journal carries a delayed older running turn", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.makeUnsafe("project-rebuild-stale-session");
+      const threadId = ThreadId.makeUnsafe("thread-rebuild-stale-session");
+      const createdAt = "2026-10-12T00:00:00.000Z";
+      const olderTurnId = TurnId.makeUnsafe("turn-rebuild-older");
+      const currentTurnId = TurnId.makeUnsafe("turn-rebuild-current");
+
+      // Append without projecting, so the only way these rows appear is a full rebuild.
+      yield* eventStore.append({
+        type: "project.created",
+        ...envelope("evt-rebuild-project", "cmd-rebuild-project"),
+        ...projectCreated(projectId, "Rebuild", "/tmp/rebuild-stale-session", createdAt),
+      });
+      yield* eventStore.append({
+        type: "thread.created",
+        ...envelope("evt-rebuild-thread", "cmd-rebuild-thread"),
+        ...threadCreated(
+          threadId,
+          projectId,
+          "Rebuild stale session",
+          { provider: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+      const sessionSet = (
+        label: string,
+        status: OrchestrationSession["status"],
+        activeTurnId: TurnId | null,
+        updatedAt: string,
+      ) =>
+        eventStore.append({
+          type: "thread.session-set",
+          ...envelope(`evt-rebuild-${label}`, `cmd-rebuild-${label}`),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: updatedAt,
+          payload: {
+            threadId,
+            session: codexSession(threadId, status, activeTurnId, updatedAt),
+          },
+        });
+
+      yield* sessionSet("older-running", "running", olderTurnId, "2026-10-12T00:01:00.000Z");
+      yield* sessionSet("older-ready", "ready", null, "2026-10-12T00:01:30.000Z");
+      yield* sessionSet("current-running", "running", currentTurnId, "2026-10-12T00:02:00.000Z");
+      yield* sessionSet("current-ready", "ready", null, "2026-10-12T00:02:30.000Z");
+      // The runtime emitted this older snapshot before the current turn began; it reached
+      // the journal last, so a rebuild replays it after everything it is older than.
+      yield* sessionSet(
+        "delayed-older-running",
+        "running",
+        olderTurnId,
+        "2026-10-12T00:01:10.000Z",
+      );
+
+      yield* projectionPipeline.bootstrap;
+
+      const pointerRows = yield* sql<{ readonly latestTurnId: string | null }>`
+        SELECT latest_turn_id AS "latestTurnId"
+        FROM projection_threads
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(pointerRows, [{ latestTurnId: currentTurnId }]);
+      const sessionRows = yield* sql<{
+        readonly status: string;
+        readonly activeTurnId: string | null;
+      }>`
+        SELECT status, active_turn_id AS "activeTurnId"
+        FROM projection_thread_sessions
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(sessionRows, [{ status: "ready", activeTurnId: null }]);
+
+      const snapshot = yield* snapshotQuery.getSnapshot();
+      const reloaded = snapshot.threads.find((thread) => thread.id === threadId)!;
+      assert.equal(reloaded.latestTurn?.turnId, currentTurnId);
+      assert.equal(reloaded.latestTurn?.state, "completed");
+      assert.equal(reloaded.session?.status, "ready");
+      assert.equal(reloaded.session?.activeTurnId, null);
+    }),
+  );
+
   it.effect("keeps a running turn open when an older ready update arrives without a turn id", () =>
     Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;
@@ -2015,10 +2102,22 @@ it.effect("fast-forwards lagging hot projector cursors before restart replay", (
       `;
     }).pipe(Effect.provide(secondProjectionLayer));
 
-    assert.equal(readCursors.length, projectorStates.length);
+    // The thread shell, session row, turn row and shell-summary pointer replay as one pass:
+    // they decide against each other's rows, so a rebuild must not judge session events
+    // against an empty turn table. Every other projector keeps its own read.
+    const groupProjectors = 4;
+    assert.equal(readCursors.length, projectorStates.length - (groupProjectors - 1));
     assert.deepEqual([...new Set(readCursors)], [latestSequence]);
-    assert.equal(readFilters.length, projectorStates.length);
+    assert.equal(readFilters.length, readCursors.length);
     assert.isTrue(readFilters.every((filter) => filter.includeBoundaryEvent === true));
+    // The shared read is the only one carrying both halves of the group's filter.
+    assert.isDefined(
+      readFilters.find(
+        (filter) =>
+          filter.eventTypes.includes("thread.created") &&
+          filter.eventTypes.includes("thread.session-set"),
+      ),
+    );
     assert.isTrue(
       readFilters.some(
         (filter) =>

@@ -2524,6 +2524,117 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
         ),
       );
 
+  /**
+   * The thread shell, session row and turn row are one projection split across three tables:
+   * each write decides acceptance from the others' rows. Replaying them as three complete
+   * passes would judge every session event against an empty turn table, so a rebuilt state
+   * could accept a turn the live model had already finished. This group replays the union of
+   * their events once, in journal order, applying each member exactly as the live path does.
+   */
+  const isSessionTurnBootstrapProjector = (name: string) =>
+    name === ORCHESTRATION_PROJECTOR_NAMES.threads ||
+    name === ORCHESTRATION_PROJECTOR_NAMES.threadSessions ||
+    name === ORCHESTRATION_PROJECTOR_NAMES.threadTurns ||
+    // The deferred shell projector owns the latest-turn pointer write.
+    name === ORCHESTRATION_PROJECTOR_NAMES.threadShellSummaries;
+
+  const bootstrapProjectorsTogether = (
+    group: ReadonlyArray<ProjectorDefinition>,
+    highWaterSequence: number,
+  ) =>
+    Effect.gen(function* () {
+      const stateRows = yield* Effect.forEach(group, (projector) =>
+        projectionStateRepository.getByProjector({ projector: projector.name }),
+      );
+      const cursors = group.map((_, index) => {
+        const stateRow = stateRows[index];
+        return Option.isSome(stateRow) ? stateRow.value.lastAppliedSequence : 0;
+      });
+      // One read covers the union of what the members replay; each member still filters
+      // with its own predicate below.
+      const eventTypes = [
+        ...new Set(group.flatMap((projector) => projector.replayFilter.eventTypes)),
+      ];
+      yield* Stream.runForEach(
+        eventStore
+          .readFromSequence(Math.min(...cursors), Number.MAX_SAFE_INTEGER, highWaterSequence, {
+            eventTypes,
+            includeBoundaryEvent: true,
+          })
+          .pipe(Stream.grouped(BOOTSTRAP_REPLAY_BATCH_SIZE)),
+        (events) => applyBootstrapReplayGroupBatch(group, cursors, events),
+      );
+    });
+
+  const applyBootstrapReplayGroupBatch = (
+    group: ReadonlyArray<ProjectorDefinition>,
+    cursors: ReadonlyArray<number>,
+    events: ReadonlyArray<OrchestrationEvent>,
+  ) =>
+    Effect.gen(function* () {
+      const lastEvent = events[events.length - 1];
+      if (lastEvent === undefined) {
+        return;
+      }
+      const attachmentSideEffects: AttachmentSideEffects = {
+        deletedThreadIds: new Set<string>(),
+        prunedThreadRelativePaths: new Map<string, Set<string>>(),
+      };
+      // One transaction per event: the members read each other's rows to decide acceptance,
+      // so an event applied later in the batch must see what its predecessors committed.
+      for (const event of events) {
+        yield* sql.withTransaction(
+          Effect.gen(function* () {
+            for (const [index, projector] of group.entries()) {
+              if (event.sequence <= (cursors[index] ?? 0)) continue;
+              if (projector.shouldApply?.(event) ?? true) {
+                yield* projector.apply(event, attachmentSideEffects);
+              }
+            }
+          }),
+        );
+      }
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          // Members that are already ahead keep their cursor: a group replay only moves
+          // each member forward through events it had not applied.
+          for (const [index, projector] of group.entries()) {
+            if ((cursors[index] ?? 0) >= lastEvent.sequence) continue;
+            yield* projectionStateRepository.upsert({
+              projector: projector.name,
+              lastAppliedSequence: lastEvent.sequence,
+              updatedAt: lastEvent.occurredAt,
+            });
+          }
+          for (const threadId of attachmentSideEffects.deletedThreadIds) {
+            yield* managedAttachments.markCleanupByThread({
+              ownerThreadId: threadId,
+              reason: "thread-deleted",
+              requestedAt: lastEvent.occurredAt,
+            });
+          }
+          for (const [threadId, relativePaths] of attachmentSideEffects.prunedThreadRelativePaths) {
+            yield* managedAttachments.markUnreferencedClaimedForCleanup({
+              ownerThreadId: threadId,
+              retainedAttachmentIds: [...relativePaths]
+                .map(parseAttachmentIdFromRelativePath)
+                .filter(
+                  (attachmentId): attachmentId is string =>
+                    attachmentId?.startsWith("att_v2_") === true,
+                ),
+              reason: "projection-pruned",
+              requestedAt: lastEvent.occurredAt,
+            });
+          }
+        }),
+      );
+      yield* runProjectorAttachmentSideEffects(group, lastEvent, attachmentSideEffects);
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ServerConfig, serverConfig),
+    );
+
   const advanceSnapshotProjectorStates = (event: OrchestrationEvent) =>
     sql.withTransaction(
       Effect.forEach(PROJECT_METADATA_SNAPSHOT_PROJECTORS, (projector) =>
@@ -2688,8 +2799,19 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
     yield* fastForwardHotProjectorCursors;
     const highWaterSequence = yield* eventStore.getHighWaterSequence();
     yield* reportProjectorLag("before-replay", highWaterSequence);
+    // The thread shell, session row and turn row decide against each other's rows, so they
+    // replay as one pass at the first of their positions. Every other projector keeps its
+    // own full pass in declaration order.
+    const sessionTurnProjectors = projectors.filter((projector) =>
+      isSessionTurnBootstrapProjector(projector.name),
+    );
+    const sessionTurnGroupLead = sessionTurnProjectors[0]?.name;
     yield* Effect.forEach(projectors, (projector) =>
-      bootstrapProjector(projector, highWaterSequence),
+      isSessionTurnBootstrapProjector(projector.name)
+        ? projector.name === sessionTurnGroupLead
+          ? bootstrapProjectorsTogether(sessionTurnProjectors, highWaterSequence)
+          : Effect.void
+        : bootstrapProjector(projector, highWaterSequence),
     );
     yield* initializeHotProjectionCursor;
     yield* reportProjectorLag("after-replay", highWaterSequence);
