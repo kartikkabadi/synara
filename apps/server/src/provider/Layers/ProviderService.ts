@@ -1840,7 +1840,11 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       // send survives the retired runtime's late exit.
       readonly dispatchLifecycleGenerations: Map<number, string>;
       readonly inFlightGenerations: Set<number>;
-      readonly outstandingTurnIds: Set<string>;
+      // Outstanding turns mapped to the runtime generation they started on. A
+      // named exit removes its own turns, so a dead turn cannot make the next
+      // turn's completion look ambiguous. A turn whose start event arrived
+      // before its dispatch recorded the runtime carries `undefined`.
+      readonly outstandingTurns: Map<string, string | undefined>;
       readonly successfulResults: Map<number, StartedTurnPersistenceInput>;
       // One settlement per generation that still has an in-flight or retained
       // result. It is the authority for whether that result may be written,
@@ -1858,7 +1862,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           retiredGenerations: new Set(),
           dispatchLifecycleGenerations: new Map(),
           inFlightGenerations: new Set(),
-          outstandingTurnIds: new Set(),
+          outstandingTurns: new Map(),
           successfulResults: new Map(),
           settlements: new Map(),
         };
@@ -1883,7 +1887,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       if (
         state &&
         state.inFlightGenerations.size === 0 &&
-        state.outstandingTurnIds.size === 0 &&
+        state.outstandingTurns.size === 0 &&
         state.successfulResults.size === 0
       ) {
         dispatchStateByThread.delete(threadId);
@@ -1898,7 +1902,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         state.settlements.delete(input.generation);
         return false;
       }
-      state.outstandingTurnIds.add(input.turnId);
+      state.outstandingTurns.set(input.turnId, input.lifecycleGeneration);
       state.successfulResults.set(input.generation, input);
       // The adapter accepted the turn; the binding row is not written yet.
       state.settlements.get(input.generation)?.succeed();
@@ -1967,7 +1971,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             recordedLifecycleGeneration === lifecycleGeneration
           ) {
             retired.add(generation);
-            dispatchState.outstandingTurnIds.delete(result.turnId);
           }
         }
         for (const generation of retired) {
@@ -1976,12 +1979,22 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           dispatchState.settlements.delete(generation);
           dispatchState.successfulResults.delete(generation);
         }
+        for (const [turnId, recordedLifecycleGeneration] of Array.from(
+          dispatchState.outstandingTurns,
+        )) {
+          if (
+            lifecycleGeneration === undefined ||
+            recordedLifecycleGeneration === lifecycleGeneration
+          ) {
+            dispatchState.outstandingTurns.delete(turnId);
+          }
+        }
         if (lifecycleGeneration === undefined) {
           // Nothing on this thread has a runtime left: no pending result may be
           // promoted into the row once the exit has been accepted.
           dispatchState.latestGeneration = dispatchState.nextGeneration + 1;
           dispatchState.nextGeneration = dispatchState.latestGeneration;
-          dispatchState.outstandingTurnIds.clear();
+          dispatchState.outstandingTurns.clear();
           recentlyCompletedTurnsByThread.delete(threadId);
         }
       }
@@ -1991,9 +2004,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       const state = dispatchStateByThread.get(threadId);
       return (
         state !== undefined &&
-        (state.outstandingTurnIds.size > 1 ||
+        (state.outstandingTurns.size > 1 ||
           state.inFlightGenerations.size > 1 ||
-          (state.outstandingTurnIds.size > 0 && state.inFlightGenerations.size > 0))
+          (state.outstandingTurns.size > 0 && state.inFlightGenerations.size > 0))
       );
     };
 
@@ -2006,7 +2019,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
         const state = dispatchStateByThread.get(input.threadId);
         if (state !== undefined) {
           state.successfulResults.delete(input.generation);
-          state.outstandingTurnIds.delete(input.turnId);
+          state.outstandingTurns.delete(input.turnId);
           state.settlements.get(input.generation)?.rollback();
           state.settlements.delete(input.generation);
         }
@@ -2043,7 +2056,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             state.settlements.get(input.generation)?.discard();
             state.settlements.delete(input.generation);
             state.successfulResults.delete(input.generation);
-            state.outstandingTurnIds.delete(input.turnId);
+            state.outstandingTurns.delete(input.turnId);
             return false;
           }
           // Older successful results stay retained while newer invocations are
@@ -2071,7 +2084,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             input.turnId,
           );
           if (completedBeforePersistence) {
-            getDispatchState(input.threadId).outstandingTurnIds.delete(input.turnId);
+            getDispatchState(input.threadId).outstandingTurns.delete(input.turnId);
           }
           persistenceAttempted = true;
           if (completedBeforePersistence) {
@@ -2262,7 +2275,10 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           event.threadId,
           Effect.gen(function* () {
             if (event.type === "turn.started" && event.turnId !== undefined) {
-              getDispatchState(event.threadId).outstandingTurnIds.add(String(event.turnId));
+              const dispatchState = getDispatchState(event.threadId);
+              if (!dispatchState.outstandingTurns.has(String(event.turnId))) {
+                dispatchState.outstandingTurns.set(String(event.turnId), undefined);
+              }
             }
             if (
               (event.type === "turn.completed" || event.type === "turn.aborted") &&
@@ -2330,9 +2346,10 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               });
               if (!applicability.applicable) {
                 if (event.turnId !== undefined) {
-                  dispatchStateByThread
-                    .get(event.threadId)
-                    ?.outstandingTurnIds.delete(String(event.turnId));
+                  const dispatchState = dispatchStateByThread.get(event.threadId);
+                  if (dispatchState !== undefined) {
+                    dispatchState.outstandingTurns.delete(String(event.turnId));
+                  }
                   cleanupDispatchState(event.threadId);
                 }
                 if (applicability.reason === "ambiguous-missing-turn-id") {
@@ -2347,9 +2364,10 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 recordRecentlyCompletedTurn(event.threadId, applicability.resolvedTurnId);
               }
               if (applicability.resolvedTurnId !== undefined) {
-                dispatchStateByThread
-                  .get(event.threadId)
-                  ?.outstandingTurnIds.delete(applicability.resolvedTurnId);
+                const dispatchState = dispatchStateByThread.get(event.threadId);
+                if (dispatchState !== undefined) {
+                  dispatchState.outstandingTurns.delete(applicability.resolvedTurnId);
+                }
                 cleanupDispatchState(event.threadId);
               }
             }

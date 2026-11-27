@@ -12350,6 +12350,72 @@ it.effect("does not promote a retained reply after its runtime exited", () =>
   }),
 );
 
+it.effect("settles the replacement's completion after the exited turn is retired", () =>
+  Effect.gen(function* () {
+    const threadId = asThreadId("dispatch-exit-outstanding-turn");
+    const startInput = {
+      threadId,
+      provider: "codex" as const,
+      runtimeMode: "full-access" as const,
+    };
+
+    yield* Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      yield* provider.startSession(threadId, startInput);
+      yield* routing.codex.waitForRuntimeSubscribers();
+      const runtimeA = Option.getOrThrow(yield* directory.getBinding(threadId));
+
+      // A's start is persisted and its turn is outstanding, then its runtime
+      // exits without ever sending a completion for that turn.
+      routing.codex.sendTurn.mockImplementationOnce(() =>
+        Effect.succeed({ threadId, turnId: asTurnId("turn-dead-outstanding") }),
+      );
+      const sentA = yield* provider.sendTurn({ threadId, input: "a" });
+      const persistedA = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.equal(asRuntimePayloadRecord(persistedA.runtimePayload).activeTurnId, sentA.turnId);
+
+      routing.codex.emit({
+        type: "session.exited",
+        eventId: asEventId("dispatch-exit-outstanding-turn-exit"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: runtimeA.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { exitKind: "graceful" },
+      });
+      yield* sleep(20);
+
+      // A replacement runtime starts and sends its own turn.
+      yield* provider.startSession(threadId, startInput);
+      const runtimeB = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.notEqual(runtimeB.lifecycleGeneration, runtimeA.lifecycleGeneration);
+      routing.codex.sendTurn.mockImplementationOnce(() =>
+        Effect.succeed({ threadId, turnId: asTurnId("turn-live-replacement") }),
+      );
+      yield* provider.sendTurn({ threadId, input: "b" });
+
+      // B's completion carries no turn id, so it may only settle if A's dead turn
+      // no longer looks outstanding.
+      routing.codex.emit({
+        type: "turn.completed",
+        eventId: asEventId("dispatch-exit-outstanding-turn-completion"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: runtimeB.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { state: "completed" },
+      });
+      yield* sleep(20);
+
+      const after = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.notEqual(after.status, "running");
+      assert.equal(asRuntimePayloadRecord(after.runtimePayload).lastRuntimeEvent, "turn.completed");
+      assert.isNull(asRuntimePayloadRecord(after.runtimePayload).activeTurnId);
+    }).pipe(Effect.provide(routing.rawLayer));
+  }),
+);
+
 const idleSweep = makeProviderServiceLayer({ runtimeIdleStopMs: 60_000 });
 idleSweep.layer("ProviderServiceLive idle sweep ownership", (it) => {
   it.effect("claims stop-in-flight and cleanup before an idle sweep tears down", () =>
