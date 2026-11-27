@@ -1202,12 +1202,15 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     const armRuntimeIdleStopRetry = (threadId: ThreadId, generation: symbol): void => {
       const existing = runtimeIdleTimers.get(threadId);
       if (existing !== undefined) clearTimeout(existing);
-      const timer = setTimeout(() => {
-        if (runtimeIdleTimers.get(threadId) === timer) {
-          runtimeIdleTimers.delete(threadId);
-        }
-        stopIdleRuntimeSession?.(threadId, generation);
-      }, Math.max(1_000, Math.min(runtimeIdleStopMs, 30_000)));
+      const timer = setTimeout(
+        () => {
+          if (runtimeIdleTimers.get(threadId) === timer) {
+            runtimeIdleTimers.delete(threadId);
+          }
+          stopIdleRuntimeSession?.(threadId, generation);
+        },
+        Math.max(1_000, Math.min(runtimeIdleStopMs, 30_000)),
+      );
       timer.unref();
       runtimeIdleTimers.set(threadId, timer);
     };
@@ -5424,10 +5427,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               Effect.ensuring(
                 Effect.sync(() => {
                   const current = runtimeIdleOwners.get(rawInput.threadId);
-                  if (
-                    current?.generation === generation &&
-                    current.lifecycle.state === "cleanup"
-                  ) {
+                  if (current?.generation === generation && current.lifecycle.state === "cleanup") {
                     // Teardown failed after cleanup was claimed. Keep the owner
                     // and re-arm its retry under the same generation: the adapter
                     // may already be gone from the live list, and a replacement

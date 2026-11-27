@@ -94,7 +94,9 @@ describe("Host Secrets sync rollout gate", () => {
     // Sync-Key pairing, but no shipped client drives them yet.
     expect(HOST_SECRETS_SYNC_ENABLED).toBe(false);
     expect(hostSecretsSyncEnabled()).toBe(false);
-    expect(hostSecretsSyncUnavailableReason()).toBe("Host secrets sync is unavailable in this build.");
+    expect(hostSecretsSyncUnavailableReason()).toBe(
+      "Host secrets sync is unavailable in this build.",
+    );
     expect(requireHostSecretsSync).toThrow("Host secrets sync is unavailable in this build.");
   });
 

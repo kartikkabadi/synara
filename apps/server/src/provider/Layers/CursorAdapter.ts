@@ -318,7 +318,10 @@ export function resolveCursorToolCallTurnId(input: {
  * report the previous turn's error.
  */
 export function recordCursorToolCallUpdate(
-  ctx: Pick<CursorSessionContext, "activeTurnId" | "turnToolCallIds" | "activeTurnFailedToolDetail">,
+  ctx: Pick<
+    CursorSessionContext,
+    "activeTurnId" | "turnToolCallIds" | "activeTurnFailedToolDetail"
+  >,
   input: { readonly toolCallId: string; readonly failedToolDetail: string | undefined },
 ): TurnId | undefined {
   const turnId = resolveCursorToolCallTurnId({

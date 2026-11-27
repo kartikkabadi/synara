@@ -11931,9 +11931,9 @@ idleSweepCleanupRetry.layer("ProviderServiceLive idle sweep cleanup retry", (it)
         ),
       );
 
-      const first = yield* provider
-        .stopRuntimeSession!({ threadId, onlyIfIdleSince: cutoff })
-        .pipe(Effect.result);
+      const first = yield* provider.stopRuntimeSession!({ threadId, onlyIfIdleSince: cutoff }).pipe(
+        Effect.result,
+      );
       assert.equal(first._tag, "Failure");
       assert.isFalse(yield* idleSweepCleanupRetry.codex.hasSession(threadId));
 
