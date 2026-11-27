@@ -54,12 +54,8 @@ import {
 } from "./Schemas.ts";
 import { resolveStableMessageTurnId } from "./messageTurnId.ts";
 import { deriveTurnStopActivity } from "@synara/shared/turnStopActivity";
-import {
-  isTerminalLatestTurn,
-  maxIso,
-  settleTurnStateFromSession,
-  toLatestTurnState,
-} from "./turnLifecycle.ts";
+import { resolveLatestTurnSessionDecision } from "@synara/shared/latestTurnProjection";
+import { maxIso, toLatestTurnState } from "./turnLifecycle.ts";
 import {
   canAdoptFirstTurnProvider,
   deriveTurnStartModelSelection,
@@ -85,24 +81,38 @@ function checkpointStatusToLatestTurnState(status: "ready" | "missing" | "error"
 // deliberately emit "interrupted" while keeping the turn active until the provider's
 // terminal event decides the real outcome, and a premature settle here could never
 // be corrected because settlement only applies to running turns.
-function settleLatestTurnForSessionStatus(
+/**
+ * Apply the shared session-update decision to a projected turn. The reopen/settle rules
+ * (terminal guard, stale-snapshot guard) live in `@synara/shared/latestTurnProjection` so
+ * the web reducer cannot drift from this projector.
+ */
+function latestTurnForSessionUpdate(
   latestTurn: OrchestrationThread["latestTurn"],
   session: Pick<OrchestrationSession, "status" | "activeTurnId" | "updatedAt">,
 ): OrchestrationThread["latestTurn"] {
-  if (latestTurn?.state !== "running") {
-    return latestTurn;
+  const decision = resolveLatestTurnSessionDecision({ session, latestTurn });
+  switch (decision.kind) {
+    case "keep":
+      return latestTurn;
+    case "reopen":
+      return {
+        turnId: decision.turnId as NonNullable<OrchestrationThread["latestTurn"]>["turnId"],
+        state: "running",
+        requestedAt: decision.requestedAt,
+        startedAt: decision.startedAt,
+        completedAt: null,
+        assistantMessageId: decision.assistantMessageId as NonNullable<
+          OrchestrationThread["latestTurn"]
+        >["assistantMessageId"],
+      };
+    case "settle":
+      if (latestTurn === null) return latestTurn;
+      return {
+        ...latestTurn,
+        state: toLatestTurnState(decision.state),
+        completedAt: latestTurn.completedAt ?? decision.completedAt,
+      };
   }
-  const settledState = settleTurnStateFromSession(session, latestTurn.state);
-  if (settledState === null) {
-    return latestTurn;
-  }
-  return {
-    ...latestTurn,
-    // Settlement never yields the internal `pending` placeholder; the mapping makes
-    // that boundary explicit instead of relying on the caller's type.
-    state: toLatestTurnState(settledState),
-    completedAt: latestTurn.completedAt ?? session.updatedAt,
-  };
 }
 
 // Every projected event patches exactly one thread, and streaming assistant
@@ -1270,29 +1280,7 @@ export function projectEvent(
             ...(isSidechatThread(thread) && !thread.sidechatExpiredAt
               ? { sidechatLastActivityAt: session.updatedAt }
               : {}),
-            latestTurn:
-              session.status === "running" && session.activeTurnId !== null
-                ? thread.latestTurn?.turnId === session.activeTurnId &&
-                  isTerminalLatestTurn(thread.latestTurn)
-                  ? thread.latestTurn
-                  : {
-                      turnId: session.activeTurnId,
-                      state: "running",
-                      requestedAt:
-                        thread.latestTurn?.turnId === session.activeTurnId
-                          ? thread.latestTurn.requestedAt
-                          : session.updatedAt,
-                      startedAt:
-                        thread.latestTurn?.turnId === session.activeTurnId
-                          ? (thread.latestTurn.startedAt ?? session.updatedAt)
-                          : session.updatedAt,
-                      completedAt: null,
-                      assistantMessageId:
-                        thread.latestTurn?.turnId === session.activeTurnId
-                          ? thread.latestTurn.assistantMessageId
-                          : null,
-                    }
-                : settleLatestTurnForSessionStatus(thread.latestTurn, session),
+            latestTurn: latestTurnForSessionUpdate(thread.latestTurn, session),
             updatedAt: maxIso(thread.updatedAt, event.occurredAt),
           }),
         };

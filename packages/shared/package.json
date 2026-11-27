@@ -276,6 +276,10 @@
       "types": "./src/threadLifecycle.ts",
       "import": "./src/threadLifecycle.ts"
     },
+    "./latestTurnProjection": {
+      "types": "./src/latestTurnProjection.ts",
+      "import": "./src/latestTurnProjection.ts"
+    },
     "./threadBusy": {
       "types": "./src/threadBusy.ts",
       "import": "./src/threadBusy.ts"

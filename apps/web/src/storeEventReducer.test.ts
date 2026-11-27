@@ -2849,4 +2849,66 @@ describe("usage-limit recovery metadata", () => {
       expect(cancelled.threadShellById?.[threadId]?.usageLimitRecoverySequence).toBe(11);
     },
   );
+
+  it("keeps a finished turn finished when a replayed running session event arrives", () => {
+    const completed = makeLatestTurn({
+      state: "completed",
+      completedAt: "2026-02-27T00:05:00.000Z",
+    });
+    const initial = makeState(makeThread({ latestTurn: completed }));
+    const replay = makeSessionSetEvent(
+      {
+        status: "running",
+        activeTurnId: TurnId.makeUnsafe("turn-1"),
+        updatedAt: "2026-02-27T00:10:00.000Z",
+      },
+      { occurredAt: "2026-02-27T00:10:00.000Z" },
+    );
+    for (const reduce of [applyOrchestrationEvents, applyOrchestrationEventsHotPath]) {
+      const thread = threadsOf(reduce(initial, [replay]))[0]!;
+      expect(thread.latestTurn).toMatchObject({
+        turnId: "turn-1",
+        state: "completed",
+        completedAt: "2026-02-27T00:05:00.000Z",
+      });
+    }
+  });
+
+  it("ignores a replayed running session for an older turn", () => {
+    const running = makeLatestTurn({ state: "running" });
+    const initial = makeState(makeThread({ latestTurn: running }));
+    const stale = makeSessionSetEvent(
+      {
+        status: "running",
+        activeTurnId: TurnId.makeUnsafe("turn-old"),
+        updatedAt: "2026-02-27T00:00:00.000Z",
+      },
+      { occurredAt: "2026-02-27T00:00:00.000Z" },
+    );
+    for (const reduce of [applyOrchestrationEvents, applyOrchestrationEventsHotPath]) {
+      const thread = threadsOf(reduce(initial, [stale]))[0]!;
+      expect(thread.latestTurn).toMatchObject({ turnId: "turn-1", state: "running" });
+    }
+  });
+
+  it("settles a running turn when the session reports ready", () => {
+    const running = makeLatestTurn({ state: "running" });
+    const initial = makeState(makeThread({ latestTurn: running }));
+    const settled = makeSessionSetEvent(
+      {
+        status: "ready",
+        activeTurnId: null,
+        updatedAt: "2026-02-27T00:10:00.000Z",
+      },
+      { occurredAt: "2026-02-27T00:10:00.000Z" },
+    );
+    for (const reduce of [applyOrchestrationEvents, applyOrchestrationEventsHotPath]) {
+      const thread = threadsOf(reduce(initial, [settled]))[0]!;
+      expect(thread.latestTurn).toMatchObject({
+        turnId: "turn-1",
+        state: "completed",
+        completedAt: "2026-02-27T00:10:00.000Z",
+      });
+    }
+  });
 });

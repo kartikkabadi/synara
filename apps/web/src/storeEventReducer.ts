@@ -29,6 +29,7 @@ import {
 
 import { advanceMessageTextSegments } from "./messageTextSegments";
 import { isBackgroundWorkActivity, isSessionRunningTurn } from "./session-logic";
+import { resolveLatestTurnSessionDecision } from "@synara/shared/latestTurnProjection";
 import {
   MAX_THREAD_MESSAGES,
   arraysShallowEqual,
@@ -386,68 +387,47 @@ function reconcileLatestTurnFromSession(
   session: NonNullable<ReadModelThread["session"]>,
   error: string | null,
 ): Thread["latestTurn"] {
-  if (isSessionRunningTurn(session)) {
-    return buildLatestTurn({
-      previous: thread.latestTurn,
-      turnId: session.activeTurnId,
-      state: "running",
-      requestedAt:
-        thread.latestTurn?.turnId === session.activeTurnId
-          ? thread.latestTurn.requestedAt
-          : session.updatedAt,
-      startedAt:
-        thread.latestTurn?.turnId === session.activeTurnId
-          ? (thread.latestTurn.startedAt ?? session.updatedAt)
-          : session.updatedAt,
-      completedAt: null,
-      assistantMessageId:
-        thread.latestTurn?.turnId === session.activeTurnId
-          ? thread.latestTurn.assistantMessageId
-          : null,
-      sourceProposedPlan: thread.pendingSourceProposedPlan,
-    });
+  // The acceptance rule (terminal guard, stale-snapshot guard, settlement target) is
+  // shared with the server projector; a replayed `running` event must not reopen a
+  // finished turn here either.
+  const decision = resolveLatestTurnSessionDecision({
+    session: {
+      status: session.status,
+      activeTurnId: session.activeTurnId,
+      updatedAt: session.updatedAt,
+    },
+    latestTurn: thread.latestTurn,
+  });
+  switch (decision.kind) {
+    case "keep":
+      void error;
+      return thread.latestTurn;
+    case "reopen":
+      return buildLatestTurn({
+        previous: thread.latestTurn,
+        turnId: decision.turnId as NonNullable<Thread["latestTurn"]>["turnId"],
+        state: "running",
+        requestedAt: decision.requestedAt,
+        startedAt: decision.startedAt,
+        completedAt: null,
+        assistantMessageId: decision.assistantMessageId as NonNullable<
+          Thread["latestTurn"]
+        >["assistantMessageId"],
+        sourceProposedPlan: thread.pendingSourceProposedPlan,
+      });
+    case "settle":
+      if (thread.latestTurn === null) return thread.latestTurn;
+      return buildLatestTurn({
+        previous: thread.latestTurn,
+        turnId: thread.latestTurn.turnId,
+        state: decision.state,
+        requestedAt: thread.latestTurn.requestedAt,
+        startedAt: thread.latestTurn.startedAt,
+        completedAt: thread.latestTurn.completedAt ?? decision.completedAt,
+        assistantMessageId: thread.latestTurn.assistantMessageId,
+        sourceProposedPlan: thread.pendingSourceProposedPlan,
+      });
   }
-
-  // Mirror of the server projector's settlement rule: once the session leaves
-  // "running", no later event is guaranteed to close the turn (checkpoint diff
-  // events only enrich it), so a still-running latestTurn settles here. A retained
-  // activeTurnId blocks settlement (except on error): stop-requested flows emit
-  // "interrupted" while keeping the turn active until the provider's terminal
-  // event decides the real outcome.
-  const settledState =
-    session.status === "error"
-      ? ("error" as const)
-      : session.status === "interrupted" || session.status === "stopped"
-        ? ("interrupted" as const)
-        : session.status === "ready"
-          ? ("completed" as const)
-          : null;
-  // A non-error session snapshot whose updatedAt predates the running turn's
-  // start reflects the state from before that turn existed; settling on it
-  // would close a just-started turn with a bogus fresh completedAt (and fire a
-  // phantom completion notification). Errors still settle regardless: an error
-  // snapshot is terminal whatever its ordering.
-  if (
-    settledState !== null &&
-    thread.latestTurn?.state === "running" &&
-    (session.activeTurnId == null || settledState === "error") &&
-    (settledState === "error" ||
-      session.updatedAt >= (thread.latestTurn.startedAt ?? thread.latestTurn.requestedAt))
-  ) {
-    return buildLatestTurn({
-      previous: thread.latestTurn,
-      turnId: thread.latestTurn.turnId,
-      state: settledState,
-      requestedAt: thread.latestTurn.requestedAt,
-      startedAt: thread.latestTurn.startedAt,
-      completedAt: session.updatedAt,
-      assistantMessageId: thread.latestTurn.assistantMessageId,
-      sourceProposedPlan: thread.pendingSourceProposedPlan,
-    });
-  }
-
-  void error;
-  return thread.latestTurn;
 }
 
 function rebindTurnDiffSummariesForAssistantMessage(
