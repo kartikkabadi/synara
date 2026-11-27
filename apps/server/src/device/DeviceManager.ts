@@ -1625,7 +1625,12 @@ export class DeviceManager {
         this.desiredStreamUdid === udid && this.transport.deviceSubscriberCount(udid) > 0;
       if (!needed) {
         if (this.desiredStreamUdid === udid) this.desiredStreamUdid = null;
-        this.streamLedger.tryTransition("idle");
+        // Another device may already be waiting for the helper this one just
+        // released. Settling to idle lost that demand: `idle -> attaching` is
+        // not an edge, so the next reconcile started B's native stream while
+        // the ledger stayed idle. Keep the remaining demand representable.
+        if (this.desiredStreamUdid !== null) this.streamLedger.tryTransition("desired");
+        else this.streamLedger.tryTransition("idle");
         return;
       }
       this.desiredStreamUdid = udid;

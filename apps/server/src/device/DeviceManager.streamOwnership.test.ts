@@ -285,6 +285,32 @@ describe("a helper that dies mid-stream", () => {
     );
   });
 
+  it("keeps the ledger with the new device when recovery discards the old one", async () => {
+    const { backend, manager } = makeManager();
+    backend.bootExternally(DEVICE_A);
+    backend.bootExternally(DEVICE_B);
+    await manager.attach(THREAD_A, DEVICE_A);
+    const unsubscribe = manager.subscribeFrames(DEVICE_A, viewer());
+    await until(() => backend.hasStream(DEVICE_A), "device A streaming");
+    expect(manager.deviceStreamState).toBe("active");
+
+    const stream = manager as unknown as { startStream(udid: string): Promise<boolean> };
+    // The helper dies and recovery is queued for later, then another device is
+    // demanded before it runs. Recovery discards A and used to write idle even
+    // though B was waiting, so B's attach could never move the ledger again.
+    // Let the startup queues settle first, so recovery is the next promise the
+    // stream chain runs rather than a reconcile that has already switched.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    backend.interruptStream(DEVICE_A);
+    void stream.startStream(DEVICE_B);
+
+    await until(() => backend.hasStream(DEVICE_B), "device B streaming");
+    await until(() => manager.deviceStreamState === "active", "the ledger following device B");
+    expect(backend.hasStream(DEVICE_A)).toBe(false);
+    unsubscribe();
+    await manager.dispose();
+  });
+
   it("does nothing when nobody needs the stream any more", async () => {
     const { backend, manager } = makeManager();
     backend.bootExternally(DEVICE_A);
