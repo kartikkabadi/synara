@@ -1900,23 +1900,12 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       state.settlements.get(input.generation)?.succeed();
       return true;
     };
-    // A discarded dispatch must not be reported as a started turn: the caller
-    // would bind its queue reservation (and any follow-up work) to a turn id
-    // that can never run or settle. Fail instead so the caller releases it
-    // through the normal failed-start path.
-    const requireRetainedTurnDispatch = (
-      input: StartedTurnPersistenceInput,
-      operation: string,
-    ): Effect.Effect<void, ProviderTurnRetiredError> =>
-      rememberSuccessfulTurnDispatch(input)
-        ? Effect.void
-        : Effect.fail(
-            new ProviderTurnRetiredError({
-              operation,
-              threadId: String(input.threadId),
-              turnId: input.turnId,
-            }),
-          );
+    const retiredTurnDispatchError = (input: StartedTurnPersistenceInput, operation: string) =>
+      new ProviderTurnRetiredError({
+        operation,
+        threadId: String(input.threadId),
+        turnId: input.turnId,
+      });
     const hasAmbiguousTerminalTurn = (threadId: ThreadId): boolean => {
       const state = dispatchStateByThread.get(threadId);
       return (
@@ -1927,7 +1916,9 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       );
     };
 
-    const persistStartedTurn = (input: StartedTurnPersistenceInput) => {
+    const persistStartedTurn = (
+      input: StartedTurnPersistenceInput,
+    ): Effect.Effect<boolean, ProviderSessionDirectoryWriteError> => {
       let persistenceAttempted = false;
       const rollbackFailedPersistence = Effect.sync(() => {
         if (!persistenceAttempted) return;
@@ -1961,11 +1952,24 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       return withBindingWriteLock(
         input.threadId,
         Effect.gen(function* () {
+          const state = getDispatchState(input.threadId);
+          if (state.exitGenerationFloor > input.generation) {
+            // The session exited after the pre-lock retirement check but before
+            // this dispatch acquired the binding lock. The exit handler takes
+            // the same lock before advancing the floor, so reading it here is
+            // the only point where the two orders cannot interleave: the turn
+            // has lost its runtime and the row must not claim it.
+            state.settlements.get(input.generation)?.discard();
+            state.settlements.delete(input.generation);
+            state.successfulResults.delete(input.generation);
+            state.outstandingTurnIds.delete(input.turnId);
+            return false;
+          }
           // Older successful results stay retained while newer invocations are
           // unresolved. If every newer generation fails, settlement promotes
           // the newest retained result through this same persistence path.
-          if (getDispatchState(input.threadId).latestGeneration !== input.generation) {
-            return;
+          if (state.latestGeneration !== input.generation) {
+            return true;
           }
           const existingBinding = yield* directory.getBinding(input.threadId);
           const enableComputerControl =
@@ -1996,7 +2000,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             // explicitly stopped binding from the settled dispatch result.
             if (Option.isSome(existingBinding)) {
               markPersistenceSucceeded(false);
-              return;
+              return true;
             }
             yield* directory.upsert({
               threadId: input.threadId,
@@ -2021,7 +2025,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 : {}),
             });
             markPersistenceSucceeded(false);
-            return;
+            return true;
           }
 
           // Clear again under the binding lock. This orders active-turn writes
@@ -2050,9 +2054,33 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             },
           });
           markPersistenceSucceeded(true);
+          return true;
         }),
       ).pipe(Effect.onError(() => rollbackFailedPersistence));
     };
+
+    /**
+     * Retain and persist one started turn, or report that its dispatch was
+     * retired by a session exit.
+     *
+     * The first retirement check runs before the binding lock, so a dispatch
+     * that is already dead never queues behind the exit handler. The second runs
+     * inside the lock, in `persistStartedTurn`: an exit between the two would
+     * otherwise leave the row untouched while the caller still received the turn
+     * as started and bound work to it.
+     */
+    const commitStartedTurn = (
+      input: StartedTurnPersistenceInput,
+      operation: string,
+    ): Effect.Effect<void, ProviderTurnRetiredError | ProviderSessionDirectoryWriteError> =>
+      Effect.gen(function* () {
+        if (!rememberSuccessfulTurnDispatch(input)) {
+          return yield* Effect.fail(retiredTurnDispatchError(input, operation));
+        }
+        if (!(yield* persistStartedTurn(input))) {
+          return yield* Effect.fail(retiredTurnDispatchError(input, operation));
+        }
+      });
 
     const finishTurnDispatch = (
       threadId: ThreadId,
@@ -4358,7 +4386,6 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 : {}),
               lastRuntimeEvent: "provider.sendTurn",
             };
-            yield* requireRetainedTurnDispatch(persistenceInput, "ProviderService.sendTurn");
             // A turn can settle before this write lands (e.g. a pre-start
             // cancellation completes inside the adapter fork); re-marking the
             // thread as running then would strand it with a stale active turn.
@@ -4368,7 +4395,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             // binding-write lock makes the check and the write atomic with the
             // runtime-event handler, so a terminal event cannot slip between
             // them and then be overwritten.
-            yield* persistStartedTurn(persistenceInput);
+            yield* commitStartedTurn(persistenceInput, "ProviderService.sendTurn");
             return turn;
           }),
         );
@@ -4452,8 +4479,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 : {}),
               lastRuntimeEvent: "provider.steerTurn",
             };
-            yield* requireRetainedTurnDispatch(persistenceInput, "ProviderService.steerTurn");
-            yield* persistStartedTurn(persistenceInput);
+            yield* commitStartedTurn(persistenceInput, "ProviderService.steerTurn");
             return turn;
           }),
         );
@@ -4494,8 +4520,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
               ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
               lastRuntimeEvent: "provider.startReview",
             };
-            yield* requireRetainedTurnDispatch(persistenceInput, "ProviderService.startReview");
-            yield* persistStartedTurn(persistenceInput);
+            yield* commitStartedTurn(persistenceInput, "ProviderService.startReview");
             return turn;
           }),
         );
@@ -5715,11 +5740,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
             ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
             lastRuntimeEvent: "provider.startClaudeCompaction",
           };
-          yield* requireRetainedTurnDispatch(
-            persistenceInput,
-            "ProviderService.startClaudeCompaction",
-          );
-          yield* persistStartedTurn(persistenceInput);
+          yield* commitStartedTurn(persistenceInput, "ProviderService.startClaudeCompaction");
           return turn;
         }),
       );

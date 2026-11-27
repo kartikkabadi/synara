@@ -11789,6 +11789,124 @@ routing.layer("ProviderServiceLive dispatch exit floor", (it) => {
   );
 });
 
+it.effect("returns a retired outcome when the session exit wins the binding lock", () =>
+  Effect.gen(function* () {
+    const threadId = asThreadId("dispatch-exit-lock-race");
+    const exitHeldLock = yield* Deferred.make<void>();
+    const releaseExit = yield* Deferred.make<void>();
+    let exitGateArmed = false;
+    let exitGateConsumed = false;
+
+    const runtimeRepositoryLayer = ProviderSessionRuntimeRepositoryLive.pipe(
+      Layer.provide(SqlitePersistenceMemory),
+    );
+    const directoryLayer = ProviderSessionDirectoryLive.pipe(Layer.provide(runtimeRepositoryLayer));
+    // Park the exit handler's binding write inside the binding lock, before it
+    // advances the generation floor: the one window the pre-lock check misses.
+    const gatedDirectoryLayer = Layer.effect(
+      ProviderSessionDirectory,
+      Effect.gen(function* () {
+        const directory = yield* ProviderSessionDirectory;
+        return {
+          ...directory,
+          upsert: (binding) => {
+            const writesExit =
+              (binding.runtimePayload as Record<string, unknown> | undefined)?.lastRuntimeEvent ===
+              "session.exited";
+            if (exitGateArmed && !exitGateConsumed && writesExit) {
+              exitGateConsumed = true;
+              return Deferred.succeed(exitHeldLock, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseExit)),
+                Effect.andThen(directory.upsert(binding)),
+              );
+            }
+            return directory.upsert(binding);
+          },
+        } satisfies ProviderSessionDirectoryShape;
+      }),
+    ).pipe(Layer.provide(directoryLayer));
+
+    const codex = makeFakeCodexAdapter("codex");
+    const registry: typeof ProviderAdapterRegistry.Service = {
+      getByProvider: (provider) =>
+        provider === "codex"
+          ? Effect.succeed(codex.adapter)
+          : Effect.fail(new ProviderUnsupportedError({ provider })),
+      listProviders: () => Effect.succeed(["codex"]),
+    };
+    const providerLayer = Layer.mergeAll(
+      makeProviderServiceLive().pipe(
+        Layer.provide(Layer.succeed(ProviderAdapterRegistry, registry)),
+        Layer.provide(gatedDirectoryLayer),
+        Layer.provide(ServerSettingsService.layerTest()),
+      ),
+      gatedDirectoryLayer,
+      NodeServices.layer,
+    );
+
+    yield* Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      yield* provider.startSession(threadId, {
+        threadId,
+        provider: "codex",
+        runtimeMode: "full-access",
+      });
+      yield* codex.waitForRuntimeSubscribers();
+      const binding = Option.getOrThrow(yield* directory.getBinding(threadId));
+
+      // Dispatch A is already in flight and waiting on the adapter.
+      const reply = codex.sendTurn.getMockImplementation();
+      assert.ok(reply);
+      const dispatchInFlight = yield* Deferred.make<void>();
+      const releaseAdapterReply = yield* Deferred.make<void>();
+      codex.sendTurn.mockImplementationOnce((input) =>
+        Deferred.succeed(dispatchInFlight, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseAdapterReply)),
+          Effect.andThen(reply(input)),
+        ),
+      );
+      const send = yield* provider
+        .sendTurn({ threadId, input: "raced" })
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(dispatchInFlight);
+
+      // The exit enters the binding lock first and has not advanced the floor.
+      exitGateArmed = true;
+      codex.emit({
+        type: "session.exited",
+        eventId: asEventId("dispatch-exit-lock-race-event"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: binding.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { exitKind: "graceful" },
+      });
+      yield* Deferred.await(exitHeldLock);
+
+      // The adapter replies now: the pre-lock retirement check still passes,
+      // and the persist queues behind the exit's lock.
+      yield* Deferred.succeed(releaseAdapterReply, undefined);
+      yield* sleep(20);
+      yield* Deferred.succeed(releaseExit, undefined);
+
+      const outcome = yield* Fiber.join(send);
+      assert.equal(outcome._tag, "Failure");
+      if (outcome._tag === "Failure") {
+        assert.equal(outcome.failure._tag, "ProviderTurnRetiredError");
+      }
+
+      // The turn died with the session, so the row never claims it.
+      const after = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.notEqual(after.status, "running");
+      assert.notEqual(
+        asRuntimePayloadRecord(after.runtimePayload).activeTurnId,
+        `turn-${String(threadId)}`,
+      );
+    }).pipe(Effect.provide(providerLayer));
+  }),
+);
+
 const idleSweep = makeProviderServiceLayer({ runtimeIdleStopMs: 60_000 });
 idleSweep.layer("ProviderServiceLive idle sweep ownership", (it) => {
   it.effect("claims stop-in-flight and cleanup before an idle sweep tears down", () =>
