@@ -38,6 +38,7 @@ import {
   OrchestrationProjectionPipelineLive,
 } from "./ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQuery.ts";
+import { threadHasInFlightTurn } from "../commandInvariants.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import {
@@ -498,6 +499,93 @@ it.layer(
       assert.equal(reloaded.latestTurn?.state, "completed");
       assert.equal(reloaded.session?.status, "ready");
       assert.equal(reloaded.session?.activeTurnId, null);
+    }),
+  );
+
+  it.effect("does not revive a pending turn start when an interrupted rebuild replays", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const snapshotQuery = yield* ProjectionSnapshotQuery;
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.makeUnsafe("project-interrupted-rebuild");
+      const threadId = ThreadId.makeUnsafe("thread-interrupted-rebuild");
+      const turnId = TurnId.makeUnsafe("turn-interrupted-rebuild");
+      const createdAt = "2026-10-14T00:00:00.000Z";
+
+      yield* eventStore.append({
+        type: "project.created",
+        ...envelope("evt-interrupted-project", "cmd-interrupted-project"),
+        ...projectCreated(projectId, "Interrupted", "/tmp/interrupted-rebuild", createdAt),
+      });
+      yield* eventStore.append({
+        type: "thread.created",
+        ...envelope("evt-interrupted-thread", "cmd-interrupted-thread"),
+        ...threadCreated(
+          threadId,
+          projectId,
+          "Interrupted rebuild",
+          { provider: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+      yield* eventStore.append({
+        type: "thread.turn-start-requested",
+        ...envelope("evt-interrupted-start", "cmd-interrupted-start"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: createdAt,
+        payload: {
+          threadId,
+          messageId: MessageId.makeUnsafe("message-interrupted-start"),
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt,
+        },
+      });
+      yield* eventStore.append({
+        type: "thread.session-set",
+        ...envelope("evt-interrupted-running", "cmd-interrupted-running"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: "2026-10-14T00:01:00.000Z",
+        payload: {
+          threadId,
+          session: codexSession(threadId, "running", turnId, "2026-10-14T00:01:00.000Z"),
+        },
+      });
+      yield* eventStore.append({
+        type: "thread.session-set",
+        ...envelope("evt-interrupted-ready", "cmd-interrupted-ready"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: "2026-10-14T00:02:00.000Z",
+        payload: {
+          threadId,
+          session: codexSession(threadId, "ready", null, "2026-10-14T00:02:00.000Z"),
+        },
+      });
+
+      yield* projectionPipeline.bootstrap;
+      const pendingRows = () =>
+        sql<{ readonly pending: number }>`
+          SELECT COUNT(*) AS pending
+          FROM projection_turns
+          WHERE thread_id = ${threadId} AND turn_id IS NULL
+        `;
+      assert.deepEqual(yield* pendingRows(), [{ pending: 0 }]);
+
+      // Crash window: the rows committed but the batch cursor did not, so the next start
+      // replays from the request whose turn already completed.
+      yield* sql`UPDATE projection_state SET last_applied_sequence = 2`;
+      yield* projectionPipeline.bootstrap;
+
+      assert.deepEqual(yield* pendingRows(), [{ pending: 0 }]);
+      const snapshot = yield* snapshotQuery.getSnapshot();
+      const rebuilt = snapshot.threads.find((thread) => thread.id === threadId)!;
+      assert.equal(rebuilt.latestTurn?.turnId, turnId);
+      assert.equal(rebuilt.latestTurn?.state, "completed");
+      assert.equal(threadHasInFlightTurn(rebuilt), false);
     }),
   );
 

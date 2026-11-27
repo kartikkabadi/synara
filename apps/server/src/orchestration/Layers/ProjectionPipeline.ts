@@ -1560,6 +1560,20 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
           // The same acceptance decision as the thread shell and session row: a refused
           // update must not open, reopen or settle a turn row either.
           if (!(yield* acceptsSessionSet(event))) {
+            // A running report for a turn this thread already finished proves the message
+            // that left a pending start marker was consumed. A rebuild can replay that
+            // request after the turn row exists, and the marker would otherwise outlive the
+            // turn and block Undo forever.
+            if (session.status === "running" && session.activeTurnId != null) {
+              const pendingTurnStart =
+                yield* projectionTurnRepository.getPendingTurnStartByThreadId({ threadId });
+              if (
+                Option.isSome(pendingTurnStart) &&
+                pendingTurnStart.value.requestedAt <= session.updatedAt
+              ) {
+                yield* projectionTurnRepository.deletePendingTurnStartByThreadId({ threadId });
+              }
+            }
             return;
           }
           if (session.status === "starting" && pendingResumeMessageId !== undefined) {
@@ -2582,8 +2596,10 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
         deletedThreadIds: new Set<string>(),
         prunedThreadRelativePaths: new Map<string, Set<string>>(),
       };
-      // One transaction per event: the members read each other's rows to decide acceptance,
-      // so an event applied later in the batch must see what its predecessors committed.
+      // One transaction per event, holding that event's rows and its cursors together: the
+      // members read each other's rows to decide acceptance, so an event applied later must
+      // see what its predecessors committed, and a crash must never leave rows without the
+      // cursor that proves they were applied.
       for (const event of events) {
         yield* sql.withTransaction(
           Effect.gen(function* () {
@@ -2593,21 +2609,19 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
                 yield* projector.apply(event, attachmentSideEffects);
               }
             }
+            for (const [index, projector] of group.entries()) {
+              if (event.sequence <= (cursors[index] ?? 0)) continue;
+              yield* projectionStateRepository.upsert({
+                projector: projector.name,
+                lastAppliedSequence: event.sequence,
+                updatedAt: event.occurredAt,
+              });
+            }
           }),
         );
       }
       yield* sql.withTransaction(
         Effect.gen(function* () {
-          // Members that are already ahead keep their cursor: a group replay only moves
-          // each member forward through events it had not applied.
-          for (const [index, projector] of group.entries()) {
-            if ((cursors[index] ?? 0) >= lastEvent.sequence) continue;
-            yield* projectionStateRepository.upsert({
-              projector: projector.name,
-              lastAppliedSequence: lastEvent.sequence,
-              updatedAt: lastEvent.occurredAt,
-            });
-          }
           for (const threadId of attachmentSideEffects.deletedThreadIds) {
             yield* managedAttachments.markCleanupByThread({
               ownerThreadId: threadId,
