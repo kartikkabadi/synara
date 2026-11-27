@@ -2,11 +2,7 @@ import { useTranslation } from "~/i18n";
 import { OrchestrationThreadActivity, type TurnId } from "@synara/contracts";
 import { useMemo } from "react";
 import { setsEqual, useStableValue } from "../../hooks/useStableValue";
-import {
-  deriveSubagentTaskEnds,
-  deriveWorkLogEntries,
-  isThreadLive,
-} from "../../session-logic";
+import { deriveSubagentTaskEnds, deriveWorkLogEntries, isThreadLive } from "../../session-logic";
 import { useStore } from "../../store";
 import type { Thread } from "../../types";
 import { useWorkflowRunUiThreadState } from "../../workflowRunUiStore";

@@ -1898,9 +1898,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             onNone: () =>
               Ref.modify(
                 executionState,
-                (
-                  state,
-                ): readonly [DispatchTimeoutDecision, OrchestrationCommandExecutionState] =>
+                (state): readonly [DispatchTimeoutDecision, OrchestrationCommandExecutionState] =>
                   canTransitionOrchestrationCommandExecution(state, "abandoned")
                     ? [{ kind: "abandon" }, "abandoned"]
                     : [{ kind: "wait" }, state],

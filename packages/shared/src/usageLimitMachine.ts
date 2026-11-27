@@ -74,9 +74,9 @@ export const USAGE_LIMIT_RECOVERY_EDGES: ReadonlyArray<UsageLimitRecoveryEdge> =
   { from: "resuming", event: "started", to: "resuming" },
   { from: "resuming", event: "finish", to: "cleared" },
   // A stop owns the turn it targets from any armed state.
-  ...USAGE_LIMIT_RECOVERY_STATES.filter(
-    (state) => state !== "none" && state !== "cancelled",
-  ).map((from) => ({ from, event: "cancel-turn" as const, to: "cancelled" as const })),
+  ...USAGE_LIMIT_RECOVERY_STATES.filter((state) => state !== "none" && state !== "cancelled").map(
+    (from) => ({ from, event: "cancel-turn" as const, to: "cancelled" as const }),
+  ),
   ...USAGE_LIMIT_RECOVERY_STATES.map((from) => ({
     from,
     event: "cancel" as const,
@@ -137,7 +137,10 @@ export function resolveUsageLimitRecoveryState(
   if (recovery?.state === "resuming") return "resuming";
   if (recovery != null) return "waiting";
   if (evidence.usageLimitRecoverySource != null) return "source-admitted";
-  if (evidence.usageLimitRecoveryCancelledTurnId != null || evidence.usageLimitRecoveryCancelledAt != null) {
+  if (
+    evidence.usageLimitRecoveryCancelledTurnId != null ||
+    evidence.usageLimitRecoveryCancelledAt != null
+  ) {
     return "cancelled";
   }
   if (evidence.usageLimitRecoveryLastResetAt != null) return "cleared";

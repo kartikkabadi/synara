@@ -82,9 +82,7 @@ describe("delivery mode match machine", () => {
           continue;
         }
         expect(deliveryMatchStatesAfter(from, event), `${from} on ${event}`).toHaveLength(1);
-        expect(nextDeliveryMatchState(from, event)).toBe(
-          deliveryMatchStatesAfter(from, event)[0],
-        );
+        expect(nextDeliveryMatchState(from, event)).toBe(deliveryMatchStatesAfter(from, event)[0]);
       }
     }
   });
@@ -95,9 +93,7 @@ describe("delivery mode match machine", () => {
   });
 
   it("keeps a settled unmatched turn claiming one later request", () => {
-    expect(nextDeliveryMatchState("awaiting-request", "turn-settle")).toBe(
-      "settled-unmatched",
-    );
+    expect(nextDeliveryMatchState("awaiting-request", "turn-settle")).toBe("settled-unmatched");
     expect(nextDeliveryMatchState("settled-unmatched", "request")).toBe("settled-unmatched");
   });
 

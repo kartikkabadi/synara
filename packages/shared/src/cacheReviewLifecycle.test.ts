@@ -35,9 +35,7 @@ const LEGAL: ReadonlyArray<readonly [ClaudeCacheReviewStatus, ClaudeCacheReviewE
 
 describe("claude cache review machine", () => {
   it("declares exactly the contract statuses", () => {
-    expect(CLAUDE_CACHE_REVIEW_STATUSES).toEqual(
-      PendingClaudeCacheReview.fields.status.literals,
-    );
+    expect(CLAUDE_CACHE_REVIEW_STATUSES).toEqual(PendingClaudeCacheReview.fields.status.literals);
     expect(CLAUDE_CACHE_REVIEW_STATUSES).toEqual([
       "pending",
       "responding",

@@ -66,9 +66,9 @@ export function checkpointRevertStatesAfter(
   from: CheckpointRevertState,
   event: CheckpointRevertEvent,
 ): ReadonlyArray<CheckpointRevertState> {
-  return CHECKPOINT_REVERT_EDGES.filter(
-    (edge) => edge.from === from && edge.event === event,
-  ).map((edge) => edge.to);
+  return CHECKPOINT_REVERT_EDGES.filter((edge) => edge.from === from && edge.event === event).map(
+    (edge) => edge.to,
+  );
 }
 
 /** Only `started` blocks new work; succeeded and failed are both settled. */
@@ -77,9 +77,7 @@ export function isCheckpointRevertInProgress(state: CheckpointRevertState): bool
 }
 
 /** The activity kind a state is recorded as, or null for idle. */
-export function checkpointRevertActivityKind(
-  state: CheckpointRevertState,
-): string | null {
+export function checkpointRevertActivityKind(state: CheckpointRevertState): string | null {
   switch (state) {
     case "idle":
       return null;

@@ -79,11 +79,9 @@ export interface ThreadBusyEvidence {
   readonly hasPendingTurn?: boolean | null | undefined;
 }
 
-const isRunningTurnState = (state: string | null | undefined): boolean =>
-  state === "running";
+const isRunningTurnState = (state: string | null | undefined): boolean => state === "running";
 
-const isPendingTurnState = (state: string | null | undefined): boolean =>
-  state === "pending";
+const isPendingTurnState = (state: string | null | undefined): boolean => state === "pending";
 
 /**
  * Classify a thread from the evidence its caller already holds. Unknown status strings

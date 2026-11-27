@@ -16,7 +16,9 @@ import {
   type UsageLimitRecoveryState,
 } from "./usageLimitMachine";
 
-const LEGAL: ReadonlyArray<readonly [UsageLimitRecoveryState, UsageLimitRecoveryEvent, UsageLimitRecoveryState]> = [
+const LEGAL: ReadonlyArray<
+  readonly [UsageLimitRecoveryState, UsageLimitRecoveryEvent, UsageLimitRecoveryState]
+> = [
   ["none", "admit-source", "source-admitted"],
   ["source-admitted", "schedule", "waiting"],
   ["waiting", "resume", "resuming"],
@@ -128,9 +130,9 @@ describe("reset window and cancel guards", () => {
       false,
     );
     // Unparseable evidence never claims a window was handled.
-    expect(
-      isUsageLimitResetWindowHandled({ handledResetAt: "nope", resetAt: "2026-01-02" }),
-    ).toBe(false);
+    expect(isUsageLimitResetWindowHandled({ handledResetAt: "nope", resetAt: "2026-01-02" })).toBe(
+      false,
+    );
   });
 
   it("scopes a cancel to its turn, with the legacy timestamp fallback", () => {

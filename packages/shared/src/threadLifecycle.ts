@@ -71,7 +71,9 @@ export function canTransitionThreadSessionStatus(
   from: OrchestrationSessionStatus,
   to: OrchestrationSessionStatus,
 ): boolean {
-  return (THREAD_SESSION_TRANSITIONS[from] as ReadonlyArray<OrchestrationSessionStatus>).includes(to);
+  return (THREAD_SESSION_TRANSITIONS[from] as ReadonlyArray<OrchestrationSessionStatus>).includes(
+    to,
+  );
 }
 
 /** Internal turn state: the contract's displayed states plus the pre-start placeholder. */
@@ -124,7 +126,9 @@ export function nextRunningThreadTurnState(state: ThreadTurnState): ThreadTurnSt
 }
 
 /** Contract-safe display state: the placeholder is shown as running, never as pending. */
-export function toOrchestrationLatestTurnState(state: ThreadTurnState): OrchestrationLatestTurnState {
+export function toOrchestrationLatestTurnState(
+  state: ThreadTurnState,
+): OrchestrationLatestTurnState {
   switch (state) {
     case "pending":
       return "running";
@@ -166,7 +170,9 @@ export function isThreadLive(
     case "running":
       return sessionStatus === "running" || turnRunning;
     case "startingOrRunning":
-      return sessionStatus === "starting" || isThreadLive("running", sessionStatus, latestTurnState);
+      return (
+        sessionStatus === "starting" || isThreadLive("running", sessionStatus, latestTurnState)
+      );
     case "open":
       return (
         (sessionStatus != null &&

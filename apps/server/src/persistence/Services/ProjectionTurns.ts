@@ -105,7 +105,9 @@ export function projectionTurnRowViolation(
 }
 
 /** The phase a row carries. Throws when the row is not a legal phase. */
-export function projectionTurnPhaseOf(row: Pick<ProjectionTurn, "turnId" | "state">): ProjectionTurnPhase {
+export function projectionTurnPhaseOf(
+  row: Pick<ProjectionTurn, "turnId" | "state">,
+): ProjectionTurnPhase {
   const violation = projectionTurnRowViolation(row);
   if (violation !== null) {
     throw new Error(`projection turn row is not a legal phase: ${violation}`);

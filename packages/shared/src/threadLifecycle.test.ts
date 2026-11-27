@@ -140,9 +140,7 @@ describe("thread liveness variants", () => {
         expect(isThreadLive("open", status, turnState), label).toBe(
           Boolean(status && status !== "idle" && status !== "stopped") || turnState === "running",
         );
-        expect(isThreadLive("runtimeRetired", status, turnState), label).toBe(
-          status === "stopped",
-        );
+        expect(isThreadLive("runtimeRetired", status, turnState), label).toBe(status === "stopped");
         expect(isThreadLive("subagentAlive", status, turnState), label).toBe(
           status != null && status !== "stopped",
         );

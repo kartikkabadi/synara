@@ -73,9 +73,7 @@ describe("orchestration command execution machine", () => {
     for (const from of states) {
       for (const to of states) {
         expect(canTransitionOrchestrationCommandExecution(from, to), `${from} -> ${to}`).toBe(
-          (
-            ORCHESTRATION_COMMAND_EXECUTION_TRANSITIONS[from] as ReadonlyArray<string>
-          ).includes(to),
+          (ORCHESTRATION_COMMAND_EXECUTION_TRANSITIONS[from] as ReadonlyArray<string>).includes(to),
         );
       }
     }

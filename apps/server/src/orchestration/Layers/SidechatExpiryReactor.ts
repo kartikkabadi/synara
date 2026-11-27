@@ -10,10 +10,7 @@ import {
   sidechatExpiryMs,
   type SidechatExpiryTimerClock,
 } from "@synara/shared/sidechatExpiry";
-import {
-  resolveSidechatState,
-  sidechatThreadRunningEvidence,
-} from "@synara/shared/sidechatState";
+import { resolveSidechatState, sidechatThreadRunningEvidence } from "@synara/shared/sidechatState";
 import { isSidechatThread } from "@synara/shared/sidechatThread";
 import { Cause, Duration, Effect, Layer, Schedule, Stream } from "effect";
 

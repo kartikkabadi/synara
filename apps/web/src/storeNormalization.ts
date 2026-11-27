@@ -750,11 +750,7 @@ function shouldRetainLiveUserMessageForHotPath(
 ): boolean {
   const latestTurn = previousThread.latestTurn;
   if (latestTurn && message.turnId != null && message.turnId === latestTurn.turnId) {
-    return isThreadLive(
-      "running",
-      previousThread.session?.orchestrationStatus,
-      latestTurn.state,
-    );
+    return isThreadLive("running", previousThread.session?.orchestrationStatus, latestTurn.state);
   }
   const createdAtMs = Date.parse(message.createdAt);
   return (

@@ -25,12 +25,7 @@
 // `abandoned` is not a failure: the caller times out, but the command may still commit if the
 // worker already started it. That is why in-flight never moves to abandoned.
 
-export const ORCHESTRATION_ENGINE_PHASES = [
-  "running",
-  "quiescing",
-  "draining",
-  "stopped",
-] as const;
+export const ORCHESTRATION_ENGINE_PHASES = ["running", "quiescing", "draining", "stopped"] as const;
 
 export type OrchestrationEnginePhase = (typeof ORCHESTRATION_ENGINE_PHASES)[number];
 
@@ -61,11 +56,7 @@ export function isTerminalOrchestrationEnginePhase(phase: OrchestrationEnginePha
   return ORCHESTRATION_ENGINE_PHASE_TRANSITIONS[phase].length === 0;
 }
 
-export const ORCHESTRATION_COMMAND_EXECUTION_STATES = [
-  "queued",
-  "in-flight",
-  "abandoned",
-] as const;
+export const ORCHESTRATION_COMMAND_EXECUTION_STATES = ["queued", "in-flight", "abandoned"] as const;
 
 export type OrchestrationCommandExecutionState =
   (typeof ORCHESTRATION_COMMAND_EXECUTION_STATES)[number];
@@ -84,9 +75,9 @@ export function canTransitionOrchestrationCommandExecution(
   to: OrchestrationCommandExecutionState,
 ): boolean {
   return (
-    ORCHESTRATION_COMMAND_EXECUTION_TRANSITIONS[from] as ReadonlyArray<
-      OrchestrationCommandExecutionState
-    >
+    ORCHESTRATION_COMMAND_EXECUTION_TRANSITIONS[
+      from
+    ] as ReadonlyArray<OrchestrationCommandExecutionState>
   ).includes(to);
 }
 

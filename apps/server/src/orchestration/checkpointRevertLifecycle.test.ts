@@ -30,7 +30,9 @@ function activity(kind: string, createdAt: string, sequence = 1) {
   };
 }
 
-const LEGAL: ReadonlyArray<readonly [CheckpointRevertState, CheckpointRevertEvent, CheckpointRevertState]> = [
+const LEGAL: ReadonlyArray<
+  readonly [CheckpointRevertState, CheckpointRevertEvent, CheckpointRevertState]
+> = [
   ["idle", "start", "started"],
   ["started", "succeed", "succeeded"],
   ["started", "fail", "failed"],
@@ -56,10 +58,7 @@ describe("checkpoint revert machine", () => {
 
   it("rejects every illegal edge in the matrix", () => {
     const legal = new Set(
-      LEGAL.map(([from, , to]) => `${from}:${to}`).concat([
-        "succeeded:succeeded",
-        "failed:failed",
-      ]),
+      LEGAL.map(([from, , to]) => `${from}:${to}`).concat(["succeeded:succeeded", "failed:failed"]),
     );
     for (const from of CHECKPOINT_REVERT_STATES) {
       for (const to of CHECKPOINT_REVERT_STATES) {
@@ -80,12 +79,7 @@ describe("checkpoint revert machine", () => {
 describe("resolveCheckpointRevertState", () => {
   it("reads idle with no lifecycle activity", () => {
     expect(resolveCheckpointRevertState([], NOW)).toBe("idle");
-    expect(
-      resolveCheckpointRevertState(
-        [activity("tool.completed", RECENT, 1)],
-        NOW,
-      ),
-    ).toBe("idle");
+    expect(resolveCheckpointRevertState([activity("tool.completed", RECENT, 1)], NOW)).toBe("idle");
   });
 
   it("reads the newest lifecycle activity by sequence, then time, then id", () => {
@@ -124,10 +118,7 @@ describe("resolveCheckpointRevertState", () => {
       ),
     ).toBe(false);
     expect(
-      resolveCheckpointRevertState(
-        [activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, STALE)],
-        NOW,
-      ),
+      resolveCheckpointRevertState([activity(CHECKPOINT_REVERT_STARTED_ACTIVITY_KIND, STALE)], NOW),
     ).toBe("failed");
   });
 

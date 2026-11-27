@@ -28,12 +28,7 @@
 //   nothing else: the settlement column is never cleared as an incidental spread, and a
 //   thread that was not settled keeps its reminder without touching settlement at all.
 
-export const THREAD_SETTLEMENT_STATES = [
-  "unsettled",
-  "settled",
-  "snoozed",
-  "reminded",
-] as const;
+export const THREAD_SETTLEMENT_STATES = ["unsettled", "settled", "snoozed", "reminded"] as const;
 
 export type ThreadSettlementState = (typeof THREAD_SETTLEMENT_STATES)[number];
 
@@ -81,9 +76,9 @@ export function threadSettlementStatesAfter(
   from: ThreadSettlementState,
   event: ThreadSettlementEvent,
 ): ReadonlyArray<ThreadSettlementState> {
-  return THREAD_SETTLEMENT_EDGES.filter(
-    (edge) => edge.from === from && edge.event === event,
-  ).map((edge) => edge.to);
+  return THREAD_SETTLEMENT_EDGES.filter((edge) => edge.from === from && edge.event === event).map(
+    (edge) => edge.to,
+  );
 }
 
 export function canApplyThreadSettlementEvent(

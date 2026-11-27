@@ -11,8 +11,13 @@ import {
 } from "./turnLifecycle.ts";
 
 const statuses = OrchestrationSessionStatus.literals;
-const existingStates = ["pending", "running", "interrupted", "completed", "error"] as const satisfies
-  ReadonlyArray<TurnState>;
+const existingStates = [
+  "pending",
+  "running",
+  "interrupted",
+  "completed",
+  "error",
+] as const satisfies ReadonlyArray<TurnState>;
 
 /** The settlement rule before the transition guard, kept here as the behavior oracle. */
 function settlementOracle(
@@ -135,7 +140,11 @@ describe("latest turn display state", () => {
       readonly turn: Pick<OrchestrationLatestTurn, "state" | "completedAt">;
       readonly terminal: boolean;
     }> = [
-      { name: "running, open", turn: { ...base, state: "running", completedAt: null }, terminal: false },
+      {
+        name: "running, open",
+        turn: { ...base, state: "running", completedAt: null },
+        terminal: false,
+      },
       {
         name: "completed with time",
         turn: { ...base, state: "completed", completedAt: "2026-07-14T12:01:00.000Z" },

@@ -69,9 +69,9 @@ describe("thread busy machine", () => {
 describe("resolveThreadBusyState", () => {
   it("reads idle when the thread holds no evidence", () => {
     expect(resolveThreadBusyState({})).toBe("idle");
-    expect(
-      resolveThreadBusyState({ sessionStatus: "stopped", latestTurnState: "completed" }),
-    ).toBe("idle");
+    expect(resolveThreadBusyState({ sessionStatus: "stopped", latestTurnState: "completed" })).toBe(
+      "idle",
+    );
   });
 
   it("reads pending for admitted work that has not started", () => {
@@ -91,9 +91,9 @@ describe("resolveThreadBusyState", () => {
     expect(resolveThreadBusyState({ hasPendingApprovals: true })).toBe("waiting");
     expect(resolveThreadBusyState({ hasPendingUserInput: true })).toBe("waiting");
     // The question is the most specific fact, even while the runtime is live.
-    expect(
-      resolveThreadBusyState({ sessionStatus: "running", hasPendingUserInput: true }),
-    ).toBe("waiting");
+    expect(resolveThreadBusyState({ sessionStatus: "running", hasPendingUserInput: true })).toBe(
+      "waiting",
+    );
   });
 
   it("matches the projected thread shape", () => {
@@ -103,8 +103,6 @@ describe("resolveThreadBusyState", () => {
         latestTurn: { state: "running" },
       }),
     ).toBe("live");
-    expect(
-      threadBusyState({ session: null, latestTurn: { state: "completed" } }),
-    ).toBe("idle");
+    expect(threadBusyState({ session: null, latestTurn: { state: "completed" } })).toBe("idle");
   });
 });

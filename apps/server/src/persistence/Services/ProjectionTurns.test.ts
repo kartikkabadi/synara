@@ -112,7 +112,9 @@ describe("projection turn row identity", () => {
     expect(projectionTurnRowViolation(row({ turnId: null, state: "completed" }))).toBe(
       "started-state-without-turn-id",
     );
-    expect(projectionTurnRowViolation(row({ state: "pending" }))).toBe("pending-state-with-turn-id");
+    expect(projectionTurnRowViolation(row({ state: "pending" }))).toBe(
+      "pending-state-with-turn-id",
+    );
   });
 
   it("reports the phase of a legal row and refuses an illegal one", () => {
@@ -128,7 +130,9 @@ describe("projection turn row identity", () => {
     expect(placeholder.kind).toBe("pending-start");
     expect(placeholder.row.turnId).toBeNull();
 
-    const started = classifyProjectionTurn(row({ state: "completed", completedAt: "2026-07-14T12:01:00.000Z" }));
+    const started = classifyProjectionTurn(
+      row({ state: "completed", completedAt: "2026-07-14T12:01:00.000Z" }),
+    );
     expect(started.kind).toBe("started");
     if (started.kind === "started") {
       expect(started.row.turnId).toBe("turn-1");

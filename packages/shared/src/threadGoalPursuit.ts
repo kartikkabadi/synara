@@ -66,9 +66,9 @@ export function threadGoalPursuitStatesAfter(
   from: ThreadGoalPursuitState,
   event: ThreadGoalPursuitEvent,
 ): ReadonlyArray<ThreadGoalPursuitState> {
-  return THREAD_GOAL_PURSUIT_EDGES.filter(
-    (edge) => edge.from === from && edge.event === event,
-  ).map((edge) => edge.to);
+  return THREAD_GOAL_PURSUIT_EDGES.filter((edge) => edge.from === from && edge.event === event).map(
+    (edge) => edge.to,
+  );
 }
 
 export function canTransitionThreadGoalPursuit(

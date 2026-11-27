@@ -5,9 +5,7 @@
 
 import { WS_STREAM_LIMITS, type ThreadId } from "@synara/contracts";
 import { useSyncExternalStore } from "react";
-import {
-  isThreadLive,
-} from "./session-logic";
+import { isThreadLive } from "./session-logic";
 import { useStore } from "./store";
 import type { AppState } from "./storeState";
 

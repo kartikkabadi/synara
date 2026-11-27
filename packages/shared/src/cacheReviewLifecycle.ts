@@ -99,9 +99,9 @@ export function claudeCacheReviewStatesAfter(
   from: ClaudeCacheReviewStatus,
   event: ClaudeCacheReviewEvent,
 ): ReadonlyArray<ClaudeCacheReviewState> {
-  return CLAUDE_CACHE_REVIEW_EDGES.filter(
-    (edge) => edge.from === from && edge.event === event,
-  ).map((edge) => edge.to);
+  return CLAUDE_CACHE_REVIEW_EDGES.filter((edge) => edge.from === from && edge.event === event).map(
+    (edge) => edge.to,
+  );
 }
 
 /** True when the machine declares this event from this status. */

@@ -2871,10 +2871,7 @@ const make = Effect.gen(function* () {
 
       if (isRowMakingProviderRuntimeEvent(event)) {
         for (const state of segmentStateByThreadId.get(thread.id)?.values() ?? []) {
-          const next = nextAssistantSegmentState(
-            assistantSegmentStateFrom(state),
-            "row-making",
-          );
+          const next = nextAssistantSegmentState(assistantSegmentStateFrom(state), "row-making");
           state.hasText = next !== "empty";
           state.splitPending = next === "boundary";
         }
@@ -3533,10 +3530,7 @@ const make = Effect.gen(function* () {
           segmentState.lastSequence === runtimeSequence
             ? segmentState.lastStartedNewSegment === true
             : startsNewAssistantSegment(segmentStateBeforeDelta);
-        const segmentStateAfterDelta = nextAssistantSegmentState(
-          segmentStateBeforeDelta,
-          "delta",
-        );
+        const segmentStateAfterDelta = nextAssistantSegmentState(segmentStateBeforeDelta, "delta");
         const segmentStartedAt = startsNewSegment ? now : undefined;
         segmentState.hasText = segmentStateAfterDelta !== "empty";
         segmentState.splitPending = segmentStateAfterDelta === "boundary";

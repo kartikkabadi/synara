@@ -3,9 +3,7 @@ import type {
   OrchestrationThreadShell,
   ProjectManagedWorker,
 } from "@synara/contracts";
-import {
-  canSessionAnswerPendingRequests,
-} from "@synara/shared/groupThreadState";
+import { canSessionAnswerPendingRequests } from "@synara/shared/groupThreadState";
 import {
   type ThreadBusyState,
   isThreadAwaitingUser,
@@ -64,14 +62,10 @@ export function resolveHubWorkLifecycle(
     shell != null &&
     (shell.hasPendingApprovals === true || shell.hasPendingUserInput === true) &&
     canSessionAnswerPendingRequests(shell.session);
-  const busyState: ThreadBusyState = shell
-    ? shellBusyState(shell, awaitingUserActionable)
-    : "idle";
+  const busyState: ThreadBusyState = shell ? shellBusyState(shell, awaitingUserActionable) : "idle";
   const waiting = shell != null && isThreadAwaitingUser(busyState);
   const busy =
-    shell != null &&
-    shell.archivedAt === null &&
-    (hasPendingTurn || isThreadBusyState(busyState));
+    shell != null && shell.archivedAt === null && (hasPendingTurn || isThreadBusyState(busyState));
   // Cancelling the delegated task does not prevent a person from reopening its thread.
   if (record.state === "cancelled") return { state: "cancelled", slotHeld: Boolean(busy) };
   if (!shell) return { state: "failed", slotHeld: false };

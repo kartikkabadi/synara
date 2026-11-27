@@ -64,7 +64,11 @@ interface PendingInteractionEdge {
  */
 export const PENDING_INTERACTION_EDGES: ReadonlyArray<PendingInteractionEdge> = [
   // A request, including a new lifecycle generation reusing a request id.
-  ...PENDING_INTERACTION_STATUSES.map((from) => ({ from, event: "request" as const, to: "pending" as const })),
+  ...PENDING_INTERACTION_STATUSES.map((from) => ({
+    from,
+    event: "request" as const,
+    to: "pending" as const,
+  })),
   // Claiming an answer that is not in flight, or reclaiming one whose grace window expired.
   { from: "pending", event: "claim", to: "responding" },
   { from: "retryable", event: "claim", to: "responding" },
@@ -75,8 +79,16 @@ export const PENDING_INTERACTION_EDGES: ReadonlyArray<PendingInteractionEdge> = 
   { from: "responding", event: "response-failed", to: "uncertain" },
   { from: "responding", event: "response-failed", to: "confirmed" },
   // The provider settled the request, or a stale callback proved no answer was in flight.
-  ...PENDING_INTERACTION_STATUSES.map((from) => ({ from, event: "resolve" as const, to: "confirmed" as const })),
-  ...PENDING_INTERACTION_STATUSES.map((from) => ({ from, event: "stale" as const, to: "confirmed" as const })),
+  ...PENDING_INTERACTION_STATUSES.map((from) => ({
+    from,
+    event: "resolve" as const,
+    to: "confirmed" as const,
+  })),
+  ...PENDING_INTERACTION_STATUSES.map((from) => ({
+    from,
+    event: "stale" as const,
+    to: "confirmed" as const,
+  })),
 ];
 
 const PENDING_INTERACTION_STATUS_SET: ReadonlySet<string> = new Set(PENDING_INTERACTION_STATUSES);
@@ -94,9 +106,9 @@ export function pendingInteractionStatusesAfter(
   status: PendingInteractionStatus,
   event: PendingInteractionEvent,
 ): ReadonlyArray<PendingInteractionStatus> {
-  return PENDING_INTERACTION_EDGES.filter((edge) => edge.from === status && edge.event === event).map(
-    (edge) => edge.to,
-  );
+  return PENDING_INTERACTION_EDGES.filter(
+    (edge) => edge.from === status && edge.event === event,
+  ).map((edge) => edge.to);
 }
 
 /** Statuses that declare `event`, in declaration order; the partitions below must agree. */

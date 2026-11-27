@@ -14,7 +14,9 @@ import {
   type ThreadGoalPursuitState,
 } from "./threadGoalPursuit";
 
-const LEGAL: ReadonlyArray<readonly [ThreadGoalPursuitState, ThreadGoalPursuitEvent, ThreadGoalPursuitState]> = [
+const LEGAL: ReadonlyArray<
+  readonly [ThreadGoalPursuitState, ThreadGoalPursuitEvent, ThreadGoalPursuitState]
+> = [
   ["none", "set", "active"],
   ["none", "clear", "none"],
   ["active", "set", "active"],
