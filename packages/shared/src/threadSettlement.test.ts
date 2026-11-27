@@ -22,6 +22,7 @@ const LEGAL: ReadonlyArray<readonly [ThreadSettlementState, ThreadSettlementEven
   ["settled", "settle"],
   ["settled", "unsettle"],
   ["reminded", "unsettle"],
+  ["reminded", "settle"],
   ["unsettled", "snooze"],
   ["settled", "snooze"],
   ["snoozed", "snooze"],
@@ -54,11 +55,18 @@ describe("thread settlement machine", () => {
     }
   });
 
-  it("refuses an expiry without a snooze and a settle from reminded", () => {
+  it("refuses an expiry without a snooze", () => {
     expect(canApplyThreadSettlementEvent("unsettled", "reminder-due")).toBe(false);
     expect(canApplyThreadSettlementEvent("settled", "reminder-due")).toBe(false);
     expect(canApplyThreadSettlementEvent("reminded", "reminder-due")).toBe(false);
-    expect(canApplyThreadSettlementEvent("reminded", "settle")).toBe(false);
+  });
+
+  it("settles a reminded thread and dismisses its reminder", () => {
+    expect(threadSettlementStateAfter("reminded", "settle", {})).toBe("settled");
+    expect(threadSettlementMetadataPatch({ state: "reminded", event: "settle", at: AT })).toEqual({
+      settledAt: AT,
+      snoozeReminderAt: null,
+    });
   });
 
   it("declares every named event", () => {

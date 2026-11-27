@@ -93,6 +93,17 @@ describe("thread snooze", () => {
     },
   );
 
+  it("marks a reminded thread Done and dismisses the reminder", async () => {
+    // The reminder already cleared settlement when it fired, so the thread is back in the
+    // inbox showing its reminder. A Done click must now actually record settlement.
+    const thread = await apply(
+      makeReadModel({ settledAt: null, snoozeReminderAt: DUE }),
+      metaCommand({ isSettled: true }),
+    );
+    expect(thread.settledAt).toBe(NOW);
+    expect(thread.snoozeReminderAt).toBeNull();
+  });
+
   it("expires the matching due deadline and restores a Done thread", async () => {
     const thread = await apply(
       makeReadModel({ snoozedUntil: DUE, settledAt: DUE }),

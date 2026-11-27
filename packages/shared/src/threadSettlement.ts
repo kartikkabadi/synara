@@ -10,10 +10,11 @@
 // STATES (unsettled | settled | snoozed | reminded)
 //
 //   unsettled ──settle──> settled ──snooze──> snoozed ──reminder-due──> reminded
-//       ^  │                 │ ^                  │  │                    │
-//       │  └──unsettle───────┘ └──cancel-snooze───┘  └──snooze─────────────┘ (reschedule)
-//       │                                          │
-//       └──────────────────cancel-snooze───────────┘ / dismiss-reminder
+//       ^  │                 │ ^                  │  │                    │  │
+//       │  └──unsettle───────┘ └──cancel-snooze───┘  └──snooze─────────────┘  │ (reschedule)
+//       │                                          │                         │
+//       └──────────────────cancel-snooze───────────┘ / dismiss-reminder      │
+//                                                  └──────settle <───────────┘
 //
 //   unsettled  the thread is in the inbox and never marked done
 //   settled    Done: `settledAt` is set
@@ -54,6 +55,9 @@ export const THREAD_SETTLEMENT_EDGES: ReadonlyArray<ThreadSettlementEdge> = [
   { from: "settled", event: "settle", to: "settled" },
   { from: "settled", event: "unsettle", to: "unsettled" },
   { from: "reminded", event: "unsettle", to: "unsettled" },
+  // Marking a reminded thread Done is a real move: the reminder is showing, so the same
+  // click also dismisses it (`threadSettlementMetadataPatch` clears the reminder instant).
+  { from: "reminded", event: "settle", to: "settled" },
   // Snoozing and rescheduling work from any state, including a Done thread.
   ...(["unsettled", "settled", "snoozed", "reminded"] as const).map((from) => ({
     from,
@@ -132,7 +136,11 @@ export function threadSettlementMetadataPatch(input: {
   if (!canApplyThreadSettlementEvent(input.state, input.event)) return {};
   switch (input.event) {
     case "settle":
-      return { settledAt: input.at };
+      // A reminded thread is back in the inbox with its reminder showing: Done dismisses
+      // that reminder too, otherwise the column precedence keeps reporting `reminded`.
+      return input.state === "reminded"
+        ? { settledAt: input.at, snoozeReminderAt: null }
+        : { settledAt: input.at };
     case "unsettle":
       return { settledAt: null };
     case "snooze":
