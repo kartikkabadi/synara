@@ -633,11 +633,7 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
     }
   });
 
-  const applyThreadsProjection: ProjectorDefinition["apply"] = (
-    event,
-    attachmentSideEffects,
-    context,
-  ) =>
+  const applyThreadsProjection: ProjectorDefinition["apply"] = (event, attachmentSideEffects) =>
     Effect.gen(function* () {
       switch (event.type) {
         case "thread.session-stop-requested":
@@ -2382,6 +2378,17 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
           reason: "thread-deleted",
           requestedAt,
         });
+        // The visual folder lives outside the managed attachment scan, so its removal needs
+        // its own durable request in this same transaction: the post-commit filesystem call
+        // cannot be the only thing that deletes it.
+        yield* sql`
+          INSERT INTO projection_visual_cleanup_jobs (
+            thread_id, requested_at, attempt_count, next_attempt_at, last_error, created_at, updated_at
+          ) VALUES (
+            ${threadId}, ${requestedAt}, 0, ${requestedAt}, NULL, ${requestedAt}, ${requestedAt}
+          )
+          ON CONFLICT (thread_id) DO NOTHING
+        `;
       }
       for (const [threadId, relativePaths] of attachmentSideEffects.prunedThreadRelativePaths) {
         yield* managedAttachments.markUnreferencedClaimedForCleanup({

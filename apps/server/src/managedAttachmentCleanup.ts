@@ -3,9 +3,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import { Effect, Layer, Semaphore, ServiceMap } from "effect";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { resolveAttachmentRelativePath } from "./attachmentPaths";
 import { ServerConfig } from "./config";
+import { inlineVisualThreadDirectory } from "./inlineVisualStore";
 import {
   MANAGED_ATTACHMENT_CLEANUP_MAX_ATTEMPTS,
   ManagedAttachmentRepository,
@@ -40,6 +42,65 @@ const unlinkIfPresent = (filePath: string) =>
   }).pipe(Effect.catch((cause) => (isMissingFileError(cause) ? Effect.void : Effect.fail(cause))));
 
 const cleanupErrorMessage = (cause: unknown) => String(cause).slice(0, 2_000);
+
+const VISUAL_CLEANUP_MAX_ATTEMPTS = 8;
+
+/**
+ * Remove the visual folders whose jobs are due. A job stays until its folder is gone, so a
+ * crash between the deletion and the unlink costs one sweep interval, never the files.
+ */
+export const runInlineVisualCleanupBatch = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const config = yield* ServerConfig;
+  const nowDate = new Date();
+  const now = nowDate.toISOString();
+  const jobs = yield* sql<{ readonly threadId: string; readonly attemptCount: number }>`
+    SELECT thread_id AS "threadId", attempt_count AS "attemptCount"
+    FROM projection_visual_cleanup_jobs
+    WHERE next_attempt_at <= ${now}
+    ORDER BY next_attempt_at ASC, thread_id ASC
+    LIMIT ${MANAGED_ATTACHMENT_CLEANUP_BATCH_SIZE}
+  `;
+  yield* Effect.forEach(
+    jobs,
+    (job) =>
+      Effect.gen(function* () {
+        const directory = inlineVisualThreadDirectory({
+          attachmentsDir: config.attachmentsDir,
+          threadId: job.threadId,
+        });
+        const removal =
+          directory === null
+            ? Effect.void
+            : Effect.tryPromise({
+                try: () => fs.rm(directory, { recursive: true, force: true }),
+                catch: (cause) => cause,
+              });
+        const result = yield* Effect.exit(removal);
+        if (result._tag === "Success") {
+          yield* sql`DELETE FROM projection_visual_cleanup_jobs WHERE thread_id = ${job.threadId}`;
+          return;
+        }
+        const attemptCount = job.attemptCount + 1;
+        if (attemptCount >= VISUAL_CLEANUP_MAX_ATTEMPTS) {
+          yield* Effect.logError("inline visual cleanup reached its retry ceiling", {
+            threadId: job.threadId,
+            attemptCount,
+          });
+        }
+        yield* sql`
+          UPDATE projection_visual_cleanup_jobs
+          SET attempt_count = ${attemptCount},
+              next_attempt_at = ${new Date(nowDate.getTime() + cleanupRetryDelayMs(attemptCount)).toISOString()},
+              last_error = ${cleanupErrorMessage(result.cause)},
+              updated_at = ${now}
+          WHERE thread_id = ${job.threadId}
+        `;
+      }),
+    { concurrency: 4, discard: true },
+  );
+  return jobs.length;
+});
 
 export const runManagedAttachmentCleanupBatch = Effect.gen(function* () {
   const repository = yield* ManagedAttachmentRepository;
@@ -126,7 +187,8 @@ export const runManagedAttachmentCleanupBatch = Effect.gen(function* () {
     ).toISOString(),
     limit: MANAGED_ATTACHMENT_CLEANUP_BATCH_SIZE,
   });
-  return Math.max(jobs.length, compacted.length);
+  const visualJobs = yield* runInlineVisualCleanupBatch;
+  return Math.max(jobs.length, compacted.length, visualJobs);
 });
 
 export interface ManagedAttachmentCleanupShape {
@@ -154,11 +216,13 @@ export const ManagedAttachmentCleanupLive = Layer.effect(
   Effect.gen(function* () {
     const repository = yield* ManagedAttachmentRepository;
     const config = yield* ServerConfig;
+    const sql = yield* SqlClient.SqlClient;
     const cleanupLock = yield* Semaphore.make(1);
     const runBatch = cleanupLock.withPermits(1)(
       runManagedAttachmentCleanupBatch.pipe(
         Effect.provideService(ManagedAttachmentRepository, repository),
         Effect.provideService(ServerConfig, config),
+        Effect.provideService(SqlClient.SqlClient, sql),
       ),
     );
     yield* runBatch.pipe(

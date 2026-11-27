@@ -6,6 +6,7 @@ import { Effect, Layer } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ServerConfig, type ServerConfigShape } from "./config";
+import { SqlitePersistenceMemory } from "./persistence/Layers/Sqlite";
 import { runManagedAttachmentCleanupBatch } from "./managedAttachmentCleanup";
 import {
   ManagedAttachmentRepository,
@@ -86,6 +87,7 @@ describe("managed attachment cleanup", () => {
             Layer.succeed(ServerConfig, {
               attachmentsDir: fixture.root,
             } as ServerConfigShape),
+            SqlitePersistenceMemory,
           ),
         ),
       ),
@@ -108,6 +110,7 @@ describe("managed attachment cleanup", () => {
             Layer.succeed(ServerConfig, {
               attachmentsDir: fixture.root,
             } as ServerConfigShape),
+            SqlitePersistenceMemory,
           ),
         ),
       ),

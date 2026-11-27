@@ -42,6 +42,7 @@ import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQu
 import { threadHasInFlightTurn } from "../commandInvariants.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
+import { inlineVisualThreadDirectory } from "../../inlineVisualStore.ts";
 import {
   OrchestrationProjectionPipeline,
   type OrchestrationProjectionPipelineShape,
@@ -1038,6 +1039,78 @@ it.layer(
     Layer.provideMerge(NodeServices.layer),
   ),
 )("replay cleanup transaction", (it) => {
+  it.effect("removes a deleted thread's visual folder from its durable job after a crash", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const sql = yield* SqlClient.SqlClient;
+      const serverConfig = yield* ServerConfig;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const projectId = ProjectId.makeUnsafe("project-visual-cleanup");
+      const threadId = ThreadId.makeUnsafe("thread-visual-cleanup");
+      const createdAt = "2026-10-19T00:00:00.000Z";
+      const now = "2026-10-19T00:01:00.000Z";
+
+      yield* eventStore.append({
+        type: "project.created",
+        ...envelope("evt-visual-project", "cmd-visual-project"),
+        ...projectCreated(projectId, "Visuals", "/tmp/visual-cleanup", createdAt),
+      });
+      yield* eventStore.append({
+        type: "thread.created",
+        ...envelope("evt-visual-thread", "cmd-visual-thread"),
+        ...threadCreated(
+          threadId,
+          projectId,
+          "Visuals thread",
+          { provider: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+      yield* eventStore.append({
+        type: "thread.deleted",
+        ...envelope("evt-visual-deleted", "cmd-visual-deleted"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: now,
+        payload: { threadId, deletedAt: now },
+      });
+
+      yield* projectionPipeline.bootstrap;
+
+      // The crash seam: the deletion and its cursor committed, and the process exited
+      // before the post-commit filesystem removal. The folder is still on disk.
+      const visualsDirectory = inlineVisualThreadDirectory({
+        attachmentsDir: serverConfig.attachmentsDir,
+        threadId,
+      })!;
+      yield* fileSystem.makeDirectory(visualsDirectory, { recursive: true });
+      yield* fileSystem.writeFileString(
+        path.join(visualsDirectory, "visual.html"),
+        "<p>orphaned visual</p>",
+      );
+
+      const jobs = yield* sql<{ readonly threadId: string }>`
+        SELECT thread_id AS "threadId"
+        FROM projection_visual_cleanup_jobs
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(jobs, [{ threadId }]);
+
+      // The next sweep removes the folder and clears the job.
+      yield* runManagedAttachmentCleanupBatch;
+
+      assert.isTrue((yield* Effect.result(fileSystem.stat(visualsDirectory)))._tag === "Failure");
+      const remaining = yield* sql<{ readonly threadId: string }>`
+        SELECT thread_id AS "threadId"
+        FROM projection_visual_cleanup_jobs
+        WHERE thread_id = ${threadId}
+      `;
+      assert.deepEqual(remaining, []);
+    }),
+  );
+
   it.effect("rolls the deletion back when its attachment cleanup cannot be queued", () =>
     Effect.gen(function* () {
       const eventStore = yield* OrchestrationEventStore;
@@ -1082,7 +1155,7 @@ it.layer(
           createdAt,
         ),
       });
-      yield* eventStore.append({
+      const deleted = yield* eventStore.append({
         type: "thread.deleted",
         ...envelope("evt-cleanup-deleted", "cmd-cleanup-deleted"),
         aggregateKind: "thread",
@@ -1104,7 +1177,7 @@ it.layer(
         WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.threads}
       `;
       assert.isTrue(
-        cursorRows[0] === undefined || cursorRows[0].lastAppliedSequence < 3,
+        cursorRows[0] === undefined || cursorRows[0].lastAppliedSequence < deleted.sequence,
         `threads cursor must not pass the deletion: ${JSON.stringify(cursorRows)}`,
       );
       const blobs = yield* sql<{ readonly state: string }>`
