@@ -54,7 +54,12 @@ import {
 } from "./Schemas.ts";
 import { resolveStableMessageTurnId } from "./messageTurnId.ts";
 import { deriveTurnStopActivity } from "@synara/shared/turnStopActivity";
-import { maxIso, settleTurnStateFromSession } from "./turnLifecycle.ts";
+import {
+  isTerminalLatestTurn,
+  maxIso,
+  settleTurnStateFromSession,
+  toLatestTurnState,
+} from "./turnLifecycle.ts";
 import {
   canAdoptFirstTurnProvider,
   deriveTurnStartModelSelection,
@@ -70,15 +75,6 @@ function checkpointStatusToLatestTurnState(status: "ready" | "missing" | "error"
   if (status === "error") return "error" as const;
   if (status === "missing") return "interrupted" as const;
   return "completed" as const;
-}
-
-function isTerminalLatestTurn(
-  latestTurn: OrchestrationThread["latestTurn"] | null | undefined,
-): boolean {
-  if (!latestTurn?.completedAt) {
-    return false;
-  }
-  return latestTurn.state === "completed" || latestTurn.state === "error";
 }
 
 // Turn lifecycle must settle with the session: once a session leaves "running",
@@ -102,7 +98,9 @@ function settleLatestTurnForSessionStatus(
   }
   return {
     ...latestTurn,
-    state: settledState,
+    // Settlement never yields the internal `pending` placeholder; the mapping makes
+    // that boundary explicit instead of relying on the caller's type.
+    state: toLatestTurnState(settledState),
     completedAt: latestTurn.completedAt ?? session.updatedAt,
   };
 }

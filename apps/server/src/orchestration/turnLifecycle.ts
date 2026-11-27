@@ -1,6 +1,8 @@
-import type { OrchestrationSession } from "@synara/contracts";
+import type { OrchestrationLatestTurn, OrchestrationSession } from "@synara/contracts";
 import {
   canTransitionThreadTurn,
+  isTerminalThreadTurnState,
+  toOrchestrationLatestTurnState,
   type ThreadTurnSettledState,
   type ThreadTurnState,
 } from "@synara/shared/threadLifecycle";
@@ -8,9 +10,29 @@ import {
 /**
  * Server-side name for the shared turn state. The declaration lives in
  * `@synara/shared/threadLifecycle` so the projection, the projector, and the web
- * liveness gates cannot drift into three different unions.
+ * liveness gates cannot drift into three different unions. `pending` exists only
+ * here; the displayed contract state is `toLatestTurnState`.
  */
 export type TurnState = ThreadTurnState;
+
+/**
+ * A row that is already settled for display and cannot be reopened by a new
+ * provider start. `completedAt` is part of the rule, not just the state: an
+ * interrupted turn with no completion time is still the running turn.
+ */
+export function isTerminalLatestTurn(
+  latestTurn: Pick<OrchestrationLatestTurn, "state" | "completedAt"> | null | undefined,
+): boolean {
+  if (!latestTurn?.completedAt) {
+    return false;
+  }
+  return isTerminalThreadTurnState(latestTurn.state);
+}
+
+/** Map an internal turn state onto the contract's displayed latest-turn state. */
+export function toLatestTurnState(state: TurnState): OrchestrationLatestTurn["state"] {
+  return toOrchestrationLatestTurnState(state);
+}
 
 /**
  * Returns the terminal turn state implied by a session update, or `null` while
