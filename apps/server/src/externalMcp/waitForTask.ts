@@ -1,4 +1,6 @@
 import { ThreadId, TurnId } from "@synara/contracts";
+import { isThreadBusyState, resolveThreadBusyState } from "@synara/shared/threadBusy";
+import { isSettledThreadTurnState } from "@synara/shared/threadLifecycle";
 import { Effect } from "effect";
 
 import type { ProjectionTurnRepositoryShape } from "../persistence/Services/ProjectionTurns.ts";
@@ -12,10 +14,15 @@ export type ExternalMcpWaitState =
   | "error"
   | "interrupted";
 
-const isTerminalWaitState = (state: ExternalMcpWaitState) =>
-  state === "completed" || state === "error" || state === "interrupted";
+// These are the shared thread-busy states read through this poll's vocabulary: a pending
+// or running turn is busy, a settled one is not. Both readings come from one machine.
+const waitStateIsLive = (state: ExternalMcpWaitState): boolean =>
+  isThreadBusyState(resolveThreadBusyState({ latestTurnState: state }));
 
-const isLiveWaitState = (state: ExternalMcpWaitState) => state === "pending" || state === "running";
+const isTerminalWaitState = (state: ExternalMcpWaitState) =>
+  state !== "idle" && isSettledThreadTurnState(state);
+
+const isLiveWaitState = (state: ExternalMcpWaitState) => waitStateIsLive(state);
 
 export const requestedExternalMcpRunId = (
   input: { readonly runId?: string | null | undefined },

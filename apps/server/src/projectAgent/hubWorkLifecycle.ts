@@ -5,8 +5,13 @@ import type {
 } from "@synara/contracts";
 import {
   canSessionAnswerPendingRequests,
-  isThreadActivelyWorking,
 } from "@synara/shared/groupThreadState";
+import {
+  type ThreadBusyState,
+  isThreadAwaitingUser,
+  isThreadBusyState,
+  resolveThreadBusyState,
+} from "@synara/shared/threadBusy";
 import type { ProjectionThreadMessage } from "../persistence/Services/ProjectionThreadMessages";
 
 export interface HubWorkLifecycleInput {
@@ -17,13 +22,21 @@ export interface HubWorkLifecycleInput {
   readonly admissionMessage: Pick<ProjectionThreadMessage, "startsNewTurn" | "turnId"> | null;
 }
 
-function hasLiveWork(shell: OrchestrationThreadShell): boolean {
-  return (
-    isThreadActivelyWorking(shell) ||
-    shell.session?.status === "starting" ||
-    (shell.latestTurn?.state === "running" &&
-      !["stopped", "error", "interrupted"].includes(shell.session?.status ?? "idle"))
-  );
+function shellBusyState(
+  shell: OrchestrationThreadShell,
+  awaitingUserActionable: boolean,
+): ThreadBusyState {
+  return resolveThreadBusyState({
+    sessionStatus: shell.session?.status ?? null,
+    activeTurnId: shell.session?.activeTurnId ?? null,
+    latestTurnState: shell.latestTurn?.state ?? null,
+    hasPendingApprovals: awaitingUserActionable && shell.hasPendingApprovals === true,
+    hasPendingUserInput: awaitingUserActionable && shell.hasPendingUserInput === true,
+  });
+}
+
+function hasLiveWork(busyState: ThreadBusyState): boolean {
+  return busyState === "live" || busyState === "pending";
 }
 
 function admissionHasSettled(input: HubWorkLifecycleInput): boolean {
@@ -45,19 +58,27 @@ export function resolveHubWorkLifecycle(
   input: HubWorkLifecycleInput,
 ): Partial<HubWorkRecord> | null {
   const { record, shell, worker, hasPendingTurn } = input;
-  const waiting =
-    shell &&
-    (shell.hasPendingApprovals || shell.hasPendingUserInput) &&
+  // A pending request only makes a question actionable while its session can still
+  // receive the answer; that gate stays here, the state comes from the busy machine.
+  const awaitingUserActionable =
+    shell != null &&
+    (shell.hasPendingApprovals === true || shell.hasPendingUserInput === true) &&
     canSessionAnswerPendingRequests(shell.session);
+  const busyState: ThreadBusyState = shell
+    ? shellBusyState(shell, awaitingUserActionable)
+    : "idle";
+  const waiting = shell != null && isThreadAwaitingUser(busyState);
   const busy =
-    shell && shell.archivedAt === null && (hasPendingTurn || waiting || hasLiveWork(shell));
+    shell != null &&
+    shell.archivedAt === null &&
+    (hasPendingTurn || isThreadBusyState(busyState));
   // Cancelling the delegated task does not prevent a person from reopening its thread.
   if (record.state === "cancelled") return { state: "cancelled", slotHeld: Boolean(busy) };
   if (!shell) return { state: "failed", slotHeld: false };
   if (shell.archivedAt !== null) return { state: "cancelled", slotHeld: false };
   if (hasPendingTurn) return { state: "working", slotHeld: true };
   if (waiting) return { state: "waiting", slotHeld: true };
-  if (hasLiveWork(shell))
+  if (hasLiveWork(busyState))
     return { state: worker?.needsYou ? "waiting" : "working", slotHeld: true };
   if (
     record.slotHeld &&

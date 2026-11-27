@@ -272,6 +272,10 @@
       "types": "./src/threadLifecycle.ts",
       "import": "./src/threadLifecycle.ts"
     },
+    "./threadBusy": {
+      "types": "./src/threadBusy.ts",
+      "import": "./src/threadBusy.ts"
+    },
     "./pendingInteractions": {
       "types": "./src/pendingInteractions.ts",
       "import": "./src/pendingInteractions.ts"

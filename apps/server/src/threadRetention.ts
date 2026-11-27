@@ -10,6 +10,7 @@ import {
   type ThreadId,
 } from "@synara/contracts";
 import { automationContinuationThreadId } from "@synara/shared/automationMode";
+import { isThreadBusyState, threadBusyState } from "@synara/shared/threadBusy";
 import { Effect } from "effect";
 import { randomUUID } from "node:crypto";
 
@@ -72,20 +73,9 @@ function isThreadDeleted(thread: RetentionThread): boolean {
   return "deletedAt" in thread && thread.deletedAt !== null;
 }
 
+// A thread counts as busy while the shared busy machine says anything but idle.
 function isThreadBusy(thread: RetentionThread): boolean {
-  if (thread.session?.status === "starting" || thread.session?.status === "running") {
-    return true;
-  }
-  if (thread.session?.activeTurnId !== null && thread.session?.activeTurnId !== undefined) {
-    return true;
-  }
-  if (thread.latestTurn?.state === "running") {
-    return true;
-  }
-  if (thread.hasPendingApprovals === true || thread.hasPendingUserInput === true) {
-    return true;
-  }
-  return false;
+  return isThreadBusyState(threadBusyState(thread));
 }
 
 function listRetentionProtectedThreadIds(
