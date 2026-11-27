@@ -2370,6 +2370,34 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
       return attachmentSideEffects;
     });
 
+  /** Durable cleanup requests for the attachments an event left unreferenced. */
+  const queueAttachmentCleanup = (
+    attachmentSideEffects: AttachmentSideEffects,
+    requestedAt: string,
+  ) =>
+    Effect.gen(function* () {
+      for (const threadId of attachmentSideEffects.deletedThreadIds) {
+        yield* managedAttachments.markCleanupByThread({
+          ownerThreadId: threadId,
+          reason: "thread-deleted",
+          requestedAt,
+        });
+      }
+      for (const [threadId, relativePaths] of attachmentSideEffects.prunedThreadRelativePaths) {
+        yield* managedAttachments.markUnreferencedClaimedForCleanup({
+          ownerThreadId: threadId,
+          retainedAttachmentIds: [...relativePaths]
+            .map(parseAttachmentIdFromRelativePath)
+            .filter(
+              (attachmentId): attachmentId is string =>
+                attachmentId?.startsWith("att_v2_") === true,
+            ),
+          reason: "projection-pruned",
+          requestedAt,
+        });
+      }
+    });
+
   const runProjectorAttachmentSideEffects = (
     selectedProjectors: ReadonlyArray<ProjectorDefinition>,
     event: OrchestrationEvent,
@@ -2639,15 +2667,15 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
       if (lastEvent === undefined) {
         return;
       }
-      const attachmentSideEffects: AttachmentSideEffects = {
-        deletedThreadIds: new Set<string>(),
-        prunedThreadRelativePaths: new Map<string, Set<string>>(),
-      };
-      // One transaction per event, holding that event's rows and its cursors together: the
-      // members read each other's rows to decide acceptance, so an event applied later must
-      // see what its predecessors committed, and a crash must never leave rows without the
-      // cursor that proves they were applied.
+      // One transaction per event, holding that event's rows, its cursors and the attachment
+      // cleanup it caused together: the members read each other's rows to decide acceptance,
+      // so an event applied later must see what its predecessors committed, and a crash must
+      // neither leave rows without their cursor nor leave a deletion without its cleanup.
       for (const event of events) {
+        const attachmentSideEffects: AttachmentSideEffects = {
+          deletedThreadIds: new Set<string>(),
+          prunedThreadRelativePaths: new Map<string, Set<string>>(),
+        };
         yield* sql.withTransaction(
           Effect.gen(function* () {
             const context = yield* decideForExecution(event);
@@ -2665,34 +2693,11 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
                 updatedAt: event.occurredAt,
               });
             }
+            yield* queueAttachmentCleanup(attachmentSideEffects, event.occurredAt);
           }),
         );
+        yield* runProjectorAttachmentSideEffects(group, event, attachmentSideEffects);
       }
-      yield* sql.withTransaction(
-        Effect.gen(function* () {
-          for (const threadId of attachmentSideEffects.deletedThreadIds) {
-            yield* managedAttachments.markCleanupByThread({
-              ownerThreadId: threadId,
-              reason: "thread-deleted",
-              requestedAt: lastEvent.occurredAt,
-            });
-          }
-          for (const [threadId, relativePaths] of attachmentSideEffects.prunedThreadRelativePaths) {
-            yield* managedAttachments.markUnreferencedClaimedForCleanup({
-              ownerThreadId: threadId,
-              retainedAttachmentIds: [...relativePaths]
-                .map(parseAttachmentIdFromRelativePath)
-                .filter(
-                  (attachmentId): attachmentId is string =>
-                    attachmentId?.startsWith("att_v2_") === true,
-                ),
-              reason: "projection-pruned",
-              requestedAt: lastEvent.occurredAt,
-            });
-          }
-        }),
-      );
-      yield* runProjectorAttachmentSideEffects(group, lastEvent, attachmentSideEffects);
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),

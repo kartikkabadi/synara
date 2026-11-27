@@ -89,6 +89,34 @@ const makeObservedEventStoreLayer = (
     }),
   ).pipe(Layer.provide(OrchestrationEventStoreLive));
 
+/** Interrupts the session-turn group's replay right after one event, like a process exit. */
+const makeInterruptingEventStoreLayer = (failAfterEventId: string) =>
+  Layer.effect(
+    OrchestrationEventStore,
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      return {
+        ...eventStore,
+        readFromSequence(sequenceExclusive, limit, throughSequenceInclusive, filter) {
+          const stream = eventStore.readFromSequence(
+            sequenceExclusive,
+            limit,
+            throughSequenceInclusive,
+            filter,
+          );
+          // Only the session-turn group reads with this shape of filter.
+          if (filter?.eventTypes.includes("thread.session-set") !== true) return stream;
+          let passed = false;
+          return Stream.mapEffect(stream, (event) => {
+            if (passed) return Effect.die(new Error("simulated crash between batches"));
+            if (event.eventId === failAfterEventId) passed = true;
+            return Effect.succeed(event);
+          });
+        },
+      } satisfies OrchestrationEventStoreShape;
+    }),
+  ).pipe(Layer.provide(OrchestrationEventStoreLive));
+
 const makeAppendAndProject =
   (
     eventStore: OrchestrationEventStoreShape,
@@ -994,6 +1022,95 @@ it.layer(
       assert.equal(reloaded.latestTurn?.turnId, turnId);
       assert.equal(reloaded.latestTurn?.state, "running");
       assert.equal(reloaded.session?.activeTurnId, turnId);
+    }),
+  );
+});
+
+it.layer(
+  OrchestrationProjectionPipelineLive.pipe(
+    Layer.provideMerge(OrchestrationEventStoreLive),
+    Layer.provideMerge(
+      ServerConfig.layerTest(process.cwd(), { prefix: "synara-cleanup-interrupt-" }),
+    ),
+    Layer.provideMerge(ServerSettingsService.layerTest()),
+    Layer.provideMerge(SqlitePersistenceMemory),
+    Layer.provideMerge(NodeServices.layer),
+  ),
+)("replay cleanup transaction", (it) => {
+  it.effect("rolls the deletion back when its attachment cleanup cannot be queued", () =>
+    Effect.gen(function* () {
+      const eventStore = yield* OrchestrationEventStore;
+      const projectionPipeline = yield* OrchestrationProjectionPipeline;
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.makeUnsafe("project-cleanup-interrupt");
+      const threadId = ThreadId.makeUnsafe("thread-cleanup-interrupt");
+      const createdAt = "2026-10-18T00:00:00.000Z";
+      const now = "2026-10-18T00:01:00.000Z";
+
+      yield* sql`
+        INSERT INTO managed_attachment_blobs (
+          attachment_id, owner_thread_id, owner_kind, owner_id,
+          kind, original_name, mime_type, reserved_bytes, size_bytes, sha256,
+          relative_path, state, staging_expires_at,
+          claim_command_id, claim_message_id, claimed_at,
+          delete_reason, delete_requested_at, deleted_at,
+          created_at, updated_at
+        ) VALUES (
+          'att_cleanup_interrupt', ${threadId}, 'thread', ${threadId},
+          'image', 'shot.png', 'image/png', 12, 12,
+          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          'managed/att_cleanup_interrupt.png', 'claimed', NULL,
+          'cmd-claim', 'message-claim', ${now},
+          NULL, NULL, NULL,
+          ${now}, ${now}
+        )
+      `;
+      yield* eventStore.append({
+        type: "project.created",
+        ...envelope("evt-cleanup-project", "cmd-cleanup-project"),
+        ...projectCreated(projectId, "Cleanup", "/tmp/cleanup-interrupt", createdAt),
+      });
+      yield* eventStore.append({
+        type: "thread.created",
+        ...envelope("evt-cleanup-thread", "cmd-cleanup-thread"),
+        ...threadCreated(
+          threadId,
+          projectId,
+          "Cleanup thread",
+          { provider: "codex", model: "gpt-5-codex" },
+          createdAt,
+        ),
+      });
+      yield* eventStore.append({
+        type: "thread.deleted",
+        ...envelope("evt-cleanup-deleted", "cmd-cleanup-deleted"),
+        aggregateKind: "thread",
+        aggregateId: threadId,
+        occurredAt: now,
+        payload: { threadId, deletedAt: now },
+      });
+
+      // The cleanup queue is unavailable, the way a crash between the deletion and a later
+      // cleanup transaction used to leave the deletion committed with nothing queued.
+      yield* sql`DROP TABLE managed_attachment_cleanup_jobs`;
+      const bootstrapExit = yield* Effect.exit(projectionPipeline.bootstrap);
+      assert.isTrue(bootstrapExit._tag === "Failure");
+
+      // The deletion and its cursor must not outrun the cleanup they caused.
+      const cursorRows = yield* sql<{ readonly lastAppliedSequence: number }>`
+        SELECT last_applied_sequence AS "lastAppliedSequence"
+        FROM projection_state
+        WHERE projector = ${ORCHESTRATION_PROJECTOR_NAMES.threads}
+      `;
+      assert.isTrue(
+        cursorRows[0] === undefined || cursorRows[0].lastAppliedSequence < 3,
+        `threads cursor must not pass the deletion: ${JSON.stringify(cursorRows)}`,
+      );
+      const blobs = yield* sql<{ readonly state: string }>`
+        SELECT state FROM managed_attachment_blobs
+        WHERE attachment_id = 'att_cleanup_interrupt'
+      `;
+      assert.deepEqual(blobs, [{ state: "claimed" }]);
     }),
   );
 });
