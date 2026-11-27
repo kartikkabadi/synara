@@ -1589,6 +1589,47 @@ describe("OpenCodeRuntime local server pool", () => {
     }
   });
 
+  it("closes a non-isolated pooled server on its last release after the runtime finalizes", async () => {
+    const teardownProcessTree = vi.fn(async () => ({ escalated: false, signalErrors: [] }));
+    const layer = makeOpenCodeRuntimeLive({
+      teardownProcessTree,
+      fetchImpl: legacyProbeResponse,
+    }).pipe(
+      Layer.provide(
+        mockOpenCodeServerSpawnerLayer({
+          stdout: "server listening on http://127.0.0.1:59001\n",
+          stderr: "",
+          spawnedCommands: [],
+        }),
+      ),
+    );
+    const runtimeScope = Effect.runSync(Scope.make());
+    const clientScope = Effect.runSync(Scope.make());
+    try {
+      const services = await Effect.runPromise(Layer.buildWithScope(layer, runtimeScope));
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          yield* runtime
+            .connectToOpenCodeServer({ binaryPath: "opencode", cwd: process.cwd() })
+            .pipe(Effect.provideService(Scope.Scope, clientScope));
+        }).pipe(Effect.provide(services)),
+      );
+
+      await Effect.runPromise(Scope.close(runtimeScope, Exit.void));
+      // The lease outlives the runtime, so the pool finalizer must not kill it.
+      expect(teardownProcessTree).not.toHaveBeenCalled();
+
+      await Effect.runPromise(Scope.close(clientScope, Exit.void));
+      // Its idle timer would be forked into the closed pool scope and never
+      // fire, so the last release closes the server itself.
+      expect(teardownProcessTree).toHaveBeenCalledTimes(1);
+    } finally {
+      await Effect.runPromise(Scope.close(clientScope, Exit.void).pipe(Effect.ignore));
+      await Effect.runPromise(Scope.close(runtimeScope, Exit.void).pipe(Effect.ignore));
+    }
+  });
+
   it("does not spawn or pool when an external OpenCode server URL is configured", async () => {
     const state = { spawnUrls: [] as Array<string>, killUrls: [] as Array<string> };
 

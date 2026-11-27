@@ -941,6 +941,10 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
     );
     const pooledServerMutex = yield* Semaphore.make(1);
     const pooledServers = new Map<string, PooledOpenCodeServer>();
+    // Set once the runtime's own scope starts closing. A lease that outlives it
+    // can no longer schedule an idle cleanup on the closed timer scope, so its
+    // last release has to close the server itself.
+    let poolShutdown = false;
 
     const runOpenCodeCommand: OpenCodeRuntimeShape["runOpenCodeCommand"] = (input) =>
       Effect.gen(function* () {
@@ -1484,7 +1488,10 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           }
           pooledServer.refCount = Math.max(0, pooledServer.refCount - 1);
           if (pooledServer.refCount === 0) {
-            if (pooledServer.closeOnRelease) {
+            // A server still leased when the runtime closed was skipped by the
+            // pool finalizer. Its idle timer would be forked into a closed
+            // scope and never fire, so close it on this last release instead.
+            if (pooledServer.closeOnRelease || poolShutdown) {
               yield* closePooledServer(pooledServer);
             } else {
               yield* schedulePooledServerIdleClose(pooledServer);
@@ -1496,6 +1503,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
     yield* Effect.addFinalizer(() =>
       pooledServerMutex.withPermit(
         Effect.gen(function* () {
+          poolShutdown = true;
           for (const pooledServer of Array.from(pooledServers.values())) {
             // A live caller scope still owns this server; its own release will
             // close it. Killing it here would break an in-flight client.
