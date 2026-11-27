@@ -11713,3 +11713,60 @@ claudeIdleStopFence.layer("ProviderServiceLive conditional Claude idle Stop fenc
     }),
   );
 });
+
+routing.layer("ProviderServiceLive dispatch exit floor", (it) => {
+  it.effect("drops a dispatch that returns after the session exited", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      const threadId = asThreadId("dispatch-exit-floor");
+      yield* provider.startSession(threadId, {
+        threadId,
+        provider: "codex",
+        runtimeMode: "full-access",
+      });
+      const binding = Option.getOrThrow(yield* directory.getBinding(threadId));
+      yield* routing.codex.waitForRuntimeSubscribers();
+      const gate = yield* Deferred.make<void>();
+      const lateTurnId = asTurnId("turn-dead-late");
+      routing.codex.sendTurn.mockImplementationOnce(() =>
+        Deferred.await(gate).pipe(Effect.as({ threadId, turnId: lateTurnId })),
+      );
+      const late = yield* provider.sendTurn({ threadId, input: "late" }).pipe(Effect.forkChild);
+      yield* sleep(10);
+
+      // The session exits while dispatch A is still waiting on the adapter.
+      routing.codex.emit({
+        type: "session.exited",
+        eventId: asEventId("dispatch-exit-floor-event"),
+        provider: "codex",
+        threadId,
+        lifecycleGeneration: binding.lifecycleGeneration,
+        createdAt: new Date().toISOString(),
+        payload: { exitKind: "graceful" },
+      });
+      yield* sleep(20);
+      yield* Deferred.succeed(gate, undefined);
+      yield* Fiber.join(late);
+
+      // A newer dispatch fails. The dead late result must not be promoted.
+      routing.codex.sendTurn.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapterProcessError({
+            provider: "codex",
+            threadId,
+            detail: "injected newer dispatch failure",
+            cause: new Error("injected newer dispatch failure"),
+          }),
+        ),
+      );
+      const failed = yield* provider.sendTurn({ threadId, input: "next" }).pipe(Effect.result);
+      assert.equal(failed._tag, "Failure");
+
+      const after = Option.getOrThrow(yield* directory.getBinding(threadId));
+      const payload = after.runtimePayload as Record<string, unknown>;
+      assert.notEqual(payload.activeTurnId, lateTurnId);
+      assert.notEqual(after.status, "running");
+    }),
+  );
+});

@@ -1807,6 +1807,10 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
       nextGeneration: number;
       latestGeneration: number;
       ownerGeneration: number;
+      // Highest generation invalidated by a session exit. A dispatch from
+      // before the exit can return late; its result must never re-enter the
+      // retained set where a newer failure could promote it.
+      exitGenerationFloor: number;
       readonly inFlightGenerations: Set<number>;
       readonly outstandingTurnIds: Set<string>;
       readonly successfulResults: Map<number, StartedTurnPersistenceInput>;
@@ -1823,6 +1827,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
           nextGeneration: 0,
           latestGeneration: 0,
           ownerGeneration: 0,
+          exitGenerationFloor: 0,
           inFlightGenerations: new Set(),
           outstandingTurnIds: new Set(),
           successfulResults: new Map(),
@@ -1857,6 +1862,13 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
     };
     const rememberSuccessfulTurnDispatch = (input: StartedTurnPersistenceInput): void => {
       const state = getDispatchState(input.threadId);
+      if (input.generation < state.exitGenerationFloor) {
+        // The session exited while this dispatch was in flight. The adapter
+        // may still answer, but that turn can no longer own the binding.
+        state.settlements.get(input.generation)?.discard();
+        state.settlements.delete(input.generation);
+        return;
+      }
       state.outstandingTurnIds.add(input.turnId);
       state.successfulResults.set(input.generation, input);
       // The adapter accepted the turn; the binding row is not written yet.
@@ -2237,6 +2249,7 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 // their eventual settlement/cleanup.
                 dispatchState.latestGeneration = dispatchState.nextGeneration + 1;
                 dispatchState.nextGeneration = dispatchState.latestGeneration;
+                dispatchState.exitGenerationFloor = dispatchState.latestGeneration;
                 dispatchState.outstandingTurnIds.clear();
                 // A retained result cannot be written after the session exited,
                 // so settle each discarded generation before clearing it.
