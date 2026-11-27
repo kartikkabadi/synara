@@ -69,8 +69,10 @@ describe("provider session status machine", () => {
     );
   });
 
-  it("only restarts a fresh session from error", () => {
-    expect(PROVIDER_SESSION_TRANSITIONS.error).toEqual(["connecting", "closed"]);
+  it("allows a same-session retry after a failed turn, but not a silent recovery", () => {
+    expect(PROVIDER_SESSION_TRANSITIONS.error).toEqual(["connecting", "running", "closed"]);
+    expect(canTransitionProviderSession("error", "running")).toBe(true);
+    expect(canTransitionProviderSession("error", "ready")).toBe(false);
   });
 });
 

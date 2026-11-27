@@ -104,6 +104,7 @@ import {
   stampAcpRuntimeEventLifecycleGeneration,
 } from "../acp/AcpCoreRuntimeEvents.ts";
 import { parsePermissionRequest } from "../acp/AcpRuntimeModel.ts";
+import { assertProviderSessionTransition } from "../providerSessionStatus.ts";
 import { makeAcpNativeLoggers } from "../acp/AcpNativeLogging.ts";
 import {
   forkAcpTurnIdleWatchdog,
@@ -1469,6 +1470,9 @@ export function makeCursorAdapter(
         ctx.lastPlanFingerprint = undefined;
         ctx.completedPlanFingerprint = undefined;
         ctx.lastTurnActivityAt = Date.now();
+        // A retry after a failed turn reuses the same live context; the status
+        // machine owns that edge instead of a free-form write.
+        assertProviderSessionTransition(ctx.session.status, "running", "cursor session");
         const { lastError: _lastError, ...sessionWithoutLastError } = ctx.session;
         ctx.session = {
           ...sessionWithoutLastError,

@@ -41,7 +41,10 @@ export const PROVIDER_SESSION_TRANSITIONS = {
   connecting: ["ready", "running", "error", "closed"],
   ready: ["running", "error", "closed"],
   running: ["ready", "error", "closed"],
-  error: ["connecting", "closed"],
+  // A failed turn leaves the adapter session live; the next send retries on
+  // that same runtime and moves it back to running. `ready` would claim the
+  // session recovered without a turn, and `connecting` starts a fresh process.
+  error: ["connecting", "running", "closed"],
   closed: [],
 } as const satisfies Record<
   ProviderSessionLifecycleStatus,
