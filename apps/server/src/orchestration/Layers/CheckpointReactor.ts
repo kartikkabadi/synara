@@ -1999,9 +1999,38 @@ const make = Effect.fnUntraced(function* (options?: CheckpointReactorLiveOptions
         });
       }
 
-      return yield* withPinnedWorkspaceLease(
-        handleRevertRequestedWithoutLease(event, sessionThreadId),
-      ).pipe(
+      // The thread lease protects this conversation only: another thread can edit the
+      // same checkout. Resolve the checkout now, then hold the workspace lease around the
+      // whole body (peer scan, restore, conversation rollback and rescue cleanup) so no
+      // peer edit can slip between the scan and the restore. The pinned service only
+      // supplies a pre-resolved identity for callers that already know the workspace.
+      const leaseThread = yield* getThreadDetail(event.payload.threadId);
+      const leaseProject = leaseThread ? yield* getProjectShell(leaseThread.projectId) : undefined;
+      const leaseCwd =
+        leaseThread && leaseProject
+          ? yield* resolveCheckpointCwd({
+              threadId: event.payload.threadId,
+              thread: leaseThread,
+              project: leaseProject,
+            })
+          : undefined;
+      const pinned = yield* Effect.serviceOption(PinnedCheckpointWorkspace);
+      const pinnedIdentity = Option.isSome(pinned) ? pinned.value.identity : undefined;
+      const pinnedCwd = Option.isSome(pinned) ? pinned.value.cwd : undefined;
+      let workspaceIdentity: string | undefined = pinnedIdentity;
+      if (leaseCwd !== undefined) {
+        workspaceIdentity = yield* turnCheckpointCoordinator.resolveWorkspaceIdentity(leaseCwd);
+      } else if (workspaceIdentity === undefined && pinnedCwd !== undefined) {
+        workspaceIdentity = yield* turnCheckpointCoordinator.resolveWorkspaceIdentity(pinnedCwd);
+      }
+
+      const runRevert = handleRevertRequestedWithoutLease(event, sessionThreadId);
+      const revertWithWorkspace =
+        workspaceIdentity === undefined
+          ? runRevert
+          : turnCheckpointCoordinator.withWorkspaceIdentityLease(workspaceIdentity, runRevert);
+
+      return yield* revertWithWorkspace.pipe(
         Effect.ensuring(
           Deferred.succeed(leaseReleased, undefined).pipe(
             Effect.andThen(Fiber.join(leaseFiber)),
@@ -2011,6 +2040,8 @@ const make = Effect.fnUntraced(function* (options?: CheckpointReactorLiveOptions
       );
     });
 
+  // Other checkpoint lanes (live turn diff, runtime and domain delivery) inherit their
+  // workspace from the pinned service; only the revert path resolves one itself.
   const withPinnedWorkspaceLease = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
       const pinned = yield* Effect.serviceOption(PinnedCheckpointWorkspace);

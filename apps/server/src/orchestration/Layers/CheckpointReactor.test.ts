@@ -7998,4 +7998,50 @@ describe("CheckpointReactor", () => {
     });
     expect(harness.provider.rollbackConversation).not.toHaveBeenCalled();
   });
+
+  it("parks a revert until the workspace lease is free, then restores", async () => {
+    const harness = await createHarness();
+    await harness.drain();
+    const threadId = ThreadId.makeUnsafe("thread-1");
+    const coordinator = await runtime!.runPromise(Effect.service(TurnCheckpointCoordinator));
+    const workspaceCwd = fs.realpathSync(harness.cwd);
+    const release = Deferred.makeUnsafe<void>();
+    const acquired = Deferred.makeUnsafe<void>();
+    const holder = runtime!.runFork(
+      coordinator.withWorkspaceLease(
+        workspaceCwd,
+        Deferred.succeed(acquired, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      ),
+    );
+    await runtime!.runPromise(Deferred.await(acquired));
+
+    const restores: string[] = [];
+    const originalRestore = harness.checkpointStore.restoreCheckpoint;
+    vi.spyOn(harness.checkpointStore, "restoreCheckpoint").mockImplementation((input) => {
+      restores.push(input.checkpointRef);
+      return originalRestore(input);
+    });
+
+    try {
+      await Effect.runPromise(
+        harness.engine.dispatch({
+          type: "thread.checkpoint.revert",
+          commandId: CommandId.makeUnsafe("workspace-lease-revert"),
+          threadId,
+          turnCount: 0,
+          scope: "thread",
+          createdAt: new Date().toISOString(),
+        }),
+      );
+      // A peer thread holds the checkout: the restore must not start yet.
+      await Effect.runPromise(harness.reactor.drain.pipe(Effect.timeoutOption("500 millis")));
+      expect(restores).toEqual([]);
+    } finally {
+      await Effect.runPromise(Deferred.succeed(release, undefined));
+    }
+
+    await runtime!.runPromise(Fiber.join(holder).pipe(Effect.timeoutOption("5 seconds")));
+    await harness.drain();
+    expect(restores.length).toBeGreaterThan(0);
+  });
 });
