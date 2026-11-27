@@ -166,6 +166,12 @@ export class ComputerApprovalGate {
             if (current.state === "pending") transitionComputerApproval(current, "cancelled");
             return "cancel";
           }
+          // A cancel response was never a user decision. Recording it as a
+          // decline would refuse every later request in the turn.
+          if (decision === "cancel") {
+            if (current.state === "pending") transitionComputerApproval(current, "cancelled");
+            return "cancel";
+          }
           transitionComputerApproval(current, decision === "accept" ? "granted" : "declined");
           return current.state === "granted" ? "accept" : "decline";
         })

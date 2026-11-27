@@ -147,6 +147,56 @@ describe("computer approval gate states", () => {
     expect(recorder.prompts).toHaveLength(1);
   });
 
+  it("records a cancel response as cancelled, unlike a decline", async () => {
+    const gate = new ComputerApprovalGate();
+    const recorder = promptRecorder();
+    const input = {
+      threadId: "a",
+      turnId: "turn",
+      signal: new AbortController().signal,
+      publish: recorder.publish,
+    };
+    const cancelled = gate.requestTask(input);
+    gate.respond("a", recorder.prompts[0]!, "cancel");
+    await expect(cancelled).resolves.toBe(false);
+    // A cancel response is not a user decline: the same turn may ask again.
+    expect(gate.taskApprovalState("a")).toBe("cancelled");
+    const retry = gate.requestTask(input);
+    expect(recorder.prompts).toHaveLength(2);
+    gate.respond("a", recorder.prompts[1]!, "accept");
+    await expect(retry).resolves.toBe(true);
+
+    // A decline still sticks for the turn and does not re-prompt.
+    const declinedGate = new ComputerApprovalGate();
+    const declinedRecorder = promptRecorder();
+    const declinedInput = { ...input, publish: declinedRecorder.publish };
+    const declined = declinedGate.requestTask(declinedInput);
+    declinedGate.respond("a", declinedRecorder.prompts[0]!, "decline");
+    await expect(declined).resolves.toBe(false);
+    expect(declinedGate.taskApprovalState("a")).toBe("declined");
+    await expect(declinedGate.requestTask(declinedInput)).resolves.toBe(false);
+    expect(declinedRecorder.prompts).toHaveLength(1);
+  });
+
+  it("returns cancel from visible-use consent and lets the turn ask again", async () => {
+    const gate = new ComputerApprovalGate();
+    const recorder = promptRecorder();
+    const input = {
+      threadId: "a",
+      turnId: "turn",
+      signal: new AbortController().signal,
+      publish: recorder.publish,
+    };
+    const cancelled = gate.requestForegroundTask(input);
+    gate.respond("a", recorder.prompts[0]!, "cancel");
+    await expect(cancelled).resolves.toBe("cancel");
+    expect(gate.foregroundApprovalState("a")).toBe("cancelled");
+    const retry = gate.requestForegroundTask(input);
+    expect(recorder.prompts).toHaveLength(2);
+    gate.respond("a", recorder.prompts[1]!, "accept");
+    await expect(retry).resolves.toBe("accept");
+  });
+
   it("cancels without recording a decision, then re-prompts in the same turn", async () => {
     const gate = new ComputerApprovalGate();
     const recorder = promptRecorder();
