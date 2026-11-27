@@ -110,6 +110,16 @@ import {
   pendingInteractionRequestKind,
 } from "../stalePendingInteractions.ts";
 import { isExpiredSidechat } from "../sidechatLifecycle.ts";
+import {
+  assistantSegmentStateFrom,
+  childSlotState,
+  childSlotStateAfterClaim,
+  canClaimChildSlot,
+  nextAssistantSegmentState,
+  nextDeliveryMatchState,
+  startsNewAssistantSegment,
+  type ChildSlotState,
+} from "../runtimeIngestionLifecycle.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import {
   ProjectionSnapshotQuery,
@@ -305,7 +315,8 @@ type ProviderDiffPlaceholder = {
   readonly files: ReadonlyArray<OrchestrationCheckpointFile>;
 };
 type NativeChildSlotState = {
-  initialized: boolean;
+  /** Explicit budget state; `uninitialized` means the projection has not been read yet. */
+  state: ChildSlotState;
   readonly childIds: Set<string>;
   // The notice is attempted once per budget; refused identities are not retained.
   overflowNoticeAttempted: boolean;
@@ -978,6 +989,8 @@ const make = Effect.gen(function* () {
         } = nextState;
         const settledRequestDebt = settledUnmatchedRequestDebtByThreadId.get(threadId) ?? 0;
         if (settledRequestDebt > 0) {
+          // settled-unmatched --request--> settled-unmatched: a debt slot eats this request.
+          nextDeliveryMatchState("settled-unmatched", "request");
           if (settledRequestDebt === 1) {
             settledUnmatchedRequestDebtByThreadId.delete(threadId);
           } else {
@@ -987,10 +1000,15 @@ const make = Effect.gen(function* () {
         }
         const unmatchedTurnId = shiftThreadQueue(unmatchedTurnIdsByThreadId, threadId);
         if (!unmatchedTurnId) {
+          // awaiting-turn --request--> awaiting-turn: the request waits for its turn.
+          nextDeliveryMatchState("awaiting-turn", "request");
           pendingModesByThreadId.set(threadId, [
             ...(pendingModesByThreadId.get(threadId) ?? []),
             mode,
           ]);
+        } else {
+          // awaiting-request --request--> matched.
+          nextDeliveryMatchState("awaiting-request", "request");
         }
         return [unmatchedTurnId, nextState] as const;
       });
@@ -1020,6 +1038,9 @@ const make = Effect.gen(function* () {
         const pendingMode = shiftThreadQueue(pendingModesByThreadId, threadId);
         if (pendingMode === undefined) {
           if (options.recordUnmatched === false) {
+            // awaiting-request --turn-settle--> settled-unmatched: the turn ended before
+            // its request, and one request slot is owed so a later one cannot claim it.
+            nextDeliveryMatchState("awaiting-request", "turn-settle");
             // A turn observed before its request may already be waiting on the
             // unmatched side. Once that exact turn terminates it must not be
             // claimable by a later, unrelated request.
@@ -1040,12 +1061,16 @@ const make = Effect.gen(function* () {
             }
             return [undefined, nextState] as const;
           }
+          // awaiting-request --turn-start--> awaiting-request: the turn waits for its request.
+          nextDeliveryMatchState("awaiting-request", "turn-start");
           const unmatchedTurnIds = unmatchedTurnIdsByThreadId.get(threadId) ?? [];
           if (!unmatchedTurnIds.includes(turnId)) {
             unmatchedTurnIdsByThreadId.set(threadId, [...unmatchedTurnIds, turnId]);
           }
           return [undefined, nextState] as const;
         }
+        // awaiting-turn --turn-start--> matched.
+        nextDeliveryMatchState("awaiting-turn", "turn-start");
         return [pendingMode, nextState] as const;
       });
       if (mode) {
@@ -1174,7 +1199,7 @@ const make = Effect.gen(function* () {
     timeToLive: NATIVE_CHILD_IDS_BY_SOURCE_TURN_TTL,
     lookup: () =>
       Effect.succeed({
-        initialized: false,
+        state: "uninitialized" as const,
         childIds: new Set<string>(),
         overflowNoticeAttempted: false,
       }),
@@ -1187,7 +1212,7 @@ const make = Effect.gen(function* () {
   ) {
     const budgetKey = `${parentThreadId}:${sourceTurnId ?? "session"}`;
     const slotState = yield* Cache.get(nativeChildIdsBySourceTurn, budgetKey);
-    if (!slotState.initialized) {
+    if (slotState.state === "uninitialized") {
       const snapshot = yield* projectionSnapshotQuery.getShellSnapshot();
       for (const thread of snapshot.threads) {
         if (
@@ -1197,18 +1222,28 @@ const make = Effect.gen(function* () {
           slotState.childIds.add(thread.id);
         }
       }
-      slotState.initialized = true;
+      slotState.state = childSlotState({
+        initialized: true,
+        size: slotState.childIds.size,
+        limit: MAX_NATIVE_CHILDREN_PER_PARENT_TURN,
+      });
     }
     const childIds = slotState.childIds;
+    // Re-claiming an already admitted child never consumes another slot.
     if (childIds.has(childThreadId)) {
       return { admitted: true, budgetKey } as const;
     }
-    if (childIds.size >= MAX_NATIVE_CHILDREN_PER_PARENT_TURN) {
+    if (!canClaimChildSlot(slotState.state)) {
       const firstOverflow = !slotState.overflowNoticeAttempted;
       slotState.overflowNoticeAttempted = true;
       return { admitted: false, budgetKey, firstOverflow } as const;
     }
     childIds.add(childThreadId);
+    slotState.state = childSlotStateAfterClaim({
+      state: slotState.state,
+      nextSize: childIds.size,
+      limit: MAX_NATIVE_CHILDREN_PER_PARENT_TURN,
+    });
     return { admitted: true, budgetKey } as const;
   });
 
@@ -2836,9 +2871,12 @@ const make = Effect.gen(function* () {
 
       if (isRowMakingProviderRuntimeEvent(event)) {
         for (const state of segmentStateByThreadId.get(thread.id)?.values() ?? []) {
-          if (state.hasText) {
-            state.splitPending = true;
-          }
+          const next = nextAssistantSegmentState(
+            assistantSegmentStateFrom(state),
+            "row-making",
+          );
+          state.hasText = next !== "empty";
+          state.splitPending = next === "boundary";
         }
       }
       const activeTurnId = thread.session?.activeTurnId ?? null;
@@ -3490,13 +3528,18 @@ const make = Effect.gen(function* () {
           splitPending: false,
         };
         statesForThread.set(assistantMessageId, segmentState);
+        const segmentStateBeforeDelta = assistantSegmentStateFrom(segmentState);
         const startsNewSegment =
           segmentState.lastSequence === runtimeSequence
             ? segmentState.lastStartedNewSegment === true
-            : !segmentState.hasText || segmentState.splitPending;
+            : startsNewAssistantSegment(segmentStateBeforeDelta);
+        const segmentStateAfterDelta = nextAssistantSegmentState(
+          segmentStateBeforeDelta,
+          "delta",
+        );
         const segmentStartedAt = startsNewSegment ? now : undefined;
-        segmentState.hasText = true;
-        segmentState.splitPending = false;
+        segmentState.hasText = segmentStateAfterDelta !== "empty";
+        segmentState.splitPending = segmentStateAfterDelta === "boundary";
         segmentState.lastSequence = runtimeSequence;
         segmentState.lastStartedNewSegment = startsNewSegment;
         const bufferedSegmentKey = assistantMessageSegmentKey(thread.id, assistantMessageId);
