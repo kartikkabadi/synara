@@ -31,6 +31,7 @@ import {
   writeHostSecretsSyncKey,
   type HostSecretsPendingRotation,
 } from "./syncKeyStore";
+import { HostSecretsRotationLifecycle } from "./hostSecretsRotationLifecycle";
 
 export interface HostSecretsCoordinatorApi {
   listHosts(): Promise<ListHostsResponse>;
@@ -235,7 +236,15 @@ export class HostSecretsCoordinator {
   async #continueRotation(
     oldSyncKey: CryptoKey,
     initial: HostSecretsPendingRotation,
+    origin: "fresh" | "resumed",
   ): Promise<void> {
+    // A fresh journal was written by this process; an existing one is replayed,
+    // whether this process just wrote it or found it at startup. The journal
+    // half is derived from the journal itself, and every phase move is checked:
+    // the DELETE is never repeated, and `stable` waits for the next key.
+    const lifecycle = new HostSecretsRotationLifecycle();
+    if (origin === "fresh") lifecycle.prepare();
+    else lifecycle.resume();
     let pending = initial;
     if (!pending.revocationCompleted) {
       const { devices } = await this.options.api.listDevices();
@@ -249,6 +258,7 @@ export class HostSecretsCoordinator {
       pending = { ...pending, revocationCompleted: true };
       await this.#writePendingRotation(oldSyncKey, pending);
     }
+    lifecycle.beginRotating();
 
     while (pending.entries.length > 0) {
       const [entry, ...remaining] = pending.entries;
@@ -307,6 +317,7 @@ export class HostSecretsCoordinator {
     }
 
     await this.#writeSyncKey(pending.nextSyncKey);
+    lifecycle.finish();
   }
 
   /**
@@ -325,7 +336,7 @@ export class HostSecretsCoordinator {
     });
     if (unfinished) {
       if (!oldSyncKey) throw new Error("The Host Secrets rotation journal has no current key");
-      await this.#continueRotation(oldSyncKey, unfinished);
+      await this.#continueRotation(oldSyncKey, unfinished, "resumed");
       if (unfinished.deviceId === deviceId) return;
       // The completed rotation adopted its next key. A different revocation
       // starts from that newly persisted key instead of the stale handle that
@@ -353,6 +364,6 @@ export class HostSecretsCoordinator {
       entries: rotated,
     };
     await this.#writePendingRotation(oldSyncKey, pending);
-    await this.#continueRotation(oldSyncKey, pending);
+    await this.#continueRotation(oldSyncKey, pending, "fresh");
   }
 }
