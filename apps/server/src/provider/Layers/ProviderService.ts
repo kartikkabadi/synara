@@ -3504,8 +3504,129 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 };
               });
 
+              const rollbackReplacement = (rollbackInput: {
+                readonly previousAdapter: ProviderAdapterShape<ProviderAdapterError>;
+                readonly binding: ProviderRuntimeBinding;
+                readonly restorePrevious: boolean;
+              }) =>
+                Effect.gen(function* () {
+                  // A provider switch is stop-first so one thread is never dual-owned.
+                  // If anything after the stop fails, retire a partially started
+                  // replacement before restoring the exact previous generation.
+                  if (replacementStarted) {
+                    yield* adapter.stopSession(threadId);
+                  }
+                  if (!rollbackInput.restorePrevious) return;
+
+                  const binding = rollbackInput.binding;
+                  const previousGeneration = binding.lifecycleGeneration ?? "legacy";
+                  const previousModelSelection = readPersistedModelSelection(
+                    binding.runtimePayload,
+                  );
+                  const previousProviderOptions = readPersistedProviderOptions(
+                    binding.runtimePayload,
+                  );
+                  const previousProviderCredentialsFingerprint =
+                    readPersistedCredentialsFingerprint(binding.runtimePayload);
+                  // The recycled flag is a (value, generation) pair with the restored
+                  // lifecycle generation, not the old bool alone: when the failed
+                  // replacement turn carried an explicit computer-control value, that
+                  // value is fresher than the pre-switch row (the reactor just
+                  // admitted it against live durable intent) and wins. Otherwise the
+                  // previous binding's value is recycled with its generation.
+                  const restoredComputerControl =
+                    input.enableComputerControl ??
+                    readPersistedComputerControl(binding.runtimePayload);
+                  const restoredAutoApproveSynaraTools =
+                    input.autoApproveSynaraTools ??
+                    readPersistedAutoApproveSynaraTools(binding.runtimePayload);
+                  const previousAdditionalDirectories = readPersistedAdditionalDirectories(
+                    binding.runtimePayload,
+                  );
+                  const previousCwd = readPersistedCwd(binding.runtimePayload);
+                  const preparedResumeCursor =
+                    rollbackInput.previousAdapter === adapter
+                      ? retiredSession?.resumeCursor
+                      : undefined;
+                  const restored = yield* rollbackInput.previousAdapter.startSession({
+                    threadId,
+                    provider: binding.provider,
+                    ...(persistedProviderInstanceId
+                      ? { providerInstanceId: persistedProviderInstanceId }
+                      : {}),
+                    lifecycleGeneration: previousGeneration,
+                    runtimeMode: binding.runtimeMode ?? "full-access",
+                    ...(previousCwd !== undefined ? { cwd: previousCwd } : {}),
+                    ...(previousModelSelection !== undefined
+                      ? { modelSelection: previousModelSelection }
+                      : {}),
+                    ...(previousProviderOptions !== undefined
+                      ? { providerOptions: previousProviderOptions }
+                      : {}),
+                    ...(restoredComputerControl ? { enableComputerControl: true } : {}),
+                    ...(restoredAutoApproveSynaraTools ? { autoApproveSynaraTools: true } : {}),
+                    ...(previousAdditionalDirectories.length > 0
+                      ? { additionalDirectories: previousAdditionalDirectories }
+                      : {}),
+                    ...(preparedResumeCursor !== undefined
+                      ? { resumeCursor: preparedResumeCursor }
+                      : binding.resumeCursor !== undefined
+                        ? { resumeCursor: binding.resumeCursor }
+                        : {}),
+                  });
+                  if (restored.provider !== rollbackInput.previousAdapter.provider) {
+                    return yield* toValidationError(
+                      "ProviderService.startSession",
+                      `Adapter/provider mismatch while restoring '${rollbackInput.previousAdapter.provider}': received '${restored.provider}'.`,
+                    );
+                  }
+                  const restoredWithInstance: ProviderSession = {
+                    ...restored,
+                    ...(persistedProviderInstanceId
+                      ? { providerInstanceId: persistedProviderInstanceId }
+                      : {}),
+                  };
+                  yield* withBindingWriteLock(
+                    threadId,
+                    upsertSessionBinding(restoredWithInstance, threadId, {
+                      lifecycleGeneration: previousGeneration,
+                      modelSelection: previousModelSelection,
+                      providerOptions: previousProviderOptions,
+                      enableComputerControl: restoredComputerControl,
+                      autoApproveSynaraTools: restoredAutoApproveSynaraTools,
+                      additionalDirectories: previousAdditionalDirectories,
+                      runtimePayload: {
+                        providerOptionsCredentialsFingerprint:
+                          previousProviderCredentialsFingerprint ?? null,
+                      },
+                    }),
+                  );
+                  // The restored runtime stamps its events with the exact
+                  // generation persisted above, so the coordinator must end
+                  // the run owning that generation and not the abandoned
+                  // replacement's.
+                  lease.adopt(previousGeneration);
+                });
+
               if (!persistedBinding || bindingMatchesResolvedInstance) {
-                return yield* startAndPersistReplacement;
+                // Adapter preparation may retire the live runtime before the
+                // replacement starts (Claude does). A rejected start after that
+                // point must revive it instead of leaving a dead thread whose
+                // binding still names the retired generation.
+                if (retiredSession === undefined || persistedBinding === undefined) {
+                  return yield* startAndPersistReplacement;
+                }
+                return yield* startAndPersistReplacement.pipe(
+                  Effect.onExit((exit) =>
+                    Exit.isSuccess(exit)
+                      ? Effect.void
+                      : rollbackReplacement({
+                          previousAdapter: adapter,
+                          binding: persistedBinding,
+                          restorePrevious: true,
+                        }),
+                  ),
+                );
               }
 
               const previousAdapter = yield* getAdapterForBinding(persistedBinding);
@@ -3519,108 +3640,16 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 return yield* startAndPersistReplacement;
               }
 
-              const previousGeneration = persistedBinding.lifecycleGeneration ?? "legacy";
-              const previousModelSelection = readPersistedModelSelection(
-                persistedBinding.runtimePayload,
-              );
-              const previousProviderOptions = readPersistedProviderOptions(
-                persistedBinding.runtimePayload,
-              );
-              const previousProviderCredentialsFingerprint = readPersistedCredentialsFingerprint(
-                persistedBinding.runtimePayload,
-              );
-              const previousComputerControl = readPersistedComputerControl(
-                persistedBinding.runtimePayload,
-              );
-              const previousAutoApproveSynaraTools = readPersistedAutoApproveSynaraTools(
-                persistedBinding.runtimePayload,
-              );
-              const previousAdditionalDirectories = readPersistedAdditionalDirectories(
-                persistedBinding.runtimePayload,
-              );
-              // The recycled flag is a (value, generation) pair with the restored
-              // lifecycle generation, not the old bool alone: when the failed
-              // replacement turn carried an explicit computer-control value, that
-              // value is fresher than the pre-switch row (the reactor just
-              // admitted it against live durable intent) and wins. Otherwise the
-              // previous binding's value is recycled with its generation.
-              const restoredComputerControl =
-                input.enableComputerControl ?? previousComputerControl;
-              const restoredAutoApproveSynaraTools =
-                input.autoApproveSynaraTools ?? previousAutoApproveSynaraTools;
-              const previousCwd = readPersistedCwd(persistedBinding.runtimePayload);
               yield* previousAdapter.stopSession(threadId);
 
               return yield* startAndPersistReplacement.pipe(
                 Effect.onExit((exit) =>
                   Exit.isSuccess(exit)
                     ? Effect.void
-                    : Effect.gen(function* () {
-                        // A provider switch is stop-first so one thread is never dual-owned.
-                        // If anything after the stop fails, retire a partially started
-                        // replacement before restoring the exact previous generation.
-                        if (replacementStarted) {
-                          yield* adapter.stopSession(threadId);
-                        }
-                        if (!previousSessionLive) return;
-                        const restored = yield* previousAdapter.startSession({
-                          threadId,
-                          provider: persistedBinding.provider,
-                          ...(persistedProviderInstanceId
-                            ? { providerInstanceId: persistedProviderInstanceId }
-                            : {}),
-                          lifecycleGeneration: previousGeneration,
-                          runtimeMode: persistedBinding.runtimeMode ?? "full-access",
-                          ...(previousCwd !== undefined ? { cwd: previousCwd } : {}),
-                          ...(previousModelSelection !== undefined
-                            ? { modelSelection: previousModelSelection }
-                            : {}),
-                          ...(previousProviderOptions !== undefined
-                            ? { providerOptions: previousProviderOptions }
-                            : {}),
-                          ...(restoredComputerControl ? { enableComputerControl: true } : {}),
-                          ...(restoredAutoApproveSynaraTools
-                            ? { autoApproveSynaraTools: true }
-                            : {}),
-                          ...(previousAdditionalDirectories.length > 0
-                            ? { additionalDirectories: previousAdditionalDirectories }
-                            : {}),
-                          ...(persistedBinding.resumeCursor !== undefined
-                            ? { resumeCursor: persistedBinding.resumeCursor }
-                            : {}),
-                        });
-                        if (restored.provider !== previousAdapter.provider) {
-                          return yield* toValidationError(
-                            "ProviderService.startSession",
-                            `Adapter/provider mismatch while restoring '${previousAdapter.provider}': received '${restored.provider}'.`,
-                          );
-                        }
-                        const restoredWithInstance: ProviderSession = {
-                          ...restored,
-                          ...(persistedProviderInstanceId
-                            ? { providerInstanceId: persistedProviderInstanceId }
-                            : {}),
-                        };
-                        yield* withBindingWriteLock(
-                          threadId,
-                          upsertSessionBinding(restoredWithInstance, threadId, {
-                            lifecycleGeneration: previousGeneration,
-                            modelSelection: previousModelSelection,
-                            providerOptions: previousProviderOptions,
-                            enableComputerControl: restoredComputerControl,
-                            autoApproveSynaraTools: restoredAutoApproveSynaraTools,
-                            additionalDirectories: previousAdditionalDirectories,
-                            runtimePayload: {
-                              providerOptionsCredentialsFingerprint:
-                                previousProviderCredentialsFingerprint ?? null,
-                            },
-                          }),
-                        );
-                        // The restored runtime stamps its events with the exact
-                        // generation persisted above, so the coordinator must end
-                        // the run owning that generation and not the abandoned
-                        // replacement's.
-                        lease.adopt(previousGeneration);
+                    : rollbackReplacement({
+                        previousAdapter,
+                        binding: persistedBinding,
+                        restorePrevious: previousSessionLive,
                       }),
                 ),
               );

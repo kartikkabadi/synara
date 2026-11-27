@@ -912,6 +912,50 @@ replacementRouting.layer("Claude replacement preparation", (it) => {
         }),
     );
   }
+  it.effect("restores a session retired by preparation when the replacement start fails", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService;
+      const directory = yield* ProviderSessionDirectory;
+      const threadId = asThreadId("claude-restore-retired-session");
+      const input = {
+        threadId,
+        provider: "claudeAgent" as const,
+        runtimeMode: "full-access" as const,
+      };
+      yield* provider.startSession(threadId, input);
+      const before = Option.getOrThrow(yield* directory.getBinding(threadId));
+      replacementRouting.claude.prepareSessionReplacement.mockImplementationOnce(() =>
+        Effect.gen(function* () {
+          const session = (yield* replacementRouting.claude.listSessions()).find(
+            (item) => item.threadId === threadId,
+          )!;
+          // Preparation retires the live runtime before the replacement starts.
+          yield* replacementRouting.claude.stopSession(threadId);
+          return {
+            previousSession: session,
+            startSession: replacementRouting.claude.startSession,
+          };
+        }),
+      );
+      replacementRouting.claude.startSession.mockImplementationOnce(() =>
+        Effect.fail(
+          new ProviderAdapterValidationError({
+            provider: "claudeAgent",
+            operation: "startSession",
+            issue: "injected replacement start failure",
+          }),
+        ),
+      );
+      const failed = yield* provider.startSession(threadId, input).pipe(Effect.result);
+      assert.equal(failed._tag, "Failure");
+      // The retired session must be running again on its original generation.
+      assert.isTrue(yield* replacementRouting.claude.hasSession(threadId));
+      assert.equal(
+        Option.getOrThrow(yield* directory.getBinding(threadId)).lifecycleGeneration,
+        before.lifecycleGeneration,
+      );
+    }),
+  );
 });
 
 const rotationRetryPersistAttempts = new Map<string, number>();
