@@ -9,6 +9,7 @@ import {
   EventId,
   MessageId,
   type ModelSelection,
+  type OrchestrationEvent,
   type OrchestrationMessageRole,
   type OrchestrationSession,
   ProjectId,
@@ -427,7 +428,7 @@ it.layer(
         ORDER BY turn_id ASC
       `;
       assert.deepEqual(
-        [...turnRows].sort((left, right) => left.turnId.localeCompare(right.turnId)),
+        turnRows.toSorted((left, right) => left.turnId.localeCompare(right.turnId)),
         [
           { turnId: currentTurnId, state: "completed" },
           { turnId: olderTurnId, state: "completed" },
