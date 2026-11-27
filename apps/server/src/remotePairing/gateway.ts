@@ -17,6 +17,13 @@ import {
 } from "../hostAuth/grantVerifier";
 import type { RemoteDeviceTrustRepositoryShape } from "../persistence/Services/RemoteDeviceTrust";
 import { reportReliabilityIssue } from "../reliability";
+import {
+  advanceRemotePairingHandshake,
+  advanceRemotePairingStatus,
+  remotePairingStateFromStatus,
+  type RemotePairingHandshakeState,
+  type RemotePairingStatusState,
+} from "./remotePairingLifecycle";
 
 export const REMOTE_PAIRING_PROOF_TYPE = "synara-remote-pairing+jwt";
 
@@ -61,7 +68,11 @@ export function acceptRemotePairing(
   let context:
     | { inviteId: string; device: RemotePairingDevice; nonce: string; expiresAt: number }
     | undefined;
-  let state: "begin" | "proof" | "pending" = "begin";
+  let state: RemotePairingHandshakeState = "begin";
+  // The invitation's own status is observed, never written by this socket;
+  // keeping the last observation lets the trust table reject an impossible
+  // change such as an approval reverting to pending.
+  let observedStatus: RemotePairingStatusState | undefined;
   let closed = false;
   let pendingBytes = 0;
   let pendingFrames = 0;
@@ -76,14 +87,13 @@ export function acceptRemotePairing(
     const invitation = (await Effect.runPromise(pairing.list(scope))).find(
       (entry) => entry.inviteId === current.inviteId,
     );
-    if (
-      !invitation ||
-      invitation.revoked ||
-      (!invitation.approved && Date.parse(invitation.expiresAt) <= Date.now())
-    )
+    if (!invitation) throw new Error("Invitation unavailable");
+    const lifecycle = remotePairingStateFromStatus(invitation, Date.now());
+    observedStatus = advanceRemotePairingStatus(observedStatus, lifecycle);
+    if (lifecycle === "revoked" || lifecycle === "expired")
       throw new Error("Invitation unavailable");
     const approved =
-      invitation.approved &&
+      lifecycle === "approved" &&
       (await Effect.runPromise(trust.authorize(scope, current.device.deviceJkt)));
     if (closed) return;
     socket.send(
@@ -141,7 +151,7 @@ export function acceptRemotePairing(
             nonce: randomBytes(32).toString("base64url"),
             expiresAt: Date.parse(invitation.expiresAt),
           };
-          state = "proof";
+          state = advanceRemotePairingHandshake(state, "proof");
           socket.send(JSON.stringify({ v: 2, type: "pairing_challenge", nonce: context.nonce }));
           return;
         }
@@ -194,7 +204,7 @@ export function acceptRemotePairing(
           );
           if (closed) return;
           if (!recorded) throw new Error("Invitation is no longer available");
-          state = "pending";
+          state = advanceRemotePairingHandshake(state, "pending");
           clearTimeout(deadline);
           deadline = setTimeout(
             () => socket.close(1008, "Pairing invitation expired"),
