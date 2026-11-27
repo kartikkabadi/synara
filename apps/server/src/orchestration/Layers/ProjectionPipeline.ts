@@ -7,6 +7,7 @@ import {
   CommandId,
   type OrchestrationEvent,
   type ProjectionPendingInteractionStatus,
+  type TurnId,
 } from "@synara/contracts";
 import { resolveHumanMessageAt } from "@synara/shared/threadSummary";
 import { isSidechatThread } from "@synara/shared/sidechatThread";
@@ -50,6 +51,7 @@ import {
 } from "../../persistence/Services/ProjectionThreadProposedPlans.ts";
 import { ProjectionThreadSessionRepository } from "../../persistence/Services/ProjectionThreadSessions.ts";
 import {
+  isStartedProjectionTurn,
   type ProjectionTurn,
   ProjectionTurnRepository,
 } from "../../persistence/Services/ProjectionTurns.ts";
@@ -1536,11 +1538,8 @@ const makeOrchestrationProjectionPipeline = Effect.gen(function* () {
                 threadId: event.payload.threadId,
               }))
                 .filter(
-                  (
-                    row,
-                  ): row is ProjectionTurn & {
-                    turnId: Exclude<ProjectionTurn["turnId"], null>;
-                  } => row.turnId !== null && row.completedAt === null,
+                  (row): row is ProjectionTurn & { turnId: TurnId } =>
+                    isStartedProjectionTurn(row) && row.completedAt === null,
                 )
                 .toSorted(
                   (left, right) =>

@@ -53,6 +53,106 @@ export const ProjectionTurn = Schema.Struct({
 });
 export type ProjectionTurn = typeof ProjectionTurn.Type;
 
+/**
+ * Explicit phase of a projection turn row. A row starts as a `pending-start`
+ * placeholder before the provider issues a turn id, then becomes one of the four
+ * concrete turn phases. Storage still keys the placeholder by a NULL `turn_id`;
+ * the phase is the state a reader must branch on, so a `NULL` check cannot leak
+ * into a lifecycle decision.
+ */
+export const ProjectionTurnPhase = Schema.Literals([
+  "pending-start",
+  "running",
+  "interrupted",
+  "completed",
+  "error",
+]);
+export type ProjectionTurnPhase = typeof ProjectionTurnPhase.Type;
+
+export const PROJECTION_TURN_PHASE_BY_STATE = {
+  pending: "pending-start",
+  running: "running",
+  interrupted: "interrupted",
+  completed: "completed",
+  error: "error",
+} as const satisfies Record<ProjectionTurnState, ProjectionTurnPhase>;
+
+/**
+ * Every phase a row may move to from the keyed phase. Self edges are idempotent
+ * re-projections. The placeholder can be replaced by a started turn; a started
+ * turn can be reopened by live reconciliation only from `interrupted`.
+ */
+export const PROJECTION_TURN_PHASE_TRANSITIONS = {
+  "pending-start": ["pending-start", "running", "interrupted", "completed", "error"],
+  running: ["running", "interrupted", "completed", "error"],
+  interrupted: ["interrupted", "running", "completed", "error"],
+  completed: ["completed"],
+  error: ["error"],
+} as const satisfies Record<ProjectionTurnPhase, ReadonlyArray<ProjectionTurnPhase>>;
+
+export type ProjectionTurnRowViolation =
+  | "pending-state-with-turn-id"
+  | "started-state-without-turn-id";
+
+/** The row's phase violates the identity invariant; `null` when it is legal. */
+export function projectionTurnRowViolation(
+  row: Pick<ProjectionTurn, "turnId" | "state">,
+): ProjectionTurnRowViolation | null {
+  if (row.turnId === null) {
+    return row.state === "pending" ? null : "started-state-without-turn-id";
+  }
+  return row.state === "pending" ? "pending-state-with-turn-id" : null;
+}
+
+/** The phase a row carries. Throws when the row is not a legal phase. */
+export function projectionTurnPhaseOf(row: Pick<ProjectionTurn, "turnId" | "state">): ProjectionTurnPhase {
+  const violation = projectionTurnRowViolation(row);
+  if (violation !== null) {
+    throw new Error(`projection turn row is not a legal phase: ${violation}`);
+  }
+  return row.turnId === null ? "pending-start" : PROJECTION_TURN_PHASE_BY_STATE[row.state];
+}
+
+export interface PendingProjectionTurnStartRow {
+  readonly kind: "pending-start";
+  readonly row: ProjectionTurn;
+}
+
+export interface StartedProjectionTurnRow {
+  readonly kind: "started";
+  readonly row: ProjectionTurn & { readonly turnId: TurnId };
+}
+
+export type ClassifiedProjectionTurn = PendingProjectionTurnStartRow | StartedProjectionTurnRow;
+
+/** Split a row into the two identities instead of testing `turnId` at each call site. */
+export function classifyProjectionTurn(row: ProjectionTurn): ClassifiedProjectionTurn {
+  return row.turnId === null
+    ? { kind: "pending-start", row }
+    : { kind: "started", row: row as ProjectionTurn & { readonly turnId: TurnId } };
+}
+
+/** A row that carries a provider turn id; the placeholder answers `false`. */
+export function isStartedProjectionTurn(
+  row: Pick<ProjectionTurn, "turnId">,
+): row is ProjectionTurn & { readonly turnId: TurnId } {
+  return row.turnId !== null;
+}
+
+export function canTransitionProjectionTurn(
+  from: ProjectionTurnPhase,
+  to: ProjectionTurnPhase,
+): boolean {
+  return (PROJECTION_TURN_PHASE_TRANSITIONS[from] as ReadonlyArray<ProjectionTurnPhase>).includes(
+    to,
+  );
+}
+
+/** The row is closed: no phase it can move to would reopen it. */
+export function isTerminalProjectionTurnPhase(phase: ProjectionTurnPhase): boolean {
+  return PROJECTION_TURN_PHASE_TRANSITIONS[phase].every((next) => next === phase);
+}
+
 export const ProjectionTurnById = Schema.Struct({
   threadId: ThreadId,
   turnId: TurnId,
