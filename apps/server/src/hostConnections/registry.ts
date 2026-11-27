@@ -212,6 +212,13 @@ export class HostConnectionRegistry {
         session.socket.terminate();
         throw new Error("Remote connection cancelled");
       }
+      if (ATTENTION_STATES.has(desired.state)) {
+        // Another dial moved the relationship into an attention state while
+        // this socket was opening. Drop the candidate without caching its
+        // credential or attaching a socket nobody owns.
+        session.socket.terminate();
+        throw new Error(`Remote connection requires attention: ${desired.state}`);
+      }
       desired.cachedCredential = {
         credential: session.credential,
         expiresAtSeconds: session.credentialExpiresAtSeconds,
@@ -226,6 +233,9 @@ export class HostConnectionRegistry {
       return { ...session.compatibility, remoteAttachmentId: id };
     } catch (error) {
       if (this.#desired.get(hostId) === desired && !desired.lifetime.signal.aborted) {
+        // A losing dial must not pull the relationship out of an attention
+        // state that another dial already established.
+        if (ATTENTION_STATES.has(desired.state)) throw error;
         const failureState = classifyConnectionFailure(error);
         // A failed additional dial must not make the supervisor retire a healthy renderer.
         const keepConnected =

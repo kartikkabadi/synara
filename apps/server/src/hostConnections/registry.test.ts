@@ -325,6 +325,116 @@ describe("renderer remote streams", () => {
     expect(dialIdentity).toHaveBeenCalledOnce();
   });
 
+  it("terminates a dial that resolves after another dial put the host in an attention state", async () => {
+    const f = await fixture();
+    f.registry.remove("host");
+    let rejectFirst!: (error: unknown) => void;
+    let resolveSecond!: (session: DialedSession) => void;
+    const firstDial = new Promise<DialedSession>((_, reject) => {
+      rejectFirst = reject;
+    });
+    const secondDial = new Promise<DialedSession>((resolve) => {
+      resolveSecond = resolve;
+    });
+    f.registry.setConnector(
+      "host",
+      "Mini",
+      vi.fn().mockReturnValueOnce(firstDial).mockReturnValueOnce(secondDial),
+    );
+    const compatibilityError = new WsCompatibilityError({
+      message: "Host protocol changed",
+      code: "WS_PROTOCOL_INCOMPATIBLE",
+      retryable: false,
+      action: "update-client",
+      serverBuild: "host-build",
+      protocolEpoch: 1,
+      minRevision: 1,
+      maxRevision: 1,
+    });
+    const first = f.registry.prepare("host", controllerProtocol).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    const second = f.registry.prepare("host", controllerProtocol).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await Promise.resolve();
+    rejectFirst(compatibilityError);
+    expect(await first).toBe(compatibilityError);
+    expect(f.registry.status("host").state).toBe("incompatible");
+
+    const candidate = {
+      socket: { readyState: WebSocket.OPEN, terminate: vi.fn() } as unknown as WebSocket,
+      compatibility: {
+        protocolEpoch: 1,
+        negotiatedRevision: 1,
+        serverBuild: "host-build",
+        serverInstanceId: "host-generation",
+        capabilities: [],
+      },
+      environmentId: "remote-environment",
+      credential: "server-only",
+      credentialExpiresAtSeconds: Date.now() / 1000 + 3600,
+      transport: "lan",
+      race: { outcome: "unreachable", attempts: [] },
+    } as DialedSession;
+    resolveSecond(candidate);
+
+    const secondError = await second;
+    expect(secondError).toBeInstanceOf(Error);
+    expect((secondError as Error).message).toMatch(/requires attention: incompatible/);
+    expect(
+      (candidate.socket as unknown as { terminate: ReturnType<typeof vi.fn> }).terminate,
+    ).toHaveBeenCalledOnce();
+    expect(f.registry.status("host").state).toBe("incompatible");
+  });
+
+  it("keeps a late dial failure from overwriting an attention state", async () => {
+    const f = await fixture();
+    f.registry.remove("host");
+    let rejectFirst!: (error: unknown) => void;
+    let rejectSecond!: (error: unknown) => void;
+    const firstDial = new Promise<DialedSession>((_, reject) => {
+      rejectFirst = reject;
+    });
+    const secondDial = new Promise<DialedSession>((_, reject) => {
+      rejectSecond = reject;
+    });
+    f.registry.setConnector(
+      "host",
+      "Mini",
+      vi.fn().mockReturnValueOnce(firstDial).mockReturnValueOnce(secondDial),
+    );
+    const first = f.registry.prepare("host", controllerProtocol).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    const second = f.registry.prepare("host", controllerProtocol).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await Promise.resolve();
+    rejectFirst(
+      new WsCompatibilityError({
+        message: "Host protocol changed",
+        code: "WS_PROTOCOL_INCOMPATIBLE",
+        retryable: false,
+        action: "update-client",
+        serverBuild: "host-build",
+        protocolEpoch: 1,
+        minRevision: 1,
+        maxRevision: 1,
+      }),
+    );
+    await first;
+    const lateFailure = new Error("late losing dial");
+    rejectSecond(lateFailure);
+
+    expect(await second).toBe(lateFailure);
+    expect(f.registry.status("host").state).toBe("incompatible");
+  });
+
   it("does not treat an unused prepared stream as a healthy renderer after another dial fails", async () => {
     const f = await fixture();
     f.registry.remove("host");
