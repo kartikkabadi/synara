@@ -2638,6 +2638,85 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
     expect(gateway.revoked).toEqual(["gateway-token-1"]);
   });
 
+  it("declares a proven startup rejection retryable instead of quarantining the thread", async () => {
+    const runtime = createMockOpenCodeRuntime({
+      mcpAdd: async () => {
+        throw new Error("Gateway offline");
+      },
+    });
+    const gateway = makeGatewayCredentials();
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        const error = yield* Effect.flip(
+          adapter.startSession({
+            provider: "opencode",
+            threadId: asThreadId("thread-startup-rejected"),
+            runtimeMode: "full-access",
+            enableComputerControl: true,
+          }),
+        );
+        // Nothing was submitted and the scope proved its server stopped, so the
+        // delivery is a safe rejection rather than an uncertain one.
+        expect(error).toMatchObject({
+          _tag: "ProviderAdapterProcessError",
+          reason: "startup-failed",
+        });
+      }).pipe(
+        Effect.provide(makeAdapterTestLayer({ runtime: runtime.runtime }, gateway.credentials)),
+      ),
+    );
+
+    expect(runtime.promptCalls).toEqual([]);
+  });
+
+  it("keeps a startup rejection uncertain when its session scope cannot prove a stop", async () => {
+    const runtime = createMockOpenCodeRuntime({
+      mcpAdd: async () => {
+        throw new Error("Gateway offline");
+      },
+      scopeCloseDefect: true,
+    });
+    const gateway = makeGatewayCredentials();
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        const error = yield* Effect.flip(
+          adapter.startSession({
+            provider: "opencode",
+            threadId: asThreadId("thread-startup-unproven"),
+            runtimeMode: "full-access",
+            enableComputerControl: true,
+          }),
+        );
+        expect(error).toMatchObject({ _tag: "ProviderAdapterProcessError" });
+        expect((error as { reason?: string }).reason).toBeUndefined();
+      }).pipe(
+        Effect.provide(makeAdapterTestLayer({ runtime: runtime.runtime }, gateway.credentials)),
+      ),
+    );
+  });
+
+  it("starts a replacement session when the previous session cannot prove its stop", async () => {
+    const runtime = createMockOpenCodeRuntime({ scopeCloseDefect: true });
+    const threadId = asThreadId("thread-restart-after-unproven-stop");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        yield* startFullAccess(adapter, threadId);
+        // Retiring the previous session cannot prove its tree stopped. That must
+        // not wedge the retry: the pool entry is detached and a fresh session starts.
+        yield* startFullAccess(adapter, threadId);
+        expect(yield* adapter.hasSession(threadId)).toBe(true);
+      }).pipe(Effect.provide(makeAdapterTestLayer({ runtime: runtime.runtime }))),
+    );
+
+    expect(runtime.connectCalls).toHaveLength(2);
+  });
+
   it("closes the private server scope and revokes its lease when startup is interrupted", async () => {
     const connectBarrier = Deferred.makeUnsafe<void>();
     let scopeCloseCount = 0;

@@ -1365,8 +1365,12 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         yield* Fiber.interrupt(exitWatchFiber).pipe(Effect.ignore);
       }
 
-      yield* Scope.close(pooledServer.scope, Exit.void);
-      yield* detachPooledServer(pooledServer);
+      // Detach whatever proof says: a tree that could not be proven gone must not
+      // stay registered, or the next acquire would reuse a half-closed scope and
+      // the thread could never start a server again.
+      yield* Scope.close(pooledServer.scope, Exit.void).pipe(
+        Effect.ensuring(detachPooledServer(pooledServer)),
+      );
     });
 
     const schedulePooledServerIdleClose = Effect.fn("schedulePooledServerIdleClose")(function* (
@@ -1511,7 +1515,16 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       pooledServerMutex.withPermit(
         Effect.gen(function* () {
           for (const pooledServer of Array.from(pooledServers.values())) {
-            yield* closePooledServer(pooledServer);
+            // Shutdown must keep retiring the remaining entries even when one
+            // cannot prove its tree stopped.
+            yield* closePooledServer(pooledServer).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("OpenCode server pool entry closed without process-exit proof", {
+                  poolKey: pooledServer.key,
+                  cause: Cause.pretty(cause),
+                }),
+              ),
+            );
           }
         }),
       ),

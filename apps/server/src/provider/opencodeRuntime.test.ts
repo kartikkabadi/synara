@@ -38,6 +38,7 @@ import {
   openCodeBinarySearchDirectories,
 } from "./providerBinaryResolution.ts";
 import type { TeardownProcessChildrenSnapshotObserver } from "../platform/windowsProcessSnapshot.ts";
+import { ProviderProcessExitUnprovenError } from "../platform/supervisedProcessTeardown.ts";
 
 const encoder = new TextEncoder();
 let testHome: string;
@@ -1561,6 +1562,72 @@ describe("OpenCodeRuntime local server pool", () => {
           expect(state.killUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
+  it("detaches a pooled server whose exit proof fails so the next acquire starts fresh", async () => {
+    const state = { spawnUrls: [] as Array<string>, killUrls: [] as Array<string> };
+    const processUrls = new Map<number, string>();
+    const unprovenUrl = "http://127.0.0.1:59000";
+    const layer = Layer.merge(
+      makeOpenCodeRuntimeLive({
+        netService: {
+          canListenOnHost: () => Effect.succeed(true),
+          isPortAvailableOnLoopback: () => Effect.succeed(true),
+          reserveLoopbackPort: () => Effect.succeed(59_000),
+          findAvailablePort: () => Effect.succeed(59_000),
+        },
+        fetchImpl: legacyProbeResponse,
+        teardownProcessTree: async ({ rootPid }) => {
+          const url = processUrls.get(rootPid);
+          if (url) state.killUrls.push(url);
+          if (url === unprovenUrl) {
+            throw new ProviderProcessExitUnprovenError({
+              rootPid,
+              rootExited: true,
+              remainingDescendantPids: null,
+              captureComplete: false,
+              captureError: "ps failed: timed out",
+            });
+          }
+          return { escalated: false, signalErrors: [] };
+        },
+      }).pipe(Layer.provide(mockPooledOpenCodeServerSpawnerLayer({ ...state, processUrls }))),
+      TestClock.layer(),
+    );
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-unproven",
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+
+          // The unproven teardown still surfaces to the caller.
+          const closeExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
+          expect(Exit.isFailure(closeExit)).toBe(true);
+
+          // It must not stay registered: a closed, half-released entry would make
+          // every later session start fail on the same unprovable tree.
+          const secondScope = yield* Scope.make();
+          const second = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-unproven",
+            })
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+          expect(second.url).toBe("http://127.0.0.1:59001");
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
+          yield* Scope.close(secondScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(layer)),
     );
   });
 

@@ -427,11 +427,13 @@ function toProcessError(
   provider: OpenCodeCompatibleProvider,
   threadId: ThreadId,
   cause: unknown,
+  reason?: "startup-failed",
 ): ProviderAdapterProcessError {
   return new ProviderAdapterProcessError({
     provider,
     threadId,
     detail: OpenCodeRuntimeError.is(cause) ? cause.detail : openCodeRuntimeErrorDetail(cause),
+    ...(reason !== undefined ? { reason } : {}),
     cause,
   });
 }
@@ -1521,8 +1523,11 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         });
       const toAdapterRequestError = (cause: OpenCodeRuntimeError) =>
         toRequestError(provider, cause);
-      const toAdapterProcessError = (threadId: ThreadId, cause: unknown) =>
-        toProcessError(provider, threadId, cause);
+      const toAdapterProcessError = (
+        threadId: ThreadId,
+        cause: unknown,
+        reason?: "startup-failed",
+      ) => toProcessError(provider, threadId, cause, reason);
       const ensureAdapterSessionContext = (threadId: ThreadId) =>
         ensureSessionContext(provider, sessions, threadId);
       const promptSubmissionInlineWaitMs =
@@ -4318,9 +4323,20 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           const persistedHarnessPolicyDelivery = extractHarnessPolicyDelivery(input.resumeCursor);
           const existing = sessions.get(input.threadId);
           if (existing) {
+            // The previous session is being retired, not resumed: a cleanup that
+            // cannot prove its tree stopped must not wedge the new start behind an
+            // unprovable teardown. The pool entry is detached either way, so this
+            // attempt starts against a fresh server.
             yield* stopOpenCodeContextTree(
               existing,
               settleAllOpenCodeBackgroundTasks(existing, { status: "stopped" }),
+            ).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning(
+                  `${adapterConfig.displayName} could not prove the previous session stopped before restart`,
+                  { threadId: input.threadId, cause: Cause.pretty(cause) },
+                ),
+              ),
             );
             sessions.delete(input.threadId);
           }
@@ -4500,7 +4516,15 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                   ) {
                     return yield* toAdapterRequestError(startError);
                   }
-                  return yield* toAdapterProcessError(input.threadId, startError);
+                  // Nothing has been submitted to the provider yet. Declare a safe
+                  // rejection only once this session's scope proves its server tree
+                  // stopped; an unproven stop must stay an uncertain delivery.
+                  const stopped = yield* Effect.exit(Scope.close(sessionScope, Exit.void));
+                  return yield* toAdapterProcessError(
+                    input.threadId,
+                    startError,
+                    Exit.isSuccess(stopped) ? "startup-failed" : undefined,
+                  );
                 }
 
                 const started = startedExit.value;
