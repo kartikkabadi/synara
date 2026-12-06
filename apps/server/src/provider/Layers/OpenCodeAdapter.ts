@@ -4331,12 +4331,22 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               existing,
               settleAllOpenCodeBackgroundTasks(existing, { status: "stopped" }),
             ).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning(
-                  `${adapterConfig.displayName} could not prove the previous session stopped before restart`,
-                  { threadId: input.threadId, cause: Cause.pretty(cause) },
-                ),
-              ),
+              // Tolerate only the known unproven-exit teardown failure (which the
+              // runtime raises as a defect); every other defect keeps propagating
+              // instead of collapsing into a log line.
+              Effect.catchCause((cause) => {
+                const failure = Cause.squash(cause);
+                if (
+                  OpenCodeRuntimeError.is(failure) &&
+                  failure.operation === "stopOpenCodeServerProcess"
+                ) {
+                  return Effect.logWarning(
+                    `${adapterConfig.displayName} could not prove the previous session stopped before restart`,
+                    { threadId: input.threadId, cause: failure.detail },
+                  );
+                }
+                return Effect.failCause(cause);
+              }),
             );
             sessions.delete(input.threadId);
           }

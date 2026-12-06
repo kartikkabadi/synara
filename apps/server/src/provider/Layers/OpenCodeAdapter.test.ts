@@ -196,6 +196,7 @@ function createMockOpenCodeRuntime(options?: {
   readonly sessionCreateError?: Error;
   readonly sessionUpdate?: (input: Record<string, unknown>) => Promise<unknown>;
   readonly scopeCloseDefect?: boolean;
+  readonly scopeCloseFailure?: boolean;
   readonly connectBarrier?: Effect.Effect<void>;
   readonly abortBarrier?: () => Promise<void>;
   readonly onScopeClose?: () => void;
@@ -350,6 +351,19 @@ function createMockOpenCodeRuntime(options?: {
         if (options?.scopeCloseDefect) {
           const scope = yield* Scope.Scope;
           yield* Scope.addFinalizer(scope, Effect.die(new Error("scope close defect")));
+        }
+        if (options?.scopeCloseFailure) {
+          const scope = yield* Scope.Scope;
+          // Production raises an unproven teardown as a defect, not a typed failure.
+          yield* Scope.addFinalizer(
+            scope,
+            Effect.die(
+              new OpenCodeRuntimeError({
+                operation: "stopOpenCodeServerProcess",
+                detail: "Failed to prove OpenCode server process-tree exit: ps failed",
+              }),
+            ),
+          );
         }
         if (options?.onScopeClose) {
           const scope = yield* Scope.Scope;
@@ -2700,7 +2714,7 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
   });
 
   it("starts a replacement session when the previous session cannot prove its stop", async () => {
-    const runtime = createMockOpenCodeRuntime({ scopeCloseDefect: true });
+    const runtime = createMockOpenCodeRuntime({ scopeCloseFailure: true });
     const threadId = asThreadId("thread-restart-after-unproven-stop");
 
     await Effect.runPromise(
@@ -2715,6 +2729,24 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
     );
 
     expect(runtime.connectCalls).toHaveLength(2);
+  });
+
+  it("propagates a defect thrown while retiring the previous session", async () => {
+    const runtime = createMockOpenCodeRuntime({ scopeCloseDefect: true });
+    const threadId = asThreadId("thread-restart-defect");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        yield* startFullAccess(adapter, threadId);
+        // A die is a bug, not an unproven teardown: it must not collapse into a
+        // log line and let the restart proceed as if cleanup had succeeded.
+        const restartExit = yield* Effect.exit(startFullAccess(adapter, threadId));
+        expect(Exit.isFailure(restartExit)).toBe(true);
+      }).pipe(Effect.provide(makeAdapterTestLayer({ runtime: runtime.runtime }))),
+    );
+
+    expect(runtime.connectCalls).toHaveLength(1);
   });
 
   it("closes the private server scope and revokes its lease when startup is interrupted", async () => {

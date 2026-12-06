@@ -1408,8 +1408,11 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 return;
               }
               pooledServer.exitWatchFiber = null;
-              yield* Scope.close(pooledServer.scope, Exit.void);
-              yield* detachPooledServer(pooledServer);
+              // Same invariant as closePooledServer: a process that exited but whose
+              // tree cannot be proven gone must not stay registered.
+              yield* Scope.close(pooledServer.scope, Exit.void).pipe(
+                Effect.ensuring(detachPooledServer(pooledServer)),
+              );
             }),
           ),
         ),
