@@ -20,6 +20,26 @@ import {
 import { normalizeCursorModelVariantBaseId } from "../../cursorModelVariants";
 import { normalizeClaudeModelOptionSlug } from "../../providerModelOptions";
 
+function reasoningControlSourceFields(
+  controlSource: string | undefined,
+  apiEffortValue: string | undefined,
+): Partial<Pick<EffortOption, "controlSource" | "apiEffortValue">> {
+  switch (controlSource) {
+    case "api-effort":
+      return { controlSource: "api-effort" };
+    case "prompt-prefix":
+      return { controlSource: "prompt-prefix" };
+    case "model-variant":
+      return { controlSource: "model-variant" };
+    case "provider-setting":
+      return apiEffortValue
+        ? { controlSource: "provider-setting", apiEffortValue }
+        : { controlSource: "provider-setting" };
+    default:
+      return {};
+  }
+}
+
 function runtimeEffortLabel(value: string): string {
   switch (value) {
     case "none":
@@ -108,6 +128,22 @@ function withClaudeEffortDefault(
   );
 }
 
+function runtimeEffortOption(
+  effort: NonNullable<ProviderModelDescriptor["supportedReasoningEfforts"]>[number],
+  defaultEffort: string | null,
+): EffortOption {
+  const description = trimOrNull(effort.description);
+  return {
+    value: effort.value,
+    label: trimOrNull(effort.label) ?? runtimeEffortLabel(effort.value),
+    ...(description ? { description } : {}),
+    ...(effort.value === defaultEffort ? { isDefault: true as const } : {}),
+    ...(effort.kind ? { kind: effort.kind } : {}),
+    ...(effort.rank !== undefined ? { rank: effort.rank } : {}),
+    ...reasoningControlSourceFields(effort.controlSource, effort.apiEffortValue),
+  };
+}
+
 // Reuses static capability flags but lets runtime-discovered models override exposed effort menus.
 export function getRuntimeAwareModelCapabilities(input: {
   provider: ProviderKind;
@@ -174,15 +210,9 @@ export function getRuntimeAwareModelCapabilities(input: {
       ? staticDefaultEffort
       : null);
 
-  const runtimeOptions: EffortOption[] = runtimeEfforts.map((effort) => {
-    const description = trimOrNull(effort.description);
-    return {
-      value: effort.value,
-      label: trimOrNull(effort.label) ?? runtimeEffortLabel(effort.value),
-      ...(description ? { description } : {}),
-      ...(effort.value === runtimeDefaultEffort ? { isDefault: true as const } : {}),
-    };
-  });
+  const runtimeOptions: EffortOption[] = runtimeEfforts.map((effort) =>
+    runtimeEffortOption(effort, runtimeDefaultEffort),
+  );
 
   if (input.provider === "opencode") {
     return {

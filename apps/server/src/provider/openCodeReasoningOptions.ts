@@ -1,11 +1,16 @@
 // FILE: openCodeReasoningOptions.ts
 // Purpose: Normalize models.dev/OpenCode reasoning option metadata.
 // Layer: Server provider discovery utility
+import { reasoningValueSemantics } from "@synara/shared/model";
 
 export interface OpenCodeReasoningDescriptor {
   readonly value: string;
   readonly label?: string;
   readonly description?: string;
+  readonly kind?: "level" | "mode" | "preset";
+  readonly rank?: number;
+  /** The inner effort the variant maps to; `value` is the dispatched variant key. */
+  readonly effort?: string;
 }
 
 function trimNonEmptyString(value: unknown): string | undefined {
@@ -55,9 +60,37 @@ export function parseOpenCodeReasoningOptions(
         value: effort,
         ...(label ? { label } : {}),
         ...(description ? { description } : {}),
+        ...reasoningValueSemantics(effort),
       });
     }
   }
 
   return [...descriptors.values()];
+}
+
+/**
+ * Picks a default descriptor value by provider family. Used when the CLI does
+ * not name a default; it prefers an inner effort, then the dispatched key.
+ */
+export function inferOpenCodeDefaultReasoningEffort(
+  providerId: string,
+  descriptors: ReadonlyArray<OpenCodeReasoningDescriptor>,
+): string | undefined {
+  if (descriptors.length === 1) {
+    return descriptors[0]?.value;
+  }
+  const findEffort = (value: string): string | undefined =>
+    descriptors.find(
+      (descriptor) =>
+        descriptor.effort === value || (descriptor.kind !== "preset" && descriptor.value === value),
+    )?.value;
+
+  const normalizedProviderId = providerId.trim().toLowerCase();
+  if (normalizedProviderId === "anthropic" || normalizedProviderId.startsWith("google")) {
+    return findEffort("high");
+  }
+  if (normalizedProviderId === "openai" || normalizedProviderId === "opencode") {
+    return findEffort("medium") ?? findEffort("high");
+  }
+  return undefined;
 }

@@ -65,8 +65,8 @@ describe("planComposerEffortCycle", () => {
   });
 
   it.each([
-    ["max", "ultracode"],
-    ["ultracode", "low"],
+    ["max", "low"],
+    ["ultracode", "max"],
   ] as const)(
     "skips prompt-injected Ultrathink from %s without rewriting the draft",
     (current, next) => {
@@ -109,7 +109,7 @@ describe("planComposerEffortCycle", () => {
       "acme/custom-model",
       "",
       {
-        variant: "economy",
+        variant: "low",
       },
       {
         slug: "acme/custom-model",
@@ -129,8 +129,8 @@ describe("planComposerEffortCycle", () => {
             label: "Variant",
             type: "select",
             options: [
-              { id: "economy", label: "Economy", isDefault: true },
-              { id: "turbo", label: "Turbo" },
+              { id: "low", label: "Low", isDefault: true },
+              { id: "high", label: "High" },
             ],
           },
         ],
@@ -139,7 +139,7 @@ describe("planComposerEffortCycle", () => {
 
     expect(planComposerEffortCycle({ provider: "opencode", selection, prompt: "" })).toEqual({
       kind: "options",
-      patch: { variant: "turbo" },
+      patch: { variant: "high" },
     });
   });
 
@@ -387,7 +387,7 @@ describe("resolveComposerOrderedEffortLadder", () => {
     });
   });
 
-  it("leaves Claude's Ultrathink and Ultracode in the picker only", () => {
+  it("uses only Claude's numeric levels for the ladder", () => {
     const selection = getComposerTraitSelection("claudeAgent", "claude-opus-4-8", "", {
       effort: "max",
     });
@@ -395,6 +395,55 @@ describe("resolveComposerOrderedEffortLadder", () => {
     expect(
       resolveComposerOrderedEffortLadder(selection)?.levels.map((level) => level.value),
     ).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  });
+
+  it("fills the xhigh bar while Ultracode is active", () => {
+    const selection = getComposerTraitSelection("claudeAgent", "claude-opus-4-8", "", {
+      effort: "ultracode",
+    });
+
+    expect(resolveComposerOrderedEffortLadder(selection)).toEqual({
+      levels: expect.arrayContaining([expect.objectContaining({ value: "xhigh" })]),
+      index: 3,
+    });
+  });
+
+  it("shows OpenCode variants that are canonical effort ids", () => {
+    const selection = getComposerTraitSelection("opencode", "acme/model", "", undefined, {
+      slug: "acme/model",
+      name: "Model",
+      optionDescriptors: [
+        {
+          id: "variant",
+          label: "Variant",
+          type: "select",
+          options: [
+            { id: "low", label: "Low", isDefault: true },
+            { id: "high", label: "High" },
+          ],
+        },
+      ],
+    });
+
+    expect(
+      resolveComposerOrderedEffortLadder(selection)?.levels.map((level) => level.value),
+    ).toEqual(["low", "high"]);
+  });
+
+  it("sorts legacy canonical levels into ascending order", () => {
+    const selection = getComposerTraitSelection("codex", "custom-model", "", undefined, {
+      slug: "custom-model",
+      name: "Custom model",
+      supportedReasoningEfforts: [
+        { value: "high", label: "High" },
+        { value: "low", label: "Low" },
+      ],
+      defaultReasoningEffort: "high",
+    });
+
+    expect(
+      resolveComposerOrderedEffortLadder(selection)?.levels.map((level) => level.value),
+    ).toEqual(["low", "high"]);
   });
 
   it.each([
@@ -410,30 +459,6 @@ describe("resolveComposerOrderedEffortLadder", () => {
         }),
     ],
     [
-      "a Claude Code mode is selected",
-      () =>
-        getComposerTraitSelection("claudeAgent", "claude-opus-4-8", "", { effort: "ultracode" }),
-    ],
-    [
-      "the options are OpenCode variants",
-      () =>
-        getComposerTraitSelection("opencode", "acme/model", "", undefined, {
-          slug: "acme/model",
-          name: "Model",
-          optionDescriptors: [
-            {
-              id: "variant",
-              label: "Variant",
-              type: "select",
-              options: [
-                { id: "low", label: "Low", isDefault: true },
-                { id: "high", label: "High" },
-              ],
-            },
-          ],
-        }),
-    ],
-    [
       "a level is not a known effort",
       () =>
         getComposerTraitSelection("codex", "custom-model", "", undefined, {
@@ -444,19 +469,6 @@ describe("resolveComposerOrderedEffortLadder", () => {
             { value: "turbo", label: "Turbo" },
           ],
           defaultReasoningEffort: "low",
-        }),
-    ],
-    [
-      "the levels are out of order",
-      () =>
-        getComposerTraitSelection("codex", "custom-model", "", undefined, {
-          slug: "custom-model",
-          name: "Custom model",
-          supportedReasoningEfforts: [
-            { value: "high", label: "High" },
-            { value: "low", label: "Low" },
-          ],
-          defaultReasoningEffort: "high",
         }),
     ],
   ])("is null when %s", (_case, buildSelection) => {

@@ -582,28 +582,51 @@ describe("flattenOpenCodeModels", () => {
         contextWindowOptions: [{ value: "128k", label: "128K", isDefault: true }],
         defaultContextWindow: "128k",
         supportedReasoningEfforts: [
-          {
-            value: "none",
-          },
-          {
-            value: "low",
-          },
-          {
-            value: "minimal",
-          },
-          {
-            value: "medium",
-          },
-          {
-            value: "high",
-          },
-          {
-            value: "xhigh",
-          },
+          { value: "none", kind: "level", rank: 1 },
+          { value: "minimal", kind: "level", rank: 2 },
+          { value: "low", kind: "level", rank: 3 },
+          { value: "medium", kind: "level", rank: 4 },
+          { value: "high", kind: "level", rank: 5 },
+          { value: "xhigh", kind: "level", rank: 6 },
         ],
         defaultReasoningEffort: "medium",
       },
     ]);
+  });
+
+  it("keeps the variant key for dispatch and the inner effort for rank", () => {
+    const models = flattenOpenCodeModels({
+      inventory: {
+        providerList: {
+          connected: ["openai"],
+          all: [
+            makeProvider({
+              id: "openai",
+              name: "OpenAI",
+              source: "api",
+              models: {
+                "gpt-5.4": {
+                  id: "gpt-5.4",
+                  name: "GPT-5.4",
+                  options: { reasoningEffort: "high" },
+                  variants: {
+                    fast: { reasoningEffort: "high" },
+                    deep: { reasoningEffort: "xhigh" },
+                  },
+                },
+              },
+            }),
+          ],
+        },
+        consoleState: null,
+      },
+    });
+
+    expect(models[0]?.supportedReasoningEfforts).toEqual([
+      { value: "fast", kind: "level", rank: 5 },
+      { value: "deep", kind: "level", rank: 6 },
+    ]);
+    expect(models[0]?.defaultReasoningEffort).toBe("fast");
   });
 
   it.each([
@@ -636,7 +659,9 @@ describe("flattenOpenCodeModels", () => {
       },
     });
 
-    expect(models[0]?.supportedReasoningEfforts).toEqual([{ value: "high" }]);
+    expect(models[0]?.supportedReasoningEfforts).toEqual([
+      { value: "high", kind: "level", rank: 5 },
+    ]);
   });
 
   it.each([{ variants: {} }, { variants: { creative: { temperature: 0.9 } } }])(
@@ -712,11 +737,11 @@ describe("flattenOpenCodeModels", () => {
         contextWindowOptions: [{ value: "128k", label: "128K", isDefault: true }],
         defaultContextWindow: "128k",
         supportedReasoningEfforts: [
-          { value: "minimal" },
-          { value: "low" },
-          { value: "medium" },
-          { value: "high" },
-          { value: "xhigh" },
+          { value: "minimal", kind: "level", rank: 2 },
+          { value: "low", kind: "level", rank: 3 },
+          { value: "medium", kind: "level", rank: 4 },
+          { value: "high", kind: "level", rank: 5 },
+          { value: "xhigh", kind: "level", rank: 6 },
         ],
       },
     ]);

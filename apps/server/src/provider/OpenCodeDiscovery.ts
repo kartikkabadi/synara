@@ -8,10 +8,12 @@ import type {
   ProviderListCommandsResult,
   ProviderListModelsResult,
 } from "@synara/contracts";
+import { reasoningValueSemantics } from "@synara/shared/model";
 import type { Agent, OpencodeClient } from "@opencode-ai/sdk/v2";
 
 import { type OpenCodeCliModelDescriptor, type OpenCodeRuntimeError } from "./opencodeRuntime.ts";
 import {
+  inferOpenCodeDefaultReasoningEffort,
   parseOpenCodeReasoningOptions,
   type OpenCodeReasoningDescriptor,
 } from "./openCodeReasoningOptions.ts";
@@ -155,16 +157,16 @@ function compareOpenCodeModelDescriptors(
   );
 }
 
-function readOpenCodeInventoryVariantValue(
+function readOpenCodeInventoryVariant(
   variantKey: string,
   variant: Record<string, unknown>,
-): string | undefined {
+): { value: string; effort?: string } | undefined {
   const directValue =
     trimNonEmptyString(variant.reasoningEffort) ??
     trimNonEmptyString(variant.reasoning_effort) ??
     trimNonEmptyString(variant.effort);
   if (directValue) {
-    return directValue;
+    return { value: variantKey, effort: directValue };
   }
 
   const thinkingConfig =
@@ -181,7 +183,7 @@ function readOpenCodeInventoryVariantValue(
     trimNonEmptyString(thinkingConfig?.thinkingLevel) ??
     trimNonEmptyString(thinkingConfig?.thinking_level);
   if (thinkingLevel) {
-    return thinkingLevel;
+    return { value: variantKey, effort: thinkingLevel };
   }
 
   const reasoning =
@@ -203,7 +205,7 @@ function readOpenCodeInventoryVariantValue(
     trimNonEmptyString(reasoningConfig?.maxReasoningEffort) ??
     trimNonEmptyString(reasoningConfig?.max_reasoning_effort);
   if (nestedReasoningEffort) {
-    return nestedReasoningEffort;
+    return { value: variantKey, effort: nestedReasoningEffort };
   }
 
   if (
@@ -215,17 +217,18 @@ function readOpenCodeInventoryVariantValue(
     "reasoning_config" in variant ||
     Object.keys(variant).length === 0
   ) {
-    return trimNonEmptyString(variantKey);
+    // A reasoning-shaped variant with no discrete effort is a level when its
+    // key is a canonical effort id, otherwise an opaque preset.
+    return {
+      value: variantKey,
+      ...(reasoningValueSemantics(variantKey).kind === "level" ? { effort: variantKey } : {}),
+    };
   }
   return undefined;
 }
 
 function normalizeOpenCodeReasoningDescriptors(input: {
-  readonly descriptors: ReadonlyArray<{
-    readonly value: string;
-    readonly label?: string;
-    readonly description?: string;
-  }>;
+  readonly descriptors: ReadonlyArray<OpenCodeReasoningDescriptor>;
   readonly defaultReasoningEffort?: string | undefined;
 }) {
   const descriptors = Array.from(
@@ -245,11 +248,17 @@ function normalizeOpenCodeReasoningDescriptors(input: {
               value,
               ...(label ? { label } : {}),
               ...(description ? { description } : {}),
+              ...(descriptor.kind ? { kind: descriptor.kind } : {}),
+              ...(descriptor.rank !== undefined ? { rank: descriptor.rank } : {}),
+              ...(descriptor.effort ? { effort: descriptor.effort } : {}),
             },
           ] as const;
         })
         .filter((descriptor) => descriptor !== null),
     ).values(),
+  ).toSorted(
+    (left, right) =>
+      (left.rank ?? Number.MAX_SAFE_INTEGER) - (right.rank ?? Number.MAX_SAFE_INTEGER),
   );
   const defaultReasoningEffort = trimNonEmptyString(input.defaultReasoningEffort);
 
@@ -261,25 +270,6 @@ function normalizeOpenCodeReasoningDescriptors(input: {
         ? defaultReasoningEffort
         : undefined,
   };
-}
-
-function inferOpenCodeDefaultReasoningEffort(
-  providerId: string,
-  descriptors: ReadonlyArray<{ readonly value: string }>,
-): string | undefined {
-  const values = descriptors.map((descriptor) => descriptor.value);
-  if (values.length === 1) {
-    return values[0];
-  }
-
-  const normalizedProviderId = providerId.trim().toLowerCase();
-  if (normalizedProviderId === "anthropic" || normalizedProviderId.startsWith("google")) {
-    return values.includes("high") ? "high" : undefined;
-  }
-  if (normalizedProviderId === "openai" || normalizedProviderId === "opencode") {
-    return values.includes("medium") ? "medium" : values.includes("high") ? "high" : undefined;
-  }
-  return undefined;
 }
 
 function resolveOpenCodeModelReasoningSupport(
@@ -303,18 +293,23 @@ function resolveOpenCodeModelReasoningSupport(
           : model.options?.reasoningOptions;
   const variantDescriptors = Object.entries(model.variants ?? {}).flatMap(
     ([variantKey, variant]) => {
-      const value = readOpenCodeInventoryVariantValue(variantKey, variant);
-      if (!value) {
+      const parsed = readOpenCodeInventoryVariant(variantKey, variant);
+      if (!parsed) {
         return [];
       }
 
       const label = trimNonEmptyString(variant.label);
       const description = trimNonEmptyString(variant.description);
+      const semantics = parsed.effort
+        ? reasoningValueSemantics(parsed.effort)
+        : ({ kind: "preset" } as const);
       return [
         {
-          value,
+          value: parsed.value,
+          ...(parsed.effort ? { effort: parsed.effort } : {}),
           ...(label ? { label } : {}),
           ...(description ? { description } : {}),
+          ...semantics,
         },
       ];
     },
@@ -326,12 +321,18 @@ function resolveOpenCodeModelReasoningSupport(
       ? variantDescriptors
       : parseOpenCodeReasoningOptions(rawReasoningOptions);
   if (descriptors.length > 0) {
+    const rawDefaultEffort =
+      trimNonEmptyString(model.options?.reasoningEffort) ??
+      trimNonEmptyString(model.options?.reasoning_effort) ??
+      trimNonEmptyString(model.options?.effort);
+    const defaultReasoningEffort =
+      rawDefaultEffort === undefined
+        ? undefined
+        : (descriptors.find((descriptor) => descriptor.value === rawDefaultEffort)?.value ??
+          descriptors.find((descriptor) => descriptor.effort === rawDefaultEffort)?.value);
     return normalizeOpenCodeReasoningDescriptors({
       descriptors,
-      defaultReasoningEffort:
-        trimNonEmptyString(model.options?.reasoningEffort) ??
-        trimNonEmptyString(model.options?.reasoning_effort) ??
-        trimNonEmptyString(model.options?.effort),
+      defaultReasoningEffort,
     });
   }
 
@@ -423,7 +424,15 @@ function toOpenCodeModelDescriptor(input: {
     upstreamProviderId: input.provider.id,
     ...(upstreamProviderName.length > 0 ? { upstreamProviderName } : {}),
     ...(reasoningSupport.descriptors.length > 0
-      ? { supportedReasoningEfforts: reasoningSupport.descriptors }
+      ? {
+          supportedReasoningEfforts: reasoningSupport.descriptors.map((descriptor) => ({
+            value: descriptor.value,
+            ...(descriptor.label ? { label: descriptor.label } : {}),
+            ...(descriptor.description ? { description: descriptor.description } : {}),
+            ...(descriptor.kind ? { kind: descriptor.kind } : {}),
+            ...(descriptor.rank !== undefined ? { rank: descriptor.rank } : {}),
+          })),
+        }
       : {}),
     ...(reasoningSupport.defaultReasoningEffort
       ? { defaultReasoningEffort: reasoningSupport.defaultReasoningEffort }
