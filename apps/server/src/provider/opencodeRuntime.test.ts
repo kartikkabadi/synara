@@ -122,6 +122,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
   killUrls: Array<string>;
   processUrls?: Map<number, string>;
   readyPrefix?: string;
+  serverExits?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
 }) {
   return Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
@@ -140,6 +141,9 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
           stdout: `${state.readyPrefix ?? OPENCODE_CLI_SPEC.serverReadyPrefix} on ${url}\n`,
           stderr: "",
           pid,
+          ...(state.serverExits?.[state.spawnUrls.length - 1] !== undefined
+            ? { exitCode: state.serverExits[state.spawnUrls.length - 1] }
+            : {}),
           kill: () =>
             Effect.sync(() => {
               state.killUrls.push(url);
@@ -1625,6 +1629,81 @@ describe("OpenCodeRuntime local server pool", () => {
             .pipe(Effect.provideService(Scope.Scope, secondScope));
           expect(second.url).toBe("http://127.0.0.1:59001");
           expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
+          yield* Scope.close(secondScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(layer)),
+    );
+  });
+
+  it("detaches a pooled server from the exit watcher when its exit proof fails", async () => {
+    const state = { spawnUrls: [] as Array<string>, killUrls: [] as Array<string> };
+    const processUrls = new Map<number, string>();
+    const unprovenUrl = "http://127.0.0.1:59000";
+    const serverExit = Deferred.makeUnsafe<ChildProcessSpawner.ExitCode>();
+    const layer = Layer.merge(
+      makeOpenCodeRuntimeLive({
+        netService: {
+          canListenOnHost: () => Effect.succeed(true),
+          isPortAvailableOnLoopback: () => Effect.succeed(true),
+          reserveLoopbackPort: () => Effect.succeed(59_000),
+          findAvailablePort: () => Effect.succeed(59_000),
+        },
+        fetchImpl: legacyProbeResponse,
+        teardownProcessTree: async ({ rootPid }) => {
+          const url = processUrls.get(rootPid);
+          if (url) state.killUrls.push(url);
+          if (url === unprovenUrl) {
+            throw new ProviderProcessExitUnprovenError({
+              rootPid,
+              rootExited: true,
+              remainingDescendantPids: null,
+              captureComplete: false,
+              captureError: "ps failed: timed out",
+            });
+          }
+          return { escalated: false, signalErrors: [] };
+        },
+      }).pipe(
+        Layer.provide(
+          mockPooledOpenCodeServerSpawnerLayer({
+            ...state,
+            processUrls,
+            serverExits: [Deferred.await(serverExit)],
+          }),
+        ),
+      ),
+      TestClock.layer(),
+    );
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-watcher",
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+
+          // The server process exits on its own. The watcher cannot prove the tree
+          // stopped, so it must still drop the entry instead of keeping a dead one.
+          yield* Deferred.succeed(serverExit, ChildProcessSpawner.ExitCode(0));
+          yield* Effect.forEach([1, 2, 3], () => Effect.yieldNow, { discard: true });
+
+          const secondScope = yield* Scope.make();
+          const second = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-watcher",
+            })
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+          expect(second.url).toBe("http://127.0.0.1:59001");
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
+          yield* Scope.close(firstScope, Exit.void);
           yield* Scope.close(secondScope, Exit.void);
         }),
       ).pipe(Effect.provide(layer)),

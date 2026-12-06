@@ -4331,9 +4331,9 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               existing,
               settleAllOpenCodeBackgroundTasks(existing, { status: "stopped" }),
             ).pipe(
-              // Tolerate only the known unproven-exit teardown failure (which the
-              // runtime raises as a defect); every other defect keeps propagating
-              // instead of collapsing into a log line.
+              // The server-teardown wrapper funnels every teardown exception into
+              // one operation, so tolerate exactly that failure and re-propagate
+              // every other cause instead of collapsing it into a log line.
               Effect.catchCause((cause) => {
                 const failure = Cause.squash(cause);
                 if (
