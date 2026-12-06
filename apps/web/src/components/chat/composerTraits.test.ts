@@ -550,6 +550,19 @@ describe("planComposerEffortSetIndex", () => {
     ).toBeNull();
   });
 
+  it("leaves a mode when its underlying level is clicked", () => {
+    const selection = getComposerTraitSelection("claudeAgent", "claude-opus-4-8", "", {
+      effort: "ultracode",
+    });
+    const ladder = resolveComposerOrderedEffortLadder(selection);
+    const index = ladder?.index ?? -1;
+
+    expect(ladder?.levels[index]?.value).toBe("xhigh");
+    expect(
+      planComposerEffortSetIndex({ provider: "claudeAgent", selection, prompt: "", index }),
+    ).toEqual({ kind: "options", patch: { effort: "xhigh" } });
+  });
+
   it("does nothing for a model without an ordered ladder", () => {
     const selection = getComposerTraitSelection("codex", "custom-model", "", undefined);
 
