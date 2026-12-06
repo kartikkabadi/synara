@@ -1972,6 +1972,25 @@ openai/gpt-5.4
     },
   );
 
+  it("keeps a default that names a preset effort", () => {
+    const models = parseOpenCodeCliModelsOutput(`
+openai/gpt-5.4
+{
+  "id": "gpt-5.4",
+  "providerID": "openai",
+  "name": "GPT-5.4",
+  "options": { "effort": "turbo" },
+  "reasoning_options": [{ "type": "effort", "values": ["turbo", "low"] }]
+}
+`);
+
+    expect(models[0]?.supportedReasoningEfforts).toEqual([
+      { value: "low", kind: "level", rank: 3 },
+      { value: "turbo", kind: "preset" },
+    ]);
+    expect(models[0]?.defaultReasoningEffort).toBe("turbo");
+  });
+
   it.each([{ variants: {} }, { variants: { creative: { temperature: 0.9 } } }])(
     "does not restore reasoning disabled in normalized CLI variants: %j",
     ({ variants }) => {

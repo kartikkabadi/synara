@@ -685,6 +685,9 @@ function parseOpenCodeCliModelJson(
         )?.value ??
         supportedReasoningEfforts.find((effort) => effort.effort === rawDefaultReasoningEffort)
           ?.value ??
+        // A preset has no inner effort, but its key is still a valid default.
+        supportedReasoningEfforts.find((effort) => effort.value === rawDefaultReasoningEffort)
+          ?.value ??
         inferOpenCodeDefaultReasoningEffort(providerID, supportedReasoningEfforts));
   const contextWindowOptions = parseOpenCodeContextWindowOptions(object);
 
