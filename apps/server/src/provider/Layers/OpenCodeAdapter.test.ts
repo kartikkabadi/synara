@@ -2804,6 +2804,30 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
     );
   });
 
+  it("preserves an explicit stop's unproven teardown across retries", async () => {
+    const runtime = createMockOpenCodeRuntime({
+      scopeCloseError: new OpenCodeRuntimeError({
+        operation: "stopOpenCodeServerProcess",
+        detail: "Failed to prove OpenCode server process-tree exit: ps failed",
+      }),
+    });
+    const threadId = asThreadId("thread-stop-unproven");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        yield* startFullAccess(adapter, threadId);
+        const firstStop = yield* Effect.exit(adapter.stopSession(threadId));
+        expect(Exit.isFailure(firstStop)).toBe(true);
+        // The context is already marked stopped, so a second Stop must not
+        // delete it and report success without a new exit proof.
+        const secondStop = yield* Effect.exit(adapter.stopSession(threadId));
+        expect(Exit.isFailure(secondStop)).toBe(true);
+        expect((yield* adapter.listSessions()).some((s) => s.threadId === threadId)).toBe(true);
+      }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
+    );
+  });
+
   it("keeps a failed retirement attached when the replacement cannot acquire", async () => {
     let connects = 0;
     const runtime = createMockOpenCodeRuntime({

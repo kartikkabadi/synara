@@ -5185,10 +5185,20 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             return yield* Effect.failCause(context.retirementFailure);
           }
           const wasStopped = yield* Ref.get(context.stopped);
-          yield* stopOpenCodeContextTree(
-            context,
-            settleAllOpenCodeBackgroundTasks(context, { status: "stopped" }),
+          const stopExit = yield* Effect.exit(
+            stopOpenCodeContextTree(
+              context,
+              settleAllOpenCodeBackgroundTasks(context, { status: "stopped" }),
+            ),
           );
+          if (Exit.isFailure(stopExit)) {
+            // The context is already marked stopped, so this failure would be
+            // lost on the next Stop: keep it until cleanup is verified.
+            if (!Cause.hasInterruptsOnly(stopExit.cause)) {
+              context.retirementFailure = stopExit.cause;
+            }
+            return yield* Effect.failCause(stopExit.cause);
+          }
           sessions.delete(threadId);
           if (!wasStopped) {
             yield* emit(context, {
