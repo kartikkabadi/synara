@@ -195,8 +195,9 @@ function createMockOpenCodeRuntime(options?: {
   readonly serverPassword?: string;
   readonly sessionCreateError?: Error;
   readonly sessionUpdate?: (input: Record<string, unknown>) => Promise<unknown>;
-  readonly scopeCloseDefect?: boolean;
-  readonly scopeCloseFailure?: boolean;
+  /** A finalizer on the caller's scope dies with this error during cleanup. */
+  readonly scopeCloseError?: Error;
+  readonly connectUnprovenTeardown?: boolean;
   readonly connectBarrier?: Effect.Effect<void>;
   readonly abortBarrier?: () => Promise<void>;
   readonly onScopeClose?: () => void;
@@ -348,22 +349,29 @@ function createMockOpenCodeRuntime(options?: {
         if (options?.connectError) {
           return yield* options.connectError;
         }
-        if (options?.scopeCloseDefect) {
-          const scope = yield* Scope.Scope;
-          yield* Scope.addFinalizer(scope, Effect.die(new Error("scope close defect")));
-        }
-        if (options?.scopeCloseFailure) {
-          const scope = yield* Scope.Scope;
-          // Production raises an unproven teardown as a defect, not a typed failure.
-          yield* Scope.addFinalizer(
-            scope,
-            Effect.die(
-              new OpenCodeRuntimeError({
-                operation: "stopOpenCodeServerProcess",
-                detail: "Failed to prove OpenCode server process-tree exit: ps failed",
-              }),
+        if (options?.connectUnprovenTeardown) {
+          // Production carries the failed acquire's unproven teardown into the
+          // start cause: a typed start failure plus the teardown defect.
+          return yield* Effect.failCause(
+            Cause.combine(
+              Cause.fail(
+                new OpenCodeRuntimeError({
+                  operation: "startOpenCodeServerProcess",
+                  detail: "OpenCode server exited before startup completed.",
+                }),
+              ),
+              Cause.die(
+                new OpenCodeRuntimeError({
+                  operation: "stopOpenCodeServerProcess",
+                  detail: "Failed to prove OpenCode server process-tree exit: ps failed",
+                }),
+              ),
             ),
           );
+        }
+        if (options?.scopeCloseError) {
+          const scope = yield* Scope.Scope;
+          yield* Scope.addFinalizer(scope, Effect.die(options.scopeCloseError));
         }
         if (options?.onScopeClose) {
           const scope = yield* Scope.Scope;
@@ -2632,7 +2640,7 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
   it("revokes a managed gateway lease even when failed-start scope cleanup defects", async () => {
     const runtime = createMockOpenCodeRuntime({
       sessionCreateError: new Error("session create failed"),
-      scopeCloseDefect: true,
+      scopeCloseError: new Error("scope close defect"),
     });
     const gateway = makeGatewayCredentials();
 
@@ -2690,7 +2698,7 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
       mcpAdd: async () => {
         throw new Error("Gateway offline");
       },
-      scopeCloseDefect: true,
+      scopeCloseError: new Error("scope close defect"),
     });
     const gateway = makeGatewayCredentials();
 
@@ -2714,25 +2722,50 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
   });
 
   it("starts a replacement session when the previous session cannot prove its stop", async () => {
-    const runtime = createMockOpenCodeRuntime({ scopeCloseFailure: true });
+    const runtime = createMockOpenCodeRuntime({
+      scopeCloseError: new OpenCodeRuntimeError({
+        operation: "stopOpenCodeServerProcess",
+        detail: "Failed to prove OpenCode server process-tree exit: ps failed",
+      }),
+    });
     const threadId = asThreadId("thread-restart-after-unproven-stop");
 
     await Effect.runPromise(
       Effect.gen(function* () {
         const adapter = yield* OpenCodeAdapter;
         yield* startFullAccess(adapter, threadId);
-        // Retiring the previous session cannot prove its tree stopped. That must
-        // not wedge the retry: the pool entry is detached and a fresh session starts.
-        yield* startFullAccess(adapter, threadId);
-        expect(yield* adapter.hasSession(threadId)).toBe(true);
+        // Retiring the previous session cannot prove its tree stopped, so the old
+        // tree may still own the state directory: never start a server over it.
+        const restart = yield* Effect.flip(startFullAccess(adapter, threadId));
+        expect(restart).toMatchObject({ _tag: "ProviderAdapterProcessError" });
+        expect((restart as { reason?: string }).reason).toBeUndefined();
       }).pipe(Effect.provide(makeAdapterTestLayer({ runtime: runtime.runtime }))),
     );
 
-    expect(runtime.connectCalls).toHaveLength(2);
+    expect(runtime.connectCalls).toHaveLength(1);
+  });
+
+  it("keeps a failed start uncertain when its acquire could not prove a stop", async () => {
+    const runtime = createMockOpenCodeRuntime({ connectUnprovenTeardown: true });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        const error = yield* Effect.flip(
+          startFullAccess(adapter, asThreadId("thread-startup-unproven-acquire")),
+        );
+        // The session scope closes cleanly, but the failed acquire already owns an
+        // unproven teardown: that must never be reported as a safe rejection.
+        expect(error).toMatchObject({ _tag: "ProviderAdapterProcessError" });
+        expect((error as { reason?: string }).reason).toBeUndefined();
+      }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
+    );
   });
 
   it("propagates a defect thrown while retiring the previous session", async () => {
-    const runtime = createMockOpenCodeRuntime({ scopeCloseDefect: true });
+    const runtime = createMockOpenCodeRuntime({
+      scopeCloseError: new Error("scope close defect"),
+    });
     const threadId = asThreadId("thread-restart-defect");
 
     await Effect.runPromise(

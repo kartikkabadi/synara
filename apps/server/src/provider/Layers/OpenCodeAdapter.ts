@@ -438,6 +438,18 @@ function toProcessError(
   });
 }
 
+/** True when any reason says the server process tree could not be proven stopped. */
+function causeHasUnprovenTeardown(cause: Cause.Cause<unknown>): boolean {
+  return cause.reasons.some((reason) => {
+    const value = Cause.isFailReason(reason)
+      ? reason.error
+      : Cause.isDieReason(reason)
+        ? reason.defect
+        : undefined;
+    return OpenCodeRuntimeError.is(value) && value.operation === "stopOpenCodeServerProcess";
+  });
+}
+
 function asRuntimeItemId(value: string) {
   return RuntimeItemId.makeUnsafe(value);
 }
@@ -4323,32 +4335,22 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           const persistedHarnessPolicyDelivery = extractHarnessPolicyDelivery(input.resumeCursor);
           const existing = sessions.get(input.threadId);
           if (existing) {
-            // The previous session is being retired, not resumed: a cleanup that
-            // cannot prove its tree stopped must not wedge the new start behind an
-            // unprovable teardown. The pool entry is detached either way, so this
-            // attempt starts against a fresh server.
-            yield* stopOpenCodeContextTree(
-              existing,
-              settleAllOpenCodeBackgroundTasks(existing, { status: "stopped" }),
-            ).pipe(
-              // The server-teardown wrapper funnels every teardown exception into
-              // one operation, so tolerate exactly that failure and re-propagate
-              // every other cause instead of collapsing it into a log line.
-              Effect.catchCause((cause) => {
-                const failure = Cause.squash(cause);
-                if (
-                  OpenCodeRuntimeError.is(failure) &&
-                  failure.operation === "stopOpenCodeServerProcess"
-                ) {
-                  return Effect.logWarning(
-                    `${adapterConfig.displayName} could not prove the previous session stopped before restart`,
-                    { threadId: input.threadId, cause: failure.detail },
-                  );
-                }
-                return Effect.failCause(cause);
-              }),
+            // The previous session is being retired, not resumed. Never start a
+            // replacement server while the old tree may still run: an unproven
+            // teardown fails this start instead of being logged and abandoned.
+            const retireExit = yield* Effect.exit(
+              stopOpenCodeContextTree(
+                existing,
+                settleAllOpenCodeBackgroundTasks(existing, { status: "stopped" }),
+              ),
             );
             sessions.delete(input.threadId);
+            if (Exit.isFailure(retireExit)) {
+              if (Cause.hasInterrupts(retireExit.cause)) {
+                return yield* Effect.failCause(retireExit.cause);
+              }
+              return yield* toAdapterProcessError(input.threadId, Cause.squash(retireExit.cause));
+            }
           }
 
           // OpenCode's MCP registry is process/directory scoped, not session
@@ -4527,13 +4529,27 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                     return yield* toAdapterRequestError(startError);
                   }
                   // Nothing has been submitted to the provider yet. Declare a safe
-                  // rejection only once this session's scope proves its server tree
-                  // stopped; an unproven stop must stay an uncertain delivery.
+                  // rejection only once the server tree is proven stopped. The
+                  // failed acquire can own an unproven teardown even when this
+                  // session scope closes cleanly, so inspect its whole cause too.
                   const stopped = yield* Effect.exit(Scope.close(sessionScope, Exit.void));
+                  const teardownUnproven = causeHasUnprovenTeardown(startedExit.cause);
+                  if (Exit.isFailure(stopped) || teardownUnproven) {
+                    yield* Effect.logError(
+                      `${adapterConfig.displayName} could not prove the failed start's server tree stopped`,
+                      {
+                        threadId: input.threadId,
+                        cause: Cause.pretty(startedExit.cause),
+                        ...(Exit.isFailure(stopped)
+                          ? { sessionScopeCloseCause: Cause.pretty(stopped.cause) }
+                          : {}),
+                      },
+                    );
+                  }
                   return yield* toAdapterProcessError(
                     input.threadId,
                     startError,
-                    Exit.isSuccess(stopped) ? "startup-failed" : undefined,
+                    Exit.isSuccess(stopped) && !teardownUnproven ? "startup-failed" : undefined,
                   );
                 }
 
