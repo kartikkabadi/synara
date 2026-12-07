@@ -329,7 +329,11 @@ describe("Codex session startup failures", () => {
     });
     expect(spawnProcess).toHaveBeenCalledTimes(2);
 
-    teardownProcessTree.mockResolvedValue({ escalated: false, signalErrors: [] });
+    teardownProcessTree.mockResolvedValue({
+      escalated: false,
+      signalErrors: [],
+      capturedBeforeRootExit: true,
+    });
     await manager.stopAll();
   });
 
