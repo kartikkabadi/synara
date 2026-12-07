@@ -1034,8 +1034,12 @@ function ComposerPromptEditorInner({
     keepAtEnd();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(keepAtEnd);
+    // Observe the scroll box for viewport changes and the block wrapping the inline
+    // line for reflows: an inline span gets no size deliveries of its own.
+    observer.observe(box);
     const line = box.querySelector("[data-prediction-line]");
-    if (line) observer.observe(line);
+    const block = line?.parentElement;
+    if (block) observer.observe(block);
     return () => observer.disconnect();
   }, [prediction]);
 
