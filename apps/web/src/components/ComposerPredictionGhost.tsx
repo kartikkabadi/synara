@@ -33,7 +33,10 @@ const STRONG_MARK_DIRECTION: Readonly<Record<string, "ltr" | "rtl">> = {
 function predictionTailStart(suggestion: string): number {
   const end = suggestion.trimEnd().length;
   const wordStart = Math.max(0, suggestion.slice(0, end).search(/\S+$/u));
-  const glyphs = [...graphemeSegmenter.segment(suggestion.slice(wordStart, end))];
+  const word = suggestion.slice(wordStart, end);
+  // A path stays one group with the chip; it splits only when wider than the editor.
+  if (/[/\\]/u.test(word)) return wordStart;
+  const glyphs = [...graphemeSegmenter.segment(word)];
   const last = glyphs[glyphs.length - 1];
   if (!last) return wordStart;
   const unspaced = UNSPACED_SCRIPT.test(last.segment);

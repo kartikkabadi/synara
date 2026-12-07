@@ -495,6 +495,17 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expectChipAttachedToText("ltr");
     });
 
+    it("keeps a mixed-script path with the chip on a fresh row", async () => {
+      const mixed = "Please update the file src/変更.ts";
+      await mountPredictionEditor({ singleLine, prediction: mixed }, { width: 220 });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
+      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
+      // The path stays one group instead of splitting before .ts.
+      expect(textRect(line, "src/変更.ts").height).toBeLessThan(lineHeightOf(overlay()!) * 1.5);
+      expectChipAttachedToText("ltr");
+    });
+
     it("shows more than three rows without shortening the suggestion", async () => {
       const longSuggestion =
         "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please";
