@@ -519,16 +519,15 @@ function retainUnprovenDescendants(
 
 /**
  * Accepts a post-exit teardown only when the evidence covers the server's
- * lifetime. A POSIX process group is lifetime-scoped; on Windows a complete
- * late scan of a non-reused root is the equivalent lifetime evidence.
+ * lifetime. A POSIX process group is lifetime-scoped; Windows has no
+ * enumerable equivalent (a Job object is required), so it stays blocked.
  */
 function acceptsPostExitProof(
   result: SupervisedProcessTeardownResult,
   groupOwned: boolean,
 ): boolean {
   if (result.capturedBeforeRootExit !== false) return true;
-  if (groupOwned) return result.ownershipGroupUsed === true;
-  return result.lateOwnershipVerified === true;
+  return groupOwned && result.ownershipGroupUsed === true;
 }
 
 /** The child owns its POSIX process group; Windows has no enumerable group. */
@@ -1164,6 +1163,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       >
     >();
     const teardownProcessTree = options?.teardownProcessTree ?? teardownProviderProcessTree;
+    // The identity a connect resolved at launch, kept for explicit retries:
+    // re-resolving after a symlink retarget could name a different state.
+    const launchStateIdentities = new WeakMap<object, string>();
 
     // One gate per provider state identity serializes launches with teardowns of
     // the same state. Keys are data roots, not per-thread isolation keys, so the
@@ -1751,9 +1753,13 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             detail: `${cliSpec.displayName} server exited during the post-readiness process scan.`,
           });
         }
-        // Keep the readiness scan when it worked; a failed scan leaves the
-        // launch snapshot, and neither is lifetime proof by itself.
-        yield* Ref.update(ownershipSnapshotRef, (current) => readinessSnapshot ?? current);
+        // Keep the readiness scan only when it completed; an incomplete scan
+        // must not discard the launch snapshot. Neither is lifetime proof alone.
+        yield* Ref.update(ownershipSnapshotRef, (current) =>
+          readinessSnapshot !== null && readinessSnapshot.captureComplete !== false
+            ? readinessSnapshot
+            : current,
+        );
 
         return {
           url: readyOption.value,
@@ -2057,6 +2063,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
 
       return Effect.gen(function* () {
         const callerScope = yield* Scope.Scope;
+        // Record the launch-time identity before any await on the server: a
+        // later retry must not re-resolve a retargeted symlink to a new key.
+        launchStateIdentities.set(input, yield* pooledServerStateIdentity(input));
         const [, pooledServer] = yield* Effect.all(
           [
             ensureOpenCodeSdkLoaded,
@@ -2315,7 +2324,10 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
 
     const retryServerTeardown: NonNullable<OpenCodeRuntimeShape["retryServerTeardown"]> = (input) =>
       Effect.gen(function* () {
-        const stateIdentity = yield* pooledServerStateIdentity(input);
+        // Prefer the identity this input resolved to at launch: a retargeted
+        // symlink would otherwise produce a different key and skip the old tree.
+        const stateIdentity =
+          launchStateIdentities.get(input) ?? (yield* pooledServerStateIdentity(input));
         const gate = yield* stateIdentityGate(stateIdentity);
         yield* gate.mutex.withPermit(
           ensureProviderStateRetired(
