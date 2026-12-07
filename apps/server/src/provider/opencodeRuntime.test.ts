@@ -854,7 +854,7 @@ describe("OpenCodeRuntime local server pool", () => {
     });
     const observer = {
       capture: async () => null,
-      captureWithin: async () => null,
+      captureWithin: vi.fn(async () => null),
       waitUntilReady: vi.fn(() => preparation),
       retryDelayMs: () => 0,
       dispose: vi.fn(),
@@ -891,6 +891,8 @@ describe("OpenCodeRuntime local server pool", () => {
             finishPreparation(true);
             yield* Fiber.join(starting);
             expect(observer.waitUntilReady).toHaveBeenCalledTimes(1);
+            // The post-readiness capture reuses the prepared observer.
+            expect(observer.captureWithin).toHaveBeenCalledWith(3_000);
             expect(spawnedCommands).toHaveLength(1);
             expect(teardownProcessTree).toHaveBeenCalledTimes(1);
             expect(observer.dispose).toHaveBeenCalledTimes(1);

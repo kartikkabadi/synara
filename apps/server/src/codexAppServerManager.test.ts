@@ -6905,8 +6905,16 @@ describe("CodexAppServerManager process teardown", () => {
   });
 
   it("rechecks surviving workers by identity across teardown retries", async () => {
-    const teardownProcessTree = vi.fn(async () => ({ escalated: false, signalErrors: [] }));
     const survivor = { pid: 42_426, command: "worker", startedAt: "worker-start" };
+    const teardownProcessTree = vi.fn(async () => {
+      throw new ProviderProcessExitUnprovenError({
+        rootPid: 42425,
+        rootExited: true,
+        remainingDescendantPids: [survivor.pid],
+        remainingDescendants: [survivor],
+        captureComplete: true,
+      });
+    });
     let inspection: { verified: boolean; survivors: Array<typeof survivor> } = {
       verified: true,
       survivors: [survivor],
@@ -6934,24 +6942,24 @@ describe("CodexAppServerManager process teardown", () => {
       }
     ).sessions.set(threadId, context);
 
-    // A matching identity keeps the barrier.
+    // A matching identity keeps the barrier, but teardown is retried with it.
     await expect(manager.stopSession(threadId)).rejects.toThrow(
       "Failed to prove Codex app-server process-tree exit",
     );
-    expect(teardownProcessTree).not.toHaveBeenCalled();
+    expect(teardownProcessTree).toHaveBeenCalledTimes(1);
 
     // A failed inspection is not evidence of absence either.
     inspection = { verified: false, survivors: [] };
     await expect(manager.stopSession(threadId)).rejects.toThrow(
       "Failed to prove Codex app-server process-tree exit",
     );
-    expect(teardownProcessTree).not.toHaveBeenCalled();
+    expect(teardownProcessTree).toHaveBeenCalledTimes(2);
 
     // Only a verified inspection without matching workers clears it, and the
     // recorded root exit then completes the stop without another scan.
     inspection = { verified: true, survivors: [] };
     await manager.stopSession(threadId);
-    expect(teardownProcessTree).not.toHaveBeenCalled();
+    expect(teardownProcessTree).toHaveBeenCalledTimes(2);
   });
 });
 

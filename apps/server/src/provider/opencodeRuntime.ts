@@ -73,6 +73,8 @@ const DEFAULT_OPENCODE_SERVER_TIMEOUT_MS = 20_000;
 const DEFAULT_HOSTNAME = "127.0.0.1";
 // Bounds one Windows CIM check of retained identities on the pool retry path.
 const WINDOWS_CLEANUP_RECHECK_MS = 3_000;
+// The startup-prepared observer serves captures too; keep them on its probe budget.
+const WINDOWS_OPENCODE_TREE_CAPTURE_MS = 3_000;
 export const OPENCODE_LOCAL_SERVER_IDLE_TTL_MS = 5 * 60_000;
 const OPENCODE_STARTUP_OUTPUT_MAX_CHARS = 4_000;
 const REDACTED_STARTUP_SECRET = "[redacted]";
@@ -144,6 +146,8 @@ interface PooledOpenCodeServer {
   reusable: boolean;
   /** A failed scope close. Effect already closed the scope, so it is final. */
   cleanupFailure?: Exit.Exit<void>;
+  /** True once a close attempt finished, so acquires never race its teardown. */
+  cleanupSettled: boolean;
   idleCloseFiber: Fiber.Fiber<void, never> | null;
   exitWatchFiber: Fiber.Fiber<void, never> | null;
 }
@@ -1119,6 +1123,13 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           (prepared) => Effect.sync(() => prepared.dispose()),
         ).pipe(Effect.provideService(Scope.Scope, runtimeScope));
         const waitUntilReady = preparedTeardown.waitUntilReady;
+        const preparedCaptureWindowsChildren = preparedTeardown.captureWindowsChildren;
+        const captureWindowsChildren = preparedCaptureWindowsChildren
+          ? () => preparedCaptureWindowsChildren(WINDOWS_OPENCODE_TREE_CAPTURE_MS)
+          : undefined;
+        const captureOptions = captureWindowsChildren
+          ? { requireRoot: true, captureWindowsChildren }
+          : { requireRoot: true };
         let remainingStartupTimeoutMs = timeoutMs;
         if (waitUntilReady) {
           // Finish a real initial process-table query before there is a provider
@@ -1163,9 +1174,10 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                       // Refresh while the root may still be live: a worker
                       // started after startup is otherwise missing, and the
                       // union keeps older identities for inspection.
-                      const fresh = await captureServerProcessTree(Number(child.pid), {
-                        requireRoot: true,
-                      }).catch(() => undefined);
+                      const fresh = await captureServerProcessTree(
+                        Number(child.pid),
+                        captureOptions,
+                      ).catch(() => undefined);
                       const proofTree = mergeCapturedProcessTrees(retainedTree, fresh);
                       if (proofTree) {
                         retainedTree = proofTree;
@@ -1434,9 +1446,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           ),
         );
         retainedTree = yield* Effect.raceFirst(
-          Effect.tryPromise(() =>
-            captureServerProcessTree(Number(child.pid), { requireRoot: true }),
-          ).pipe(
+          Effect.tryPromise(() => captureServerProcessTree(Number(child.pid), captureOptions)).pipe(
             Effect.map((tree) => (tree.captureComplete === false ? undefined : tree)),
             Effect.orElseSucceed(() => undefined),
           ),
@@ -1496,6 +1506,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       // records the owned root's exit even when an explicit close, not the
       // watcher, observes it. A later acquire then has root-exit evidence.
       const closeExit = yield* Effect.exit(Scope.close(pooledServer.scope, Exit.void));
+      pooledServer.cleanupSettled = true;
       if (exitWatchFiber !== null) {
         yield* Fiber.interrupt(exitWatchFiber).pipe(Effect.ignore);
       }
@@ -1555,6 +1566,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               }
               pooledServer.exitWatchFiber = null;
               const closeExit = yield* Effect.exit(Scope.close(pooledServer.scope, Exit.void));
+              pooledServer.cleanupSettled = true;
               if (Exit.isFailure(closeExit)) {
                 // Keep the entry: the scope is closed, so no later close can
                 // re-prove the tree, and a replacement must stay blocked.
@@ -1613,6 +1625,14 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             return existing;
           }
           if (existing) {
+            if (!existing.cleanupSettled) {
+              // Never replace while the exit cleanup is still pending: its
+              // teardown owns the only evidence about workers started later.
+              return yield* new OpenCodeRuntimeError({
+                operation: "startOpenCodeServerProcess",
+                detail: `The previous ${(input.cliSpec ?? OPENCODE_CLI_SPEC).displayName} server at ${existing.server.url} exited and its process-tree cleanup is still running; retry after it settles.`,
+              });
+            }
             // Its root exited and scope cleanup did not prove the tree retired.
             // The scope cannot run finalizers twice, but the retained
             // identities can still be checked: recover only on positive proof.
@@ -1689,6 +1709,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 closeOnRelease: pooledInput.poolIsolationKey !== undefined,
                 refCount: 1,
                 reusable: true,
+                cleanupSettled: false,
                 idleCloseFiber: null,
                 exitWatchFiber: null,
               };

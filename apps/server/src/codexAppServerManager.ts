@@ -117,7 +117,11 @@ import {
   teardownChildProcessTree,
   teardownProviderProcessTree,
 } from "./provider/supervisedProcessTeardown.ts";
-import { inspectProcessTree } from "./platform/processTreeController.ts";
+import {
+  inspectProcessTree,
+  type CapturedProcess,
+  type CapturedProcessTree,
+} from "./platform/processTreeController.ts";
 import { ensureIsolatedScratchWorkspace, resolveScratchWorkspaceCwd } from "./scratchWorkspaces.ts";
 import { createLogger } from "./logger";
 import {
@@ -280,6 +284,8 @@ interface CodexSessionContext {
   teardownError?: Error;
   teardownFailed?: boolean;
   teardownCapturedBeforeExit?: boolean;
+  /** Identities from a failed teardown, kept for the next cleanup attempt. */
+  retainedTeardownTree?: CapturedProcessTree;
   codexOptions?: CodexDiscoveryOptions;
   authTracking?: PreparedCodexAuthTracking;
   authFingerprint?: string;
@@ -941,6 +947,16 @@ function spawnCodexAppServer(input: {
       stdio: ["pipe", "pipe", "pipe"],
     },
   );
+}
+
+function mergeTeardownIdentities(
+  retained: CapturedProcessTree | undefined,
+  additions: ReadonlyArray<CapturedProcess>,
+): CapturedProcessTree {
+  const byPid = new Map<number, CapturedProcess>();
+  for (const descendant of retained?.descendants ?? []) byPid.set(descendant.pid, descendant);
+  for (const descendant of additions) byPid.set(descendant.pid, descendant);
+  return { descendants: [...byPid.values()], captureComplete: true };
 }
 
 function findTeardownUnprovenError(error: unknown): ProviderProcessExitUnprovenError | undefined {
@@ -3205,8 +3221,14 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
 
   private async teardownContextProcess(context: CodexSessionContext): Promise<void> {
     try {
-      const result = await teardownChildProcessTree(context.child, this.teardownProcessTree);
+      const retained = context.retainedTeardownTree;
+      const teardownProcessTree = retained
+        ? (input: Parameters<typeof teardownProviderProcessTree>[0]) =>
+            this.teardownProcessTree(input, { captureProcessTree: async () => retained })
+        : this.teardownProcessTree;
+      const result = await teardownChildProcessTree(context.child, teardownProcessTree);
       context.teardownCapturedBeforeExit = result.capturedBeforeRootExit === true;
+      delete context.retainedTeardownTree;
     } catch (cause) {
       const detail = cause instanceof Error ? cause.message : String(cause);
       throw new Error(
@@ -3346,21 +3368,33 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     return context !== undefined && context.gatewayCredentialRetired === true;
   }
 
-  private async recheckTeardownSurvivors(
-    teardownError: Error,
-  ): Promise<"none" | "blocked" | "gone"> {
-    const unproven = findTeardownUnprovenError(teardownError);
-    const survivorPids = unproven?.remainingDescendantPids;
-    if (survivorPids === null || survivorPids === undefined || survivorPids.length === 0) {
-      return "none";
+  /**
+   * Completes a recorded post-exit teardown only when the root exit is known
+   * and the recorded worker identities are verified gone. Keeps those
+   * identities on the context for the next attempt otherwise.
+   */
+  private async settleRecordedTeardown(context: CodexSessionContext): Promise<boolean> {
+    const error = context.teardownError;
+    if (error === undefined) return false;
+    const unproven = findTeardownUnprovenError(error);
+    if (unproven === undefined) return false;
+    if (unproven.remainingDescendants !== undefined && unproven.remainingDescendants.length > 0) {
+      context.retainedTeardownTree = mergeTeardownIdentities(
+        context.retainedTeardownTree,
+        unproven.remainingDescendants,
+      );
     }
-    const survivors = unproven?.remainingDescendants;
-    if (survivors === undefined || survivors.length === 0) return "blocked";
-    const inspection = await this.inspectProcessTree({
-      descendants: [...survivors],
-      captureComplete: true,
-    });
-    return inspection.verified && inspection.survivors.length === 0 ? "gone" : "blocked";
+    // Without the owned root's observed exit, a later scan cannot be proof.
+    if (!unproven.rootExited) return false;
+    const survivors = unproven.remainingDescendants ?? [];
+    const inspection =
+      survivors.length > 0
+        ? await this.inspectProcessTree({
+            descendants: [...survivors],
+            captureComplete: true,
+          })
+        : { verified: true, survivors: [] };
+    return inspection.verified && inspection.survivors.length === 0;
   }
 
   private async stopSessionContext(
@@ -3375,16 +3409,10 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       return;
     }
     if (context.teardownError) {
-      // A retry starts after the root has exited, so a fresh scan cannot see
-      // the workers the last attempt listed. Recheck those exact identities:
-      // keep the barrier unless a verified inspection finds none, and finish
-      // the stop from that proof instead of rescanning the exited root.
-      const survivorState = await this.recheckTeardownSurvivors(context.teardownError);
-      if (survivorState === "blocked") {
-        context.teardownFailed = true;
-        throw context.teardownError;
-      }
-      if (survivorState === "gone") {
+      // A retry after root exit cannot rescan the vanished tree. Keep the
+      // recorded identities; complete only when the root exit is known and
+      // those exact workers are verified gone.
+      if (await this.settleRecordedTeardown(context)) {
         if (this.sessions.get(threadId) === context) {
           this.sessions.delete(threadId);
         }
@@ -4371,9 +4399,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     if (context.teardownError) {
       // Keep the first survivor evidence across retries: a new scan of the
       // exited root cannot prove anything about workers already listed.
-      const survivorState = await this.recheckTeardownSurvivors(context.teardownError);
-      if (survivorState === "blocked") throw context.teardownError;
-      if (survivorState === "gone") {
+      if (await this.settleRecordedTeardown(context)) {
         if (this.discoverySessions.get(discoveryKey) === context) {
           this.discoverySessions.delete(discoveryKey);
         }
@@ -4417,7 +4443,9 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
           if (this.discoverySessions.get(discoveryKey) === context) {
             this.discoverySessions.delete(discoveryKey);
           }
-          return;
+          // Retire the entry for later discovery, but the stop that hit the
+          // unproven cleanup must still fail: stopAll aggregates this.
+          throw error;
         }
         throw error;
       },

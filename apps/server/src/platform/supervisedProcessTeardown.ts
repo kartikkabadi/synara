@@ -14,6 +14,7 @@ import {
   type CapturedProcess,
   type CapturedProcessTree,
   type CapturedProcessTreeInspection,
+  type ProcessChildrenMap,
   type ProcessTreeKiller,
   type TerminalKillSignal,
 } from "./processTreeController.ts";
@@ -110,6 +111,8 @@ export function prepareProviderProcessTeardown(
 ): {
   readonly teardownProcessTree: typeof teardownProviderProcessTree;
   readonly waitUntilReady?: () => Promise<boolean>;
+  /** Borrowed observer capture for a pre-close snapshot; disposed with this preparation. */
+  readonly captureWindowsChildren?: (timeoutMs: number) => Promise<ProcessChildrenMap | null>;
   readonly dispose: () => void;
 } {
   // Injected teardown stays isolated unless its caller also supplies an
@@ -127,9 +130,13 @@ export function prepareProviderProcessTeardown(
       : undefined;
   const teardown = options.teardownProcessTree ?? teardownProviderProcessTree;
   const waitUntilReady = windowsObserver?.waitUntilReady?.bind(windowsObserver);
+  const captureWindowsChildren = windowsObserver
+    ? (timeoutMs: number) => windowsObserver.captureWithin(timeoutMs)
+    : undefined;
   let disposed = false;
   return {
     ...(waitUntilReady ? { waitUntilReady } : {}),
+    ...(captureWindowsChildren ? { captureWindowsChildren } : {}),
     teardownProcessTree: windowsObserver
       ? (input, dependencies) =>
           teardown(input, { ...dependencies, windowsProcessSnapshotObserver: windowsObserver })

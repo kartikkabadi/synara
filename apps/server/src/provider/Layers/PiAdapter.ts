@@ -439,6 +439,8 @@ interface PiSessionContext {
   readonly lifecycleGeneration?: string;
   runtime: PiAgentRuntime;
   readonly processSupervisor: PiBashProcessSupervisor;
+  /** Set when subprocess cleanup could not be proven; the stop reports an error exit. */
+  processCleanupError?: unknown;
   modelRegistry: PiModelRegistry;
   session: ProviderSession;
   turns: PiStoredTurn[];
@@ -2956,8 +2958,25 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             "Failed to dispose the Pi runtime and prove its subprocess trees exited.",
           );
         }
-        if (processFailure !== undefined) throw processFailure;
-        if (runtimeFailure !== undefined) throw runtimeFailure;
+        if (runtimeFailure !== undefined) {
+          if (processFailure !== undefined) {
+            context.processCleanupError = processFailure;
+          }
+          throw runtimeFailure;
+        }
+        if (processFailure !== undefined) {
+          // The shell was retired but its workers could not be proven gone.
+          // Keep that outcome so the stop reports an error exit, while the
+          // context can still be disposed and the thread can recover.
+          context.processCleanupError = processFailure;
+          Effect.runSync(
+            Effect.logWarning("pi.subprocess.teardown_unproven", {
+              threadId: context.session.threadId,
+              detail:
+                processFailure instanceof Error ? processFailure.message : String(processFailure),
+            }),
+          );
+        }
       } finally {
         context.gatewaySessionLease?.release();
         delete context.gatewaySessionLease;
@@ -3942,7 +3961,13 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           offerRuntimeEvent({
             ...makeEventBase(context),
             type: "session.exited",
-            payload: { reason: "stopped", exitKind: "graceful" },
+            payload:
+              context.processCleanupError !== undefined
+                ? {
+                    reason: "stopped with unproven subprocess cleanup",
+                    exitKind: "error",
+                  }
+                : { reason: "stopped", exitKind: "graceful" },
           } satisfies ProviderRuntimeEvent);
         }),
       );

@@ -2840,7 +2840,28 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
                 detail: toMessage(cause, "Failed to prove Claude process-tree exit."),
                 cause,
               }),
-          });
+          }).pipe(
+            // Every caller keeps survivor identities from a failed teardown,
+            // so recovery cannot discard the owner and start another CLI
+            // while those workers may still run.
+            Effect.tapError((error) =>
+              Effect.sync(() => {
+                const survivors = remainingDescendantsFromError(error);
+                if (survivors !== undefined && survivors.length > 0) {
+                  owner.retainedTree = {
+                    descendants: [
+                      ...new Map(
+                        [...(owner.retainedTree?.descendants ?? []), ...survivors].map(
+                          (descendant) => [descendant.pid, descendant],
+                        ),
+                      ).values(),
+                    ],
+                    captureComplete: true,
+                  };
+                }
+              }),
+            ),
+          );
           yield* Effect.sync(() => {
             if (owner.process === process) {
               delete owner.process;
@@ -2858,24 +2879,9 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
       observer?: TeardownProcessChildrenSnapshotObserver,
     ) {
       yield* teardownClaudeProcess(threadId, owner, observer).pipe(
-        Effect.tapError((error) =>
+        Effect.tapError(() =>
           Effect.sync(() => {
-            if (owner.process) {
-              // Keep survivor identities from the failed cleanup so recovery
-              // cannot discard the owner and start another CLI while they run.
-              const survivors = remainingDescendantsFromError(error);
-              if (
-                survivors !== undefined &&
-                survivors.length > 0 &&
-                owner.retainedTree === undefined
-              ) {
-                owner.retainedTree = {
-                  descendants: [...survivors],
-                  captureComplete: true,
-                };
-              }
-              failedStartupProcessOwners.set(threadId, owner);
-            }
+            if (owner.process) failedStartupProcessOwners.set(threadId, owner);
           }),
         ),
       );

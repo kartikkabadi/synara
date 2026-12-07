@@ -6880,6 +6880,70 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect("retains worker identities from a failed Claude teardown", () => {
+    const query = new FakeClaudeQuery();
+    const survivor = { pid: 73_323, command: "worker", startedAt: "worker-start" };
+    const teardownTrees: unknown[] = [];
+    let teardownCalls = 0;
+    const ownedProcess = {
+      pid: 73_322,
+      exitCode: 0,
+      signalCode: null,
+    } as unknown as ClaudeOwnedProcess;
+    const layer = makeClaudeAdapterLive({
+      spawnClaudeCodeProcess: () => ownedProcess,
+      // The pre-close scan fails; only teardown can observe the workers.
+      captureProcessTree: async () => ({ descendants: [], captureComplete: false }),
+      teardownProcessTree: async (input, dependencies) => {
+        teardownCalls += 1;
+        teardownTrees.push(await dependencies?.captureProcessTree?.(input.rootPid));
+        if (teardownCalls === 1) {
+          throw new ProviderProcessExitUnprovenError({
+            rootPid: 73_322,
+            rootExited: true,
+            remainingDescendantPids: [survivor.pid],
+            remainingDescendants: [survivor],
+            captureComplete: true,
+          });
+        }
+        return { escalated: false, signalErrors: [] };
+      },
+      createQuery: (input) => {
+        input.options.spawnClaudeCodeProcess?.({
+          command: "claude",
+          args: [],
+          env: {},
+          signal: new AbortController().signal,
+        });
+        return query;
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const input = {
+        threadId: THREAD_ID,
+        provider: "claudeAgent" as const,
+        runtimeMode: "full-access" as const,
+      };
+      yield* adapter.startSession(input);
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(adapter.stopSession(THREAD_ID))));
+
+      // The identities from the failed teardown survive the retry.
+      yield* adapter.stopSession(THREAD_ID);
+      assert.deepEqual(teardownTrees, [
+        undefined,
+        { descendants: [survivor], captureComplete: true },
+      ]);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
   it.effect("retains an uninstalled Auto process through failed cleanup and explicit stop", () => {
     const query = new FakeClaudeQuery();
     (
