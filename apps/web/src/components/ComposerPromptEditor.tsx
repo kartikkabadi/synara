@@ -65,6 +65,7 @@ import { parseBareComposerLink } from "~/lib/linkChips";
 import { type TerminalContextDraft } from "~/lib/terminalContext";
 import { shouldCollapsePastedText } from "~/lib/composerPastedText";
 import { resolveShortcutCommand } from "~/keybindings";
+import { isTerminalFocused } from "~/lib/terminalFocus";
 import type { ProviderMentionReference, ResolvedKeybindingsConfig } from "@synara/contracts";
 import { useStore } from "~/store";
 import { createComposerThreadMentionSourcesSelector } from "~/storeSelectors";
@@ -1291,10 +1292,12 @@ function ComposerPromptEditorInner({
         className={cn("relative", prediction && "grid max-h-[200px] overflow-y-auto")}
         onScroll={(event) => {
           const box = event.currentTarget;
-          // The scroll event queued by our own scrollTop write reports an older height;
-          // ignoring it keeps a reader who never scrolled attached to the end.
-          if (Math.abs(box.scrollTop - lastAutoScrollTopRef.current) < 1) return;
-          predictionAtEndRef.current = box.scrollHeight - box.clientHeight - box.scrollTop <= 1;
+          const atEnd = box.scrollHeight - box.clientHeight - box.scrollTop <= 1;
+          // Returning to the bottom rearms follow. The scroll event queued by our own
+          // scrollTop write reports an older height, so it cannot detach an at-bottom
+          // reader.
+          if (!atEnd && Math.abs(box.scrollTop - lastAutoScrollTopRef.current) < 1) return;
+          predictionAtEndRef.current = atEnd;
         }}
         onKeyDown={(event) => {
           // Up Arrow recalls history and Tab accepts, so page keys scroll the preview:
@@ -1303,8 +1306,14 @@ function ComposerPromptEditorInner({
           if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
           const box = event.currentTarget;
           if (box.scrollHeight <= box.clientHeight) return;
-          // A configured binding for a bare page key owns the press.
-          if (resolveShortcutCommand(event.nativeEvent, keybindings ?? [])) return;
+          // A configured binding for a bare page key owns the press, judged in the
+          // composer's context so inactive terminal bindings do not match.
+          if (
+            resolveShortcutCommand(event.nativeEvent, keybindings ?? [], {
+              context: { composerFocus: true, terminalFocus: isTerminalFocused() },
+            })
+          )
+            return;
           const page = box.clientHeight * 0.9;
           if (event.key === "PageUp") box.scrollTop -= page;
           else if (event.key === "PageDown") box.scrollTop += page;
