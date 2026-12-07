@@ -47,6 +47,7 @@ import {
   makeEffectProcessCommand,
   spawnProviderProcess,
 } from "../platform/effectProcessRuntime.ts";
+import { captureProcessTree, type CapturedProcessTree } from "../platform/processTreeController.ts";
 
 import { NetService, type NetServiceShape } from "@synara/shared/Net";
 import { expandHomePath } from "@synara/shared/synaraHome";
@@ -127,6 +128,8 @@ interface PooledOpenCodeServer {
   refCount: number;
   idleCloseFiber: Fiber.Fiber<void, never> | null;
   exitWatchFiber: Fiber.Fiber<void, never> | null;
+  /** Set when the entry was closed; a detached entry still reports a failed proof to leases. */
+  closeExit?: Exit.Exit<void>;
 }
 
 const OPENCODE_RUNTIME_ERROR_TAG = "OpenCodeRuntimeError";
@@ -398,12 +401,13 @@ function openCodeProcessEnvDriver(cliSpec: OpenCodeCompatibleCliSpec): "opencode
 }
 
 /**
- * Identity of the provider state a server can mutate: the effective state root.
- * It is the data directory the CLI actually writes to - `OPENCODE_DATA_DIR` for
- * OpenCode, then `XDG_DATA_HOME`, then the home fallback - with the CLI's own
+ * Identity of the provider state a server can mutate: the state the CLI actually
+ * opens. The data root is `XDG_DATA_HOME` or the home fallback, with the CLI's
  * `dataDirectoryName` appended, so OpenCode and Kilo never share an identity.
- * cwd and the binary never participate. Metadata-only resolution, so no
- * directory is created.
+ * OpenCode keeps its state in `opencode.db` and `OPENCODE_DB` overrides that
+ * file, so the database path wins when set. `OPENCODE_DATA_DIR` is deliberately
+ * ignored: the CLI does not use it for its data path. cwd and the binary never
+ * participate. Metadata-only resolution, so no directory is created.
  */
 export function pooledServerStateIdentity(input: {
   readonly cliSpec?: OpenCodeCompatibleCliSpec;
@@ -421,33 +425,36 @@ export function pooledServerStateIdentity(input: {
     ...(input.isolationRootDir !== undefined ? { isolationRootDir: input.isolationRootDir } : {}),
     skipHomePreparation: true,
   });
-  // Same override semantics as the auth-path resolution: OPENCODE_DATA_DIR
-  // names OpenCode's data root directly and never applies to Kilo.
-  const dataOverride =
-    cliSpec.dataDirectoryName === "opencode" ? env.OPENCODE_DATA_DIR?.trim() : undefined;
-  if (dataOverride) return resolvePath(dataOverride);
   // The CLI falls back to ~/.local/share, so an explicit XDG_DATA_HOME equal to
   // that path must produce the same identity as no override at all.
   const home = (env.HOME ?? env.USERPROFILE ?? "").trim();
   const dataRoot = env.XDG_DATA_HOME?.trim() || (home ? resolvePath(home, ".local/share") : "");
-  return dataRoot ? resolvePath(dataRoot, cliSpec.dataDirectoryName) : cliSpec.dataDirectoryName;
+  const dataPath = dataRoot
+    ? resolvePath(dataRoot, cliSpec.dataDirectoryName)
+    : cliSpec.dataDirectoryName;
+  if (cliSpec.dataDirectoryName !== "opencode") return dataPath;
+  // OpenCode's mutable state is the database; OPENCODE_DB relocates it alone.
+  const databaseOverride = env.OPENCODE_DB?.trim();
+  return databaseOverride ? resolvePath(databaseOverride) : resolvePath(dataPath, "opencode.db");
 }
 
 /**
- * Retries the one proof a detached server still allows: a teardown while its
- * root is alive, where a complete capture still sees the real tree. Once the
- * root exited, descendants may have been reparented, so an empty capture is not
- * proof and the quarantine stays closed.
+ * Retries a detached server's teardown. Without retained ownership evidence the
+ * proof is only valid while the root is alive, where a complete capture still
+ * sees the real tree. With an ownership snapshot taken before exit, the teardown
+ * can verify the retained identities even after the root exited.
  */
 function retryProviderTeardownProof(
   child: ChildProcessSpawner.ChildProcessHandle,
   teardownProcessTree: typeof teardownProviderProcessTree,
+  ownershipSnapshot: CapturedProcessTree | null,
 ): Effect.Effect<boolean, OpenCodeRuntimeError> {
   return Effect.gen(function* () {
     const running = yield* child.isRunning.pipe(Effect.orElseSucceed(() => false));
-    if (!running) return false;
+    if (!running && ownershipSnapshot === null) return false;
     const result = yield* Effect.tryPromise({
-      try: () => teardownEffectProcessTree(child, teardownProcessTree),
+      try: () =>
+        teardownEffectProcessTree(child, teardownProcessTree, ownershipSnapshot ?? undefined),
       catch: (cause) =>
         new OpenCodeRuntimeError({
           operation: "stopOpenCodeServerProcess",
@@ -455,8 +462,8 @@ function retryProviderTeardownProof(
           cause,
         }),
     });
-    // A snapshot taken after the root exited can miss reparented descendants.
-    return result.capturedBeforeRootExit !== false;
+    // A late snapshot alone is not proof; retained pre-exit identities are.
+    return result.capturedBeforeRootExit !== false || result.ownershipSnapshotUsed === true;
   });
 }
 
@@ -1037,6 +1044,73 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
     >();
     const teardownProcessTree = options?.teardownProcessTree ?? teardownProviderProcessTree;
 
+    // One gate per provider state identity serializes launches with teardowns of
+    // the same state. Keys are data roots, not per-thread isolation keys, so the
+    // map stays small.
+    const stateIdentityGates = new Map<
+      string,
+      { readonly mutex: Semaphore.Semaphore; pendingTeardowns: number }
+    >();
+
+    const stateIdentityGate = Effect.fn("stateIdentityGate")(function* (stateIdentity: string) {
+      const existing = stateIdentityGates.get(stateIdentity);
+      if (existing !== undefined) return existing;
+      const created = { mutex: yield* Semaphore.make(1), pendingTeardowns: 0 };
+      stateIdentityGates.set(stateIdentity, created);
+      return created;
+    });
+
+    // Runs a server-scope teardown under the identity gate. A launch cannot check
+    // the quarantine while this teardown is queued or running, and the unretired
+    // mark is published before the gate is released.
+    const runGatedTeardown = (
+      stateIdentity: string,
+      teardown: Effect.Effect<void>,
+    ): Effect.Effect<Exit.Exit<void>> =>
+      Effect.gen(function* () {
+        const gate = yield* stateIdentityGate(stateIdentity);
+        gate.pendingTeardowns += 1;
+        return yield* gate.mutex
+          .withPermit(
+            Effect.gen(function* () {
+              const exit = yield* Effect.exit(teardown);
+              if (Exit.isFailure(exit)) unretiredServerIdentities.add(stateIdentity);
+              return exit;
+            }),
+          )
+          .pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                gate.pendingTeardowns -= 1;
+              }),
+            ),
+          );
+      });
+
+    // Holds the identity gate across the quarantine check and the launch itself,
+    // so a teardown of the same state cannot slip between them. Lock order is
+    // always pooled-server mutex first, then this gate.
+    const launchWithStateGate = <A, E, R>(
+      stateIdentity: string,
+      displayName: string,
+      launch: Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E | OpenCodeRuntimeError, R> =>
+      Effect.gen(function* () {
+        const gate = yield* stateIdentityGate(stateIdentity);
+        return yield* gate.mutex.withPermit(
+          Effect.gen(function* () {
+            if (gate.pendingTeardowns > 0) {
+              return yield* new OpenCodeRuntimeError({
+                operation: "stopOpenCodeServerProcess",
+                detail: `Refusing to start a replacement ${displayName} server: a teardown of the same provider state is still running.`,
+              });
+            }
+            yield* ensureProviderStateRetired(stateIdentity, displayName);
+            return yield* launch;
+          }),
+        );
+      });
+
     // A start may only proceed when every retained unproven teardown of this
     // provider state has been proven. It lives at the shared launch boundary so
     // direct starts (for example text generation) cannot bypass it.
@@ -1048,8 +1122,20 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       const proofs = pendingTeardownProofs.get(stateIdentity);
       if (proofs !== undefined) {
         for (const [pid, prove] of [...proofs]) {
-          const proved = yield* prove.pipe(Effect.catchCause(() => Effect.succeed(false)));
-          if (proved) proofs.delete(pid);
+          // Run each proof in a runtime-owned fiber: canceling the launch that
+          // waits for it must not discard a teardown that already succeeded.
+          const proving = yield* prove.pipe(
+            Effect.catchCause(() => Effect.succeed(false)),
+            Effect.tap((proved) =>
+              proved
+                ? Effect.sync(() => {
+                    pendingTeardownProofs.get(stateIdentity)?.delete(pid);
+                  })
+                : Effect.void,
+            ),
+            Effect.forkIn(pooledServerScope),
+          );
+          yield* Fiber.join(proving);
         }
       }
       if (proofs === undefined || proofs.size > 0) {
@@ -1127,7 +1213,8 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         const runtimeScope = yield* Scope.Scope;
         const cliSpec = input.cliSpec ?? OPENCODE_CLI_SPEC;
         const serverStateIdentity = pooledServerStateIdentity(input);
-        yield* ensureProviderStateRetired(serverStateIdentity, cliSpec.displayName);
+        // Pre-exit descendants retained for a teardown that may start after exit.
+        const ownershipSnapshotRef = yield* Ref.make<CapturedProcessTree | null>(null);
 
         const hostname = input.hostname ?? DEFAULT_HOSTNAME;
         const port =
@@ -1205,78 +1292,88 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             });
           }
         }
-        const child = yield* spawnProviderProcess(
-          {
-            // Own the returned native handle before cancellation can resume.
-            // Settings lookup and all provider readiness remain interruptible.
-            spawn: (command) =>
-              Effect.acquireRelease(spawner.spawn(command), (child) =>
-                Effect.tryPromise({
-                  try: async () => {
-                    try {
-                      return await teardownEffectProcessTree(
-                        child,
-                        preparedTeardown.teardownProcessTree,
-                      );
-                    } finally {
-                      preparedTeardown.dispose();
-                    }
-                  },
-                  catch: (cause) =>
-                    new OpenCodeRuntimeError({
-                      operation: "stopOpenCodeServerProcess",
-                      detail: `Failed to prove ${cliSpec.displayName} server process-tree exit: ${openCodeRuntimeErrorDetail(cause)}`,
-                      cause,
-                    }),
-                }).pipe(
-                  // A snapshot taken after the root exited cannot prove that its
-                  // reparented descendants are gone, even when the kill succeeded.
-                  Effect.flatMap((result) =>
-                    result.capturedBeforeRootExit === false
-                      ? Effect.fail(
-                          new OpenCodeRuntimeError({
-                            operation: "stopOpenCodeServerProcess",
-                            detail: `Failed to prove ${cliSpec.displayName} server process-tree exit: the process snapshot was taken after the root exited.`,
-                          }),
-                        )
-                      : Effect.void,
+        const child = yield* launchWithStateGate(
+          serverStateIdentity,
+          cliSpec.displayName,
+          spawnProviderProcess(
+            {
+              // Own the returned native handle before cancellation can resume.
+              // Settings lookup and all provider readiness remain interruptible.
+              spawn: (command) =>
+                Effect.acquireRelease(spawner.spawn(command), (child) =>
+                  Effect.gen(function* () {
+                    const ownershipSnapshot = yield* Ref.get(ownershipSnapshotRef);
+                    return yield* Effect.tryPromise({
+                      try: async () => {
+                        try {
+                          return await teardownEffectProcessTree(
+                            child,
+                            preparedTeardown.teardownProcessTree,
+                            ownershipSnapshot ?? undefined,
+                          );
+                        } finally {
+                          preparedTeardown.dispose();
+                        }
+                      },
+                      catch: (cause) =>
+                        new OpenCodeRuntimeError({
+                          operation: "stopOpenCodeServerProcess",
+                          detail: `Failed to prove ${cliSpec.displayName} server process-tree exit: ${openCodeRuntimeErrorDetail(cause)}`,
+                          cause,
+                        }),
+                    });
+                  }).pipe(
+                    // A snapshot taken after the root exited cannot prove that its
+                    // reparented descendants are gone, even when the kill succeeded.
+                    Effect.flatMap((result) =>
+                      result.capturedBeforeRootExit === false &&
+                      result.ownershipSnapshotUsed !== true
+                        ? Effect.fail(
+                            new OpenCodeRuntimeError({
+                              operation: "stopOpenCodeServerProcess",
+                              detail: `Failed to prove ${cliSpec.displayName} server process-tree exit: the process snapshot was taken after the root exited.`,
+                            }),
+                          )
+                        : Effect.void,
+                    ),
+                    // Keep the child handle and a proof that can still be retried
+                    // while the root is alive; the identity stays blocked until then.
+                    Effect.onError(() =>
+                      Effect.gen(function* () {
+                        const ownershipSnapshot = yield* Ref.get(ownershipSnapshotRef);
+                        unretiredServerIdentities.add(serverStateIdentity);
+                        const proofs = pendingTeardownProofs.get(serverStateIdentity) ?? new Map();
+                        proofs.set(
+                          Number(child.pid),
+                          retryProviderTeardownProof(child, teardownProcessTree, ownershipSnapshot),
+                        );
+                        pendingTeardownProofs.set(serverStateIdentity, proofs);
+                      }),
+                    ),
+                    Effect.orDie,
                   ),
-                  // Keep the child handle and a proof that can still be retried
-                  // while the root is alive; the identity stays blocked until then.
-                  Effect.onError(() =>
-                    Effect.sync(() => {
-                      unretiredServerIdentities.add(serverStateIdentity);
-                      const proofs = pendingTeardownProofs.get(serverStateIdentity) ?? new Map();
-                      proofs.set(
-                        Number(child.pid),
-                        retryProviderTeardownProof(child, teardownProcessTree),
-                      );
-                      pendingTeardownProofs.set(serverStateIdentity, proofs);
-                    }),
-                  ),
-                  Effect.orDie,
                 ),
-              ),
-          },
-          expandHomePath(input.binaryPath),
-          args,
-          {
-            env: childEnv,
-            ...(input.cwd ? { cwd: expandHomePath(input.cwd) } : {}),
-            detached: false,
-            killSignal: "SIGKILL",
-            forceKillAfter: "1500 millis",
-          },
-        ).pipe(
-          Effect.provideService(Scope.Scope, runtimeScope),
-          Effect.mapError((cause) => {
-            const detail = openCodeRuntimeErrorDetail(cause);
-            return new OpenCodeRuntimeError({
-              operation: "startOpenCodeServerProcess",
-              detail: `Failed to spawn OpenCode server process: ${detail}${missingCliHint(cliSpec, detail)}`,
-              cause,
-            });
-          }),
+            },
+            expandHomePath(input.binaryPath),
+            args,
+            {
+              env: childEnv,
+              ...(input.cwd ? { cwd: expandHomePath(input.cwd) } : {}),
+              detached: false,
+              killSignal: "SIGKILL",
+              forceKillAfter: "1500 millis",
+            },
+          ).pipe(
+            Effect.provideService(Scope.Scope, runtimeScope),
+            Effect.mapError((cause) => {
+              const detail = openCodeRuntimeErrorDetail(cause);
+              return new OpenCodeRuntimeError({
+                operation: "startOpenCodeServerProcess",
+                detail: `Failed to spawn OpenCode server process: ${detail}${missingCliHint(cliSpec, detail)}`,
+                cause,
+              });
+            }),
+          ),
         );
 
         const stdoutRef = yield* Ref.make("");
@@ -1459,6 +1556,14 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           });
         }
 
+        // Retain the owned tree while the root is still alive: a teardown that
+        // starts after exit cannot see reparented descendants.
+        const ownershipSnapshot = yield* Effect.tryPromise({
+          try: () => captureProcessTree(Number(child.pid)),
+          catch: (cause) => cause,
+        }).pipe(Effect.catchCause(() => Effect.succeed(null)));
+        yield* Ref.set(ownershipSnapshotRef, ownershipSnapshot);
+
         return {
           url: readyOption.value,
           serverPassword,
@@ -1504,10 +1609,13 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       // stay registered, or the next acquire would reuse a half-closed scope.
       // The state identity stays unretired, so no replacement server may start
       // over provider state the old tree might still hold.
-      const closeExit = yield* Effect.exit(Scope.close(pooledServer.scope, Exit.void));
+      const closeExit = yield* runGatedTeardown(
+        pooledServer.stateIdentity,
+        Scope.close(pooledServer.scope, Exit.void),
+      );
+      pooledServer.closeExit = closeExit;
       yield* detachPooledServer(pooledServer);
       if (Exit.isFailure(closeExit)) {
-        unretiredServerIdentities.add(pooledServer.stateIdentity);
         yield* Effect.logError("OpenCode server pool entry closed without process-exit proof", {
           poolKey: pooledServer.key,
           cause: Cause.pretty(closeExit.cause),
@@ -1623,9 +1731,11 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 // prove the process tree stopped must never look like a proven one:
                 // keep its cause, block this provider state, and let the caller
                 // classify the attempt as uncertain.
-                const closeExit = yield* Effect.exit(Scope.close(serverScope, Exit.void));
+                const closeExit = yield* runGatedTeardown(
+                  stateIdentity,
+                  Scope.close(serverScope, Exit.void),
+                );
                 if (Exit.isFailure(closeExit)) {
-                  unretiredServerIdentities.add(stateIdentity);
                   return yield* Effect.failCause(Cause.combine(startedExit.cause, closeExit.cause));
                 }
                 return yield* Effect.failCause(startedExit.cause);
@@ -1653,6 +1763,13 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       pooledServerMutex.withPermit(
         Effect.gen(function* () {
           if (pooledServers.get(pooledServer.key) !== pooledServer) {
+            // The exit watcher may have retired this entry while a lease was
+            // still held. Never lose its failed exit proof: the lease release
+            // must report the same unproven teardown.
+            const closeExit = pooledServer.closeExit;
+            if (closeExit !== undefined && Exit.isFailure(closeExit)) {
+              return yield* Effect.failCause(closeExit.cause);
+            }
             return;
           }
           pooledServer.refCount = Math.max(0, pooledServer.refCount - 1);

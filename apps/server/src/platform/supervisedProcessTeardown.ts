@@ -34,6 +34,12 @@ export interface SupervisedProcessTeardownInput {
   readonly rootPid: number;
   /** Must resolve only after the owned root process has emitted its terminal exit. */
   readonly rootExited: Promise<unknown>;
+  /**
+   * Descendants observed while the root was still owned. A teardown that starts
+   * after root exit cannot see reparented children, so these retained identities
+   * extend the proof window instead of accepting an empty late snapshot.
+   */
+  readonly ownershipSnapshot?: CapturedProcessTree | undefined;
   readonly termGraceMs?: number;
   readonly forceExitMs?: number;
   readonly pollMs?: number;
@@ -58,6 +64,8 @@ export interface SupervisedProcessTeardownResult {
   readonly signalErrors: ReadonlyArray<Error>;
   /** Only true when the initial descendant snapshot completed before root exit. */
   readonly capturedBeforeRootExit?: boolean;
+  /** True when retained pre-exit descendants were merged into a late snapshot. */
+  readonly ownershipSnapshotUsed?: boolean;
 }
 
 export interface SupervisedProcessTeardownDependencies {
@@ -189,10 +197,12 @@ export async function teardownChildProcessTree(
 export function teardownEffectProcessTree(
   process: EffectProcessExitHandle,
   teardownProcessTree: typeof teardownProviderProcessTree = teardownProviderProcessTree,
+  ownershipSnapshot?: CapturedProcessTree,
 ): Promise<SupervisedProcessTeardownResult> {
   return teardownProcessTree({
     rootPid: Number(process.pid),
     rootExited: Effect.runPromise(Effect.exit(process.exitCode)),
+    ...(ownershipSnapshot !== undefined ? { ownershipSnapshot } : {}),
   });
 }
 
@@ -279,6 +289,29 @@ export async function forceTeardownEffectProcessTree(
 }
 
 /**
+ * Adds descendants observed before the root exited to a late capture. A
+ * different start identity for the same pid is PID reuse, so the live entry
+ * wins. An incomplete ownership snapshot keeps the merged tree incomplete:
+ * the teardown must not claim a proof it does not have.
+ */
+function mergeOwnershipSnapshot(
+  live: CapturedProcessTree,
+  ownership: CapturedProcessTree,
+): CapturedProcessTree {
+  const descendants = new Map(live.descendants.map((process) => [process.pid, process]));
+  for (const process of ownership.descendants) {
+    const existing = descendants.get(process.pid);
+    if (existing === undefined || existing.startedAt === process.startedAt) {
+      descendants.set(process.pid, process);
+    }
+  }
+  return {
+    descendants: [...descendants.values()],
+    captureComplete: live.captureComplete !== false && ownership.captureComplete !== false,
+  };
+}
+
+/**
  * Owns the complete process-tree stop sequence. Success means the exact root
  * emitted exit and every identity-matched descendant captured before TERM is gone.
  */
@@ -352,7 +385,7 @@ export async function teardownProviderProcessTree(
   );
 
   try {
-    const tree = await captureTree(input.rootPid);
+    let tree = await captureTree(input.rootPid);
     // PPID traversal after root exit can miss reparented descendants. Cleanup
     // can still retire the observed tree, but callers must not treat that as
     // proof that an interrupted provider command had no surviving side effects.
@@ -372,6 +405,11 @@ export async function teardownProviderProcessTree(
         })
       ).catch(() => false));
     const capturedBeforeRootExit = rootRunningAfterCapture && !rootExited;
+    let ownershipSnapshotUsed = false;
+    if (!capturedBeforeRootExit && input.ownershipSnapshot !== undefined) {
+      tree = mergeOwnershipSnapshot(tree, input.ownershipSnapshot);
+      ownershipSnapshotUsed = true;
+    }
     const signalErrors: Error[] = [];
 
     const signal = (
@@ -445,7 +483,14 @@ export async function teardownProviderProcessTree(
     const graceful = await waitForExitProof(
       positiveDuration(input.termGraceMs, DEFAULT_TERM_GRACE_MS),
     );
-    if (graceful.proven) return { escalated: false, signalErrors, capturedBeforeRootExit };
+    if (graceful.proven) {
+      return {
+        escalated: false,
+        signalErrors,
+        capturedBeforeRootExit,
+        ...(ownershipSnapshotUsed ? { ownershipSnapshotUsed: true } : {}),
+      };
+    }
 
     let forceTree = tree;
     let forceDescendantsVerified = false;
@@ -477,7 +522,14 @@ export async function teardownProviderProcessTree(
     const forced = await waitForExitProof(
       positiveDuration(input.forceExitMs, DEFAULT_FORCE_EXIT_MS),
     );
-    if (forced.proven) return { escalated: true, signalErrors, capturedBeforeRootExit };
+    if (forced.proven) {
+      return {
+        escalated: true,
+        signalErrors,
+        capturedBeforeRootExit,
+        ...(ownershipSnapshotUsed ? { ownershipSnapshotUsed: true } : {}),
+      };
+    }
 
     throw new ProviderProcessExitUnprovenError({
       rootPid: input.rootPid,

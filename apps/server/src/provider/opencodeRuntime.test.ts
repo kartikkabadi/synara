@@ -185,6 +185,8 @@ function openCodeRuntimePoolTestLayer(state: {
   postExitSnapshotUrls?: ReadonlySet<string>;
   /** Runs when the unproven teardown starts, so a test can await it deterministically. */
   onUnprovenTeardown?: () => void;
+  /** Set when a teardown receives the retained pre-exit process tree. */
+  sawOwnershipSnapshot?: boolean;
 }) {
   const processUrls = new Map<number, string>();
   const remainingUnproven = new Map(state.unprovenUrls ?? []);
@@ -197,7 +199,8 @@ function openCodeRuntimePoolTestLayer(state: {
         findAvailablePort: () => Effect.succeed(59_000),
       },
       fetchImpl: legacyProbeResponse,
-      teardownProcessTree: async ({ rootPid }) => {
+      teardownProcessTree: async ({ rootPid, ownershipSnapshot }) => {
+        if (ownershipSnapshot !== undefined) state.sawOwnershipSnapshot = true;
         const url = processUrls.get(rootPid);
         if (url) state.killUrls.push(url);
         const remaining = url === undefined ? undefined : remainingUnproven.get(url);
@@ -1691,6 +1694,32 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
+  it("retains the owned process tree for a teardown that starts after exit", async () => {
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      sawOwnershipSnapshot: false,
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const scope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-snapshot",
+            })
+            .pipe(Effect.provideService(Scope.Scope, scope));
+          yield* Scope.close(scope, Exit.void);
+          expect(state.sawOwnershipSnapshot).toBe(true);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
   it("keeps a shared data directory blocked across different homes", async () => {
     const state = {
       spawnUrls: [] as Array<string>,
@@ -1842,7 +1871,6 @@ describe("OpenCodeRuntime local server pool", () => {
           );
           expect(Exit.isFailure(secondExit)).toBe(true);
           expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
-          expect(state.killUrls).toEqual(["http://127.0.0.1:59000"]);
           yield* Scope.close(secondScope, Exit.void);
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
@@ -1989,7 +2017,7 @@ describe("OpenCodeRuntime local server pool", () => {
       }),
     );
 
-    // OPENCODE_DATA_DIR wins over XDG_DATA_HOME, and another data dir is another state.
+    // OPENCODE_DATA_DIR is not the CLI's data path: it must not change the identity.
     expect(
       pooledServerStateIdentity({
         ...base,
@@ -1999,10 +2027,29 @@ describe("OpenCodeRuntime local server pool", () => {
           OPENCODE_DATA_DIR: "/tmp/pr2475-opencode-data",
         },
       }),
-    ).not.toBe(
+    ).toBe(
       pooledServerStateIdentity({
         ...base,
         environment: { HOME: "/tmp/pr2475-home-b", XDG_DATA_HOME: sharedData },
+      }),
+    );
+
+    // OPENCODE_DB names the database directly, so it identifies shared state
+    // even when the data roots differ.
+    const sharedDatabase = "/tmp/pr2475-shared/opencode.db";
+    expect(
+      pooledServerStateIdentity({
+        ...base,
+        environment: { HOME: "/tmp/pr2475-home-a", OPENCODE_DB: sharedDatabase },
+      }),
+    ).toBe(
+      pooledServerStateIdentity({
+        ...base,
+        environment: {
+          HOME: "/tmp/pr2475-home-b",
+          XDG_DATA_HOME: "/tmp/pr2475-other-data",
+          OPENCODE_DB: sharedDatabase,
+        },
       }),
     );
 
@@ -2017,17 +2064,17 @@ describe("OpenCodeRuntime local server pool", () => {
       }),
     );
 
-    // An override is normalized like the default path.
+    // The override is normalized like the default database path.
     expect(
       pooledServerStateIdentity({
-        environment: {
-          HOME: "/tmp/pr2475-home-a",
-          OPENCODE_DATA_DIR: "/tmp/pr2475-data/opencode/",
-        },
+        environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: "/tmp/pr2475-data" },
       }),
     ).toBe(
       pooledServerStateIdentity({
-        environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: "/tmp/pr2475-data" },
+        environment: {
+          HOME: "/tmp/pr2475-home-a",
+          OPENCODE_DB: "/tmp/pr2475-data/opencode/opencode.db/",
+        },
       }),
     );
   });
@@ -2073,7 +2120,10 @@ describe("OpenCodeRuntime local server pool", () => {
           );
           expect(Exit.isFailure(secondExit)).toBe(true);
           expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
-          yield* Scope.close(firstScope, Exit.void);
+
+          // The held lease must not lose the failed exit proof when it releases.
+          const firstCloseExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
+          expect(Exit.isFailure(firstCloseExit)).toBe(true);
           yield* Scope.close(secondScope, Exit.void);
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),

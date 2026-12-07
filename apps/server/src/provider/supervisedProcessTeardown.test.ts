@@ -203,6 +203,62 @@ describe("teardownProviderProcessTree", () => {
     expect(result.capturedBeforeRootExit).toBe(false);
   });
 
+  it("verifies retained pre-exit descendants when the snapshot is collected after root exit", async () => {
+    const retained: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
+    const live: CapturedProcessTree = { descendants: [], captureComplete: true };
+    let inspected: CapturedProcessTree | undefined;
+    const result = await teardownProviderProcessTree(
+      {
+        rootPid: 91,
+        rootExited: Promise.resolve(),
+        ownershipSnapshot: { descendants: [retained], captureComplete: true },
+      },
+      {
+        platform: "linux",
+        processTreeKiller: {
+          capture: () => live,
+          inspect: (tree) => {
+            inspected = tree;
+            return { verified: true, survivors: [] };
+          },
+          signal: () => undefined,
+        },
+        ...deterministicClock(),
+      },
+    );
+    // The late live snapshot is empty, but the retained identity is what gets verified.
+    expect(inspected?.descendants).toEqual([retained]);
+    expect(result).toEqual({
+      escalated: false,
+      signalErrors: [],
+      capturedBeforeRootExit: false,
+      ownershipSnapshotUsed: true,
+    });
+  });
+
+  it("does not certify a late snapshot when the ownership snapshot is incomplete", async () => {
+    const retained: CapturedProcess = { pid: 92, command: "worker" };
+    const live: CapturedProcessTree = { descendants: [], captureComplete: true };
+    await expect(
+      teardownProviderProcessTree(
+        {
+          rootPid: 91,
+          rootExited: Promise.resolve(),
+          ownershipSnapshot: { descendants: [retained], captureComplete: false },
+        },
+        {
+          platform: "linux",
+          processTreeKiller: {
+            capture: () => live,
+            inspect: () => ({ verified: true, survivors: [] }),
+            signal: () => undefined,
+          },
+          ...deterministicClock(),
+        },
+      ),
+    ).rejects.toBeInstanceOf(ProviderProcessExitUnprovenError);
+  });
+
   it("escalates ignored TERM and returns only after root and descendants prove exit", async () => {
     const tree: CapturedProcessTree = {
       descendants: [{ pid: 102, command: "provider-worker" }],
