@@ -8,6 +8,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 
 import { COMPOSER_PREDICTION_ACCEPT_KEY_LABEL } from "~/lib/composerPrediction";
+import { countStrongLetters } from "~/lib/markdownDirection";
 import { cn } from "~/lib/utils";
 import {
   COMPOSER_EDITOR_TYPOGRAPHY_CLASS_NAME,
@@ -32,6 +33,19 @@ function predictionTailStart(suggestion: string): number {
   return end - lastGlyph.length;
 }
 
+/**
+ * The suggestion's own direction: its first strong letter, as dir="auto" reads it. Computed
+ * here because the tail carries its own dir, which the outer automatic scan skips.
+ */
+function suggestionDirection(suggestion: string): "ltr" | "rtl" | null {
+  for (const character of suggestion) {
+    const counts = countStrongLetters(character);
+    if (counts.rtl > 0) return "rtl";
+    if (counts.ltr > 0) return "ltr";
+  }
+  return null;
+}
+
 export function ComposerPredictionGhost({
   suggestion,
   className,
@@ -49,6 +63,7 @@ export function ComposerPredictionGhost({
 
   const tailStart = predictionTailStart(suggestion);
   const tailEnd = suggestion.trimEnd().length;
+  const direction = suggestionDirection(suggestion);
   let glyphStart = tailEnd;
   for (const { index } of graphemeSegmenter.segment(suggestion.slice(tailStart, tailEnd))) {
     glyphStart = tailStart + index;
@@ -87,7 +102,7 @@ export function ComposerPredictionGhost({
   return (
     <div
       ref={boxRef}
-      dir="auto"
+      dir={direction ?? "auto"}
       className={cn(
         "pointer-events-none min-w-0 wrap-anywhere",
         COMPOSER_EDITOR_TYPOGRAPHY_CLASS_NAME,

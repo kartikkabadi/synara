@@ -1270,6 +1270,17 @@ function ComposerPromptEditorInner({
           const box = event.currentTarget;
           predictionAtEndRef.current = box.scrollHeight - box.clientHeight - box.scrollTop <= 1;
         }}
+        onKeyDown={(event) => {
+          // Up Arrow recalls history and Tab accepts, so page keys scroll the preview:
+          // keyboard readers can see the lines above the end without changing the draft.
+          const box = event.currentTarget;
+          if (box.scrollHeight <= box.clientHeight) return;
+          const page = box.clientHeight * 0.9;
+          if (event.key === "PageUp") box.scrollTop -= page;
+          else if (event.key === "PageDown") box.scrollTop += page;
+          else return;
+          event.preventDefault();
+        }}
       >
         <PlainTextPlugin
           contentEditable={

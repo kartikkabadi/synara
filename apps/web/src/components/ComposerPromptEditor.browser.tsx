@@ -2,6 +2,7 @@ import "../index.css";
 
 import { createRef, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 
 import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./ComposerPromptEditor";
@@ -408,6 +409,28 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expectChipAttachedToText("rtl");
     });
 
+    it("keeps a one-word right-to-left prediction at the right edge", async () => {
+      const rtlWord = "اختبار";
+      await mountPredictionEditor({ singleLine, prediction: rtlWord });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${rtlWord}Tab`);
+      // The tail's own dir must not hide the suggestion from the preview's direction.
+      expect(getComputedStyle(overlay()!).direction).toBe("rtl");
+      const box = overlay()!.getBoundingClientRect();
+      const word = textRect(overlay()!.querySelector("[data-prediction-line]")!, rtlWord);
+      expect(box.right - word.right).toBeLessThan(2);
+    });
+
+    it("keeps a leading number right of a right-to-left prediction", async () => {
+      const numbered = "123 اختبار";
+      await mountPredictionEditor({ singleLine, prediction: numbered });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${numbered}Tab`);
+      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
+      // In an RTL paragraph the first logical run sits rightmost.
+      expect(textRect(line, "123").left).toBeGreaterThan(textRect(line, "اختبار").left);
+    });
+
     it("keeps a Latin tail in reading order inside a right-to-left suggestion", async () => {
       const mixed = "أعد تشغيل integration tests";
       await mountPredictionEditor({ singleLine, prediction: mixed });
@@ -572,6 +595,31 @@ describe("ComposerPromptEditor prediction overlay", () => {
       box.style.width = "198px";
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
       expect(box.scrollTop).toBe(0);
+    });
+
+    it("scrolls a long prediction with PageUp without replacing the draft", async () => {
+      const longSuggestion =
+        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
+      const mounted = await mountPredictionEditor(
+        { singleLine, prediction: longSuggestion },
+        { width: 140 },
+      );
+      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
+      const box = field();
+      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
+      expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+
+      mounted.editor.focus();
+      await settleSelection();
+      await userEvent.keyboard("{PageUp}");
+
+      // The hidden opening lines are reachable, and the draft is still empty.
+      expect(distanceFromEnd()).toBeGreaterThan(box.clientHeight * 0.5);
+      expect(mounted.ref.current?.readSnapshot().value).toBe("");
+      expect(overlay()?.textContent).toBe(`${longSuggestion}Tab`);
+
+      await userEvent.keyboard("{PageDown}");
+      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
     });
 
     it("moves a hyphenated final word with the chip instead of leaving a prefix", async () => {
