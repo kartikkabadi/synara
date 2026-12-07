@@ -1882,17 +1882,20 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       readonly instanceId?: string;
       readonly homeDir?: string;
       readonly isolationRootDir?: string;
+      /** Receives the actual identity of the acquired (or attempted) server. */
+      readonly stateIdentitySink?: { current?: string };
     }) =>
       pooledServerMutex.withPermit(
         Effect.gen(function* () {
           // Collapse ordinary aliases, but let the OS resolve parent traversal: resolving `..`
           // lexically can cross a symlink differently or hide a missing directory. Keep the same
           // spelling in both the pool key and spawn options, without adding filesystem work here.
+          const { stateIdentitySink, ...launchInput } = input;
           const hasParentTraversal = input.cwd?.split(/[\\/]/).includes("..");
           // node:path never expands `~` the way a shell would — a literal tilde
           // ENOENTs at spawn and would pool under the wrong key.
           const pooledInput = {
-            ...input,
+            ...launchInput,
             binaryPath: expandHomePath(input.binaryPath),
             ...(input.cwd
               ? {
@@ -1903,13 +1906,17 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               : {}),
           };
           const key = pooledOpenCodeServerKey(pooledInput);
-          const stateIdentity = yield* pooledServerStateIdentity(pooledInput);
           const existing = pooledServers.get(key);
           if (existing) {
+            // Reuse is bound to the pooled server's real identity, not a path
+            // that may have been retargeted since it launched.
+            if (stateIdentitySink !== undefined) stateIdentitySink.current = existing.stateIdentity;
             yield* cancelPooledServerIdleClose(existing);
             existing.refCount += 1;
             return existing;
           }
+          const stateIdentity = yield* pooledServerStateIdentity(pooledInput);
+          if (stateIdentitySink !== undefined) stateIdentitySink.current = stateIdentity;
           // Start lazily on first real use, then keep warm only while recent sessions need it.
           return yield* Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
@@ -2063,9 +2070,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
 
       return Effect.gen(function* () {
         const callerScope = yield* Scope.Scope;
-        // Record the launch-time identity before any await on the server: a
-        // later retry must not re-resolve a retargeted symlink to a new key.
-        launchStateIdentities.set(input, yield* pooledServerStateIdentity(input));
+        // Bind the retry identity to the server actually acquired: the pool may
+        // reuse an older server even when a symlink now resolves elsewhere.
+        const stateIdentitySink: { current?: string } = {};
         const [, pooledServer] = yield* Effect.all(
           [
             ensureOpenCodeSdkLoaded,
@@ -2088,9 +2095,18 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               ...(input.isolationRootDir !== undefined
                 ? { isolationRootDir: input.isolationRootDir }
                 : {}),
+              stateIdentitySink,
             }),
           ],
           { concurrency: "unbounded" },
+        ).pipe(
+          Effect.onExit(() =>
+            Effect.sync(() => {
+              if (stateIdentitySink.current !== undefined) {
+                launchStateIdentities.set(input, stateIdentitySink.current);
+              }
+            }),
+          ),
         );
         yield* Scope.addFinalizer(callerScope, releasePooledServer(pooledServer));
         return {
