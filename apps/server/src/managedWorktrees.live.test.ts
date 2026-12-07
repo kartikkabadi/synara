@@ -87,8 +87,9 @@ describe.runIf(process.env.SYNARA_LIVE_GITHUB === "1")("native merged cleanup", 
       expect((await fs.stat(created.worktree.path)).isDirectory()).toBe(true);
       const snapshots = (await fs.readdir(snapshotsDir)).filter((name) => !name.includes(".tmp-"));
       expect(snapshots).toHaveLength(1);
+      const canonicalWorktreePath = await fs.realpath(created.worktree.path);
       expect(snapshots[0]).toContain(
-        createHash("sha256").update(proof.headSha!).digest("hex").slice(0, 16),
+        createHash("sha256").update(canonicalWorktreePath).digest("hex").slice(0, 12),
       );
       const manifest = JSON.parse(
         await fs.readFile(path.join(snapshotsDir, snapshots[0]!, "snapshot.json"), "utf8"),

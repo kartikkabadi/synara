@@ -105,12 +105,16 @@ function makeGit(input: {
   readonly dirtyPaths?: ReadonlySet<string>;
 }) {
   return {
-    execute: ({ cwd }: { cwd: string }) =>
-      Effect.succeed({
-        code: 0,
-        stdout: `worktree /repo/project\nHEAD abc\nbranch refs/heads/main\n\nworktree ${cwd}\nHEAD abc\ndetached\n`,
-        stderr: "",
-      }),
+    execute: ({ cwd, args }: { cwd: string; args: ReadonlyArray<string> }) =>
+      Effect.succeed(
+        args[0] === "ls-files"
+          ? { code: 0, stdout: "", stderr: "" }
+          : {
+              code: 0,
+              stdout: `worktree /repo/project\nHEAD abc\nbranch refs/heads/main\n\nworktree ${cwd}\nHEAD abc\ndetached\n`,
+              stderr: "",
+            },
+      ),
     withMutation: (_cwd: string, effect: Effect.Effect<unknown, unknown, unknown>) => effect,
     snapshotWorktree: ({ outputPath }: { outputPath: string }) =>
       Effect.sync(() => {
@@ -332,6 +336,7 @@ describe("managed worktrees", () => {
           associatedWorktreePath: worktreePath,
           archivedAt: new Date(Date.UTC(2026, 0, index + 1)).toISOString(),
           deletedAt: null,
+          busy: false,
         }) as unknown as OrchestrationThread,
     );
     const snapshotsDir = path.join(root, "snapshots");
@@ -374,6 +379,7 @@ describe("managed worktrees", () => {
           ),
           archivedAt: new Date(Date.UTC(2026, 0, index + 1)).toISOString(),
           deletedAt: null,
+          busy: false,
         }) as unknown as OrchestrationThread,
     );
 
@@ -405,6 +411,7 @@ describe("managed worktrees", () => {
             id: `thread-${index}`,
             archivedAt: new Date(Date.UTC(2026, 0, index + 1)).toISOString(),
             deletedAt: index === 0 ? new Date(Date.UTC(2026, 0, index + 2)).toISOString() : null,
+            busy: false,
             worktreePath,
             associatedWorktreePath: worktreePath,
           })),
@@ -438,6 +445,7 @@ describe("managed worktrees", () => {
         associatedWorktreePath: paths[0],
         archivedAt: null,
         deletedAt: null,
+        busy: false,
       },
       {
         id: "thread-deleted",
@@ -445,6 +453,7 @@ describe("managed worktrees", () => {
         associatedWorktreePath: paths[1],
         archivedAt: null,
         deletedAt: "2026-08-01T00:00:00.000Z",
+        busy: false,
       },
     ] as unknown as OrchestrationThread[];
 
@@ -566,6 +575,7 @@ describe("managed worktrees", () => {
         associatedWorktreePath: paths[0],
         archivedAt: null,
         deletedAt: null,
+        busy: false,
       },
       {
         id: "thread-deleted",
@@ -573,6 +583,7 @@ describe("managed worktrees", () => {
         associatedWorktreePath: paths[1],
         archivedAt: null,
         deletedAt: "2026-08-01T00:00:00.000Z",
+        busy: false,
       },
     ] as unknown as OrchestrationThread[];
 
@@ -606,6 +617,7 @@ describe("managed worktrees", () => {
         associatedWorktreePath: paths[0],
         archivedAt: null,
         deletedAt: "2026-08-01T00:00:00.000Z",
+        busy: false,
       },
     ] as unknown as OrchestrationThread[];
 
@@ -634,6 +646,7 @@ describe("managed worktrees", () => {
         associatedWorktreePath: paths[0],
         archivedAt: null,
         deletedAt: null,
+        busy: false,
       },
     ] as unknown as OrchestrationThread[];
 
