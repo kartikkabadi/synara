@@ -2,6 +2,8 @@
 // uploaded avatars are WebP; handing it one draws nothing at all. So the image routes
 // embed a PNG/JPEG avatar as a data URL and fall back to the initials otherwise.
 
+import { jpegDimensions, pngDimensions } from "@synara/shared/imageDimensions";
+
 const DRAWABLE_TYPES = new Set(["image/png", "image/jpeg"]);
 /** Well above a real avatar (the API caps uploads at 300KB); bounds a hostile response. */
 const MAX_AVATAR_BYTES = 2_000_000;
@@ -11,49 +13,6 @@ const AVATAR_TIMEOUT_MS = 5_000;
 
 export function isDrawableAvatarType(contentType: string | null): boolean {
   return DRAWABLE_TYPES.has((contentType ?? "").split(";")[0]!.trim().toLowerCase());
-}
-
-function pngDimensions(bytes: Buffer): { width: number; height: number } | null {
-  if (bytes.length < 24) return null;
-  if (bytes.readUInt32BE(0) !== 0x89504e47 || bytes.readUInt32BE(4) !== 0x0d0a1a0a) return null;
-  if (bytes.toString("ascii", 12, 16) !== "IHDR") return null;
-  return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
-}
-
-function jpegDimensions(bytes: Buffer): { width: number; height: number } | null {
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
-  let offset = 2;
-  while (offset + 4 <= bytes.length) {
-    if (bytes[offset] !== 0xff) return null;
-    let marker = bytes[offset + 1]!;
-    while (marker === 0xff) {
-      offset += 1;
-      marker = bytes[offset + 1]!;
-    }
-    offset += 2;
-    if (
-      marker === 0xd8 ||
-      marker === 0xd9 ||
-      marker === 0x01 ||
-      (marker >= 0xd0 && marker <= 0xd7)
-    ) {
-      continue;
-    }
-    if (offset + 2 > bytes.length) return null;
-    const length = bytes.readUInt16BE(offset);
-    if (length < 2 || offset + length > bytes.length) return null;
-    const isStartOfFrame =
-      (marker >= 0xc0 && marker <= 0xc3) ||
-      (marker >= 0xc5 && marker <= 0xc7) ||
-      (marker >= 0xc9 && marker <= 0xcb) ||
-      (marker >= 0xcd && marker <= 0xcf);
-    if (isStartOfFrame) {
-      if (length < 7) return null;
-      return { height: bytes.readUInt16BE(offset + 3), width: bytes.readUInt16BE(offset + 5) };
-    }
-    offset += length;
-  }
-  return null;
 }
 
 function hasSafeDimensions(dimensions: { width: number; height: number } | null): boolean {

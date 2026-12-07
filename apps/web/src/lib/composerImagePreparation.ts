@@ -1,3 +1,9 @@
+import {
+  jpegDimensions,
+  pngDimensions,
+  validDimensions,
+  type ImageDimensions,
+} from "@synara/shared/imageDimensions";
 import { MODEL_SCREEN_IMAGE_MAX_DIMENSION } from "@synara/shared/modelImageBudget";
 // FILE: composerImagePreparation.ts
 // Purpose: Normalize oversized composer images without decoding unbounded pixels on the UI thread.
@@ -29,11 +35,6 @@ const AUTOMATICALLY_OPTIMIZABLE_IMAGE_TYPES = new Set([
   "image/webp",
 ]);
 
-interface ImageDimensions {
-  readonly width: number;
-  readonly height: number;
-}
-
 interface DecodedComposerImage extends ImageDimensions {
   readonly source: CanvasImageSource;
   readonly release: () => void;
@@ -44,10 +45,6 @@ interface WorkerResponse {
   readonly blob?: Blob;
   readonly message?: string;
 }
-
-const JPEG_START_OF_FRAME_MARKERS = new Set([
-  0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
-]);
 
 export class ComposerImagePreparationError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -67,53 +64,9 @@ function optimizedName(name: string, mimeType: "image/jpeg" | "image/webp"): str
   return `${basename}${mimeType === "image/webp" ? ".webp" : ".jpg"}`;
 }
 
-function validDimensions(width: number, height: number): ImageDimensions | null {
-  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0) {
-    return null;
-  }
-  return { width, height };
-}
-
-function pngDimensions(bytes: Uint8Array, view: DataView): ImageDimensions | null {
-  if (
-    bytes.length < 24 ||
-    bytes[0] !== 0x89 ||
-    bytes[1] !== 0x50 ||
-    bytes[2] !== 0x4e ||
-    bytes[3] !== 0x47
-  ) {
-    return null;
-  }
-  return validDimensions(view.getUint32(16, false), view.getUint32(20, false));
-}
-
 function bmpDimensions(bytes: Uint8Array, view: DataView): ImageDimensions | null {
   if (bytes.length < 26 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) return null;
   return validDimensions(Math.abs(view.getInt32(18, true)), Math.abs(view.getInt32(22, true)));
-}
-
-function jpegDimensions(bytes: Uint8Array, view: DataView): ImageDimensions | null {
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
-  let offset = 2;
-  while (offset + 4 <= bytes.length) {
-    if (bytes[offset] !== 0xff) {
-      offset += 1;
-      continue;
-    }
-    while (offset < bytes.length && bytes[offset] === 0xff) offset += 1;
-    const marker = bytes[offset];
-    offset += 1;
-    if (marker === undefined || marker === 0xd9 || marker === 0xda) break;
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-    if (offset + 2 > bytes.length) break;
-    const segmentLength = view.getUint16(offset, false);
-    if (segmentLength < 2 || offset + segmentLength > bytes.length) break;
-    if (JPEG_START_OF_FRAME_MARKERS.has(marker) && segmentLength >= 7) {
-      return validDimensions(view.getUint16(offset + 5, false), view.getUint16(offset + 3, false));
-    }
-    offset += segmentLength;
-  }
-  return null;
 }
 
 function uint24LittleEndian(bytes: Uint8Array, offset: number): number {
@@ -154,11 +107,11 @@ async function readImageDimensions(file: File): Promise<ImageDimensions> {
   const mimeType = file.type.toLowerCase();
   const dimensions =
     mimeType === "image/png"
-      ? pngDimensions(bytes, view)
+      ? pngDimensions(bytes)
       : mimeType === "image/bmp"
         ? bmpDimensions(bytes, view)
         : mimeType === "image/jpeg" || mimeType === "image/jpg"
-          ? jpegDimensions(bytes, view)
+          ? jpegDimensions(bytes)
           : mimeType === "image/webp"
             ? webpDimensions(bytes, view)
             : null;
