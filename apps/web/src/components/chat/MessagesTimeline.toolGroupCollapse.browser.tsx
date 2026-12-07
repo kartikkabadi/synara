@@ -168,7 +168,10 @@ async function expectTailRunSettled(label = "Ran 2 commands"): Promise<HTMLButto
   return trigger;
 }
 
-const reasoning = (id: string): Extract<TimelineEntry, { kind: "work" }>["entry"] => ({
+const reasoning = (
+  id: string,
+  reasoningStatus?: "inProgress" | "completed",
+): Extract<TimelineEntry, { kind: "work" }>["entry"] => ({
   id,
   createdAt: "2026-03-17T19:12:28.000Z",
   activityKind: "task.progress",
@@ -176,6 +179,7 @@ const reasoning = (id: string): Extract<TimelineEntry, { kind: "work" }>["entry"
   detail: "Checking the provider boundary.",
   tone: "tool",
   toolCallId: id,
+  ...(reasoningStatus ? { reasoningStatus } : {}),
 });
 
 const message = (id: string, role: "user" | "assistant", text: string, at: string) => ({
@@ -211,19 +215,6 @@ describe("MessagesTimeline tool group collapse", () => {
   });
 
   it("keeps reasoning out of the tool summary while a command runs", async () => {
-    const reasoning = (
-      id: string,
-      reasoningStatus: "inProgress" | "completed",
-    ): Extract<TimelineEntry, { kind: "work" }>["entry"] => ({
-      id,
-      createdAt: "2026-03-17T19:12:28.000Z",
-      activityKind: "task.progress",
-      label: "Reasoning trace",
-      detail: "Checking the provider boundary.",
-      tone: "tool",
-      toolCallId: id,
-      reasoningStatus,
-    });
     const workEntries = deriveAgentActivityTimelineState([
       commandEntry("first", "bun run lint").entry,
       commandEntry("second", "bun run typecheck").entry,
