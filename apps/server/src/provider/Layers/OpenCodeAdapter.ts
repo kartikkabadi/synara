@@ -4622,28 +4622,35 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                   // The close runs the release finalizer, which may wait for the
                   // pool mutex. An interrupt there would leak the pool lease: the
                   // scope is already marked closed and would never run it again.
+                  // The close and the failure record share one uninterruptible
+                  // region: once the close returns, a pending interrupt must not
+                  // skip the record and leave Stop with nothing to retry.
                   const stopped = yield* Effect.uninterruptible(
-                    Effect.exit(Scope.close(sessionScope, Exit.void)),
+                    Effect.gen(function* () {
+                      const closeExit = yield* Effect.exit(Scope.close(sessionScope, Exit.void));
+                      const teardownUnproven = causeHasUnprovenTeardown(startedExit.cause);
+                      if (Exit.isFailure(closeExit) || teardownUnproven) {
+                        // No context exists for a first start, so keep a
+                        // thread-level cleanup record that Stop and
+                        // hasRetainedSession can find.
+                        retainedStartCleanups.set(input.threadId, {
+                          serverInput: serverConnectInput,
+                          failure: startError,
+                        });
+                        yield* Effect.logError(
+                          `${adapterConfig.displayName} could not prove the failed start's server tree stopped`,
+                          {
+                            threadId: input.threadId,
+                            cause: Cause.pretty(startedExit.cause),
+                            ...(Exit.isFailure(closeExit)
+                              ? { sessionScopeCloseCause: Cause.pretty(closeExit.cause) }
+                              : {}),
+                          },
+                        );
+                      }
+                      return { closeExit, teardownUnproven };
+                    }),
                   );
-                  const teardownUnproven = causeHasUnprovenTeardown(startedExit.cause);
-                  if (Exit.isFailure(stopped) || teardownUnproven) {
-                    // No context exists for a first start, so keep a thread-level
-                    // cleanup record that Stop and hasRetainedSession can find.
-                    retainedStartCleanups.set(input.threadId, {
-                      serverInput: serverConnectInput,
-                      failure: startError,
-                    });
-                    yield* Effect.logError(
-                      `${adapterConfig.displayName} could not prove the failed start's server tree stopped`,
-                      {
-                        threadId: input.threadId,
-                        cause: Cause.pretty(startedExit.cause),
-                        ...(Exit.isFailure(stopped)
-                          ? { sessionScopeCloseCause: Cause.pretty(stopped.cause) }
-                          : {}),
-                      },
-                    );
-                  }
                   if (
                     resumedSessionId &&
                     OpenCodeRuntimeError.is(startError) &&
@@ -4656,7 +4663,9 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                   return yield* toAdapterProcessError(
                     input.threadId,
                     startError,
-                    Exit.isSuccess(stopped) && !teardownUnproven && sessionOwnsServerProcess
+                    Exit.isSuccess(stopped.closeExit) &&
+                      !stopped.teardownUnproven &&
+                      sessionOwnsServerProcess
                       ? "startup-failed"
                       : undefined,
                   );

@@ -3246,6 +3246,36 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
     expect(runtime.promptCalls).toEqual([]);
   });
 
+  it("retains a failed resume's cleanup for stop", async () => {
+    const runtime = createMockOpenCodeRuntime({
+      sessionUpdate: async () => {
+        throw new Error("session.update unavailable during resume");
+      },
+      scopeCloseError: new OpenCodeRuntimeError({
+        operation: "stopOpenCodeServerProcess",
+        detail: "Failed to prove OpenCode server process-tree exit: ps failed",
+      }),
+    });
+    const threadId = asThreadId("thread-resume-cleanup-retained");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        const resumeExit = yield* Effect.exit(
+          adapter.startSession({
+            provider: "opencode",
+            threadId,
+            runtimeMode: "full-access",
+            resumeCursor: { openCodeSessionId: "existing-session-1", cwd: "/repo/resume" },
+          }),
+        );
+        expect(Exit.isFailure(resumeExit)).toBe(true);
+        // The resume request error must not hide the unproven server cleanup.
+        expect(yield* adapter.hasRetainedSession!(threadId)).toBe(true);
+      }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
+    );
+  });
+
   it("declines inactive OpenCode native fork when source and target cwd differ", async () => {
     const runtime = createMockOpenCodeRuntime();
 
