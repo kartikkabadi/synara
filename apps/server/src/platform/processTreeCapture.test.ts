@@ -35,7 +35,11 @@ describe("asynchronous POSIX process capture", () => {
       );
       expect(tree).toEqual(
         failures === 3
-          ? { descendants: [], captureComplete: false, captureError: "ENOENT: spawn ps" }
+          ? {
+              descendants: [],
+              captureComplete: false,
+              captureError: "process table scan failed (ENOENT)",
+            }
           : {
               descendants: [{ pid: 101, command: "worker", startedAt: "Sun Dec 6 12:00:00 2026" }],
               captureComplete: true,
@@ -79,7 +83,7 @@ describe("asynchronous POSIX process capture", () => {
     await expect(pending).resolves.toEqual({
       descendants: [],
       captureComplete: false,
-      captureError: "SIGTERM: scan timed out",
+      captureError: "process table scan failed (SIGTERM)",
     });
   });
 
@@ -98,9 +102,44 @@ describe("asynchronous POSIX process capture", () => {
       await vi.runAllTimersAsync();
       await expect(pending).resolves.toMatchObject({
         captureComplete: false,
-        captureError: "ENOENT: spawn ps",
+        captureError: "process table scan failed (ENOENT)",
       });
       expect(scan.mock.calls.map((call) => call[2].timeout)).toEqual([4_000, 1_000, 1_000]);
+    },
+  );
+
+  it.each([
+    {
+      case: "the root is gone",
+      stdout: "1 0 Sun Dec 6 12:00:00 2026 launchd",
+      expected: { descendants: [], captureComplete: false },
+    },
+    {
+      case: "the root is alive",
+      stdout: "100 1 Sun Dec 6 12:00:00 2026 root\n101 100 Sun Dec 6 12:00:00 2026 worker",
+      expected: {
+        descendants: [{ pid: 101, command: "worker", startedAt: "Sun Dec 6 12:00:00 2026" }],
+        captureComplete: true,
+      },
+    },
+  ])(
+    "requires root presence in a snapshot taken after failed scans ($case)",
+    async ({ stdout, expected }) => {
+      vi.useFakeTimers();
+      const scan = vi
+        .spyOn(processRuntime, "execProcessFile")
+        .mockImplementation((_command, _args, _options, callback) => {
+          if (scan.mock.calls.length <= 2) {
+            callback(Object.assign(new Error("spawn ps"), { code: "ENOENT" }), "", "");
+          } else {
+            callback(null, stdout, "");
+          }
+          return {} as ChildProcess;
+        });
+      const pending = captureProcessTree(100, { platform: "darwin" });
+      await vi.runAllTimersAsync();
+      await expect(pending).resolves.toEqual(expected);
+      expect(scan).toHaveBeenCalledTimes(3);
     },
   );
 });

@@ -163,8 +163,11 @@ function captureProcessChildrenMap(timeout: number): Promise<ProcessChildrenMap 
         processTableScanOptions(timeout),
         (error, stdout) => {
           if (!error) return resolve(parseProcessChildrenMap(stdout, true));
+          // Never forward ps stderr or the command line: error.message embeds both.
           const reason = error.code ?? error.signal;
-          resolve(reason == null ? error.message : `${reason}: ${error.message}`);
+          resolve(
+            reason == null ? "process table scan failed" : `process table scan failed (${reason})`,
+          );
         },
       );
     } catch (error) {
@@ -176,14 +179,19 @@ function captureProcessChildrenMap(timeout: number): Promise<ProcessChildrenMap 
 function capturedTreeFromChildrenMap(
   rootPid: number,
   childrenByParentPid: ProcessChildrenMap | null,
+  requireRootPresence = false,
 ): CapturedProcessTree {
   if (!childrenByParentPid) return { descendants: [], captureComplete: false };
   // A root absent from the snapshot — neither a child of another process
   // nor a parent key — is provably not running, and refusing to collect
   // also closes the stale-pid kill path. Sparse maps may legitimately list
   // a live root only as a parent key, so parentage alone counts as presence.
+  // After a failed scan the root may have exited and reparented its children,
+  // so requireRootPresence keeps that absence unproven instead.
   if (!childrenByParentPid.has(rootPid) && !processesByPid(childrenByParentPid).has(rootPid)) {
-    return { descendants: [], captureComplete: true };
+    return requireRootPresence
+      ? { descendants: [], captureComplete: false }
+      : { descendants: [], captureComplete: true };
   }
   return {
     descendants: collectDescendantProcesses(rootPid, childrenByParentPid),
@@ -399,18 +407,20 @@ export async function captureProcessTree(
     let snapshot = await captureProcessChildrenMap(
       ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS - PROCESS_TREE_SCAN_TIMEOUT_MS,
     );
+    let retried = false;
     for (const delay of [50, 100]) {
       if (typeof snapshot !== "string" || performance.now() + delay >= deadline) break;
       await new Promise<void>((resolve) => setTimeout(resolve, delay));
       const remainingMs = deadline - performance.now();
       if (remainingMs <= 0) break;
+      retried = true;
       snapshot = await captureProcessChildrenMap(
         Math.min(remainingMs, PROCESS_TREE_SCAN_TIMEOUT_MS),
       );
     }
     return typeof snapshot === "string"
       ? { descendants: [], captureComplete: false, captureError: snapshot }
-      : capturedTreeFromChildrenMap(rootPid, snapshot);
+      : capturedTreeFromChildrenMap(rootPid, snapshot, retried);
   }
 
   const childrenByParentPid = await (
