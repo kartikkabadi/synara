@@ -1273,8 +1273,8 @@ function ComposerPromptEditorInner({
         onKeyDown={(event) => {
           // Up Arrow recalls history and Tab accepts, so page keys scroll the preview:
           // keyboard readers can see the lines above the end without changing the draft.
-          // Ctrl/Cmd+PageUp/PageDown stay with the tab shortcuts.
-          if (event.ctrlKey || event.metaKey) return;
+          // Only unmodified page keys: modified chords belong to shortcuts.
+          if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
           const box = event.currentTarget;
           if (box.scrollHeight <= box.clientHeight) return;
           const page = box.clientHeight * 0.9;

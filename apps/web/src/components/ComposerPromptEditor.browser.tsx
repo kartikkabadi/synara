@@ -484,6 +484,17 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expect(chipRect.left - lastTextRow.right).toBeLessThanOrEqual(16);
     });
 
+    it("keeps a mixed-script final filename with the chip", async () => {
+      const mixed = "请先检查这些更改然后更新end-to-end.md";
+      await mountPredictionEditor({ singleLine, prediction: mixed }, { width: 245 });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
+      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
+      // The Latin ending run stays whole with the chip instead of wrapping mid-filename.
+      expect(textRect(line, "end-to-end.md").height).toBeLessThan(lineHeightOf(overlay()!) * 1.5);
+      expectChipAttachedToText("ltr");
+    });
+
     it("shows more than three rows without shortening the suggestion", async () => {
       const longSuggestion =
         "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please";
@@ -655,7 +666,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
       await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
     });
 
-    it("leaves Ctrl+PageUp and Ctrl+PageDown for the tab shortcuts", async () => {
+    it("leaves modified page keys for their shortcuts", async () => {
       const longSuggestion =
         "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
       const mounted = await mountPredictionEditor(
@@ -666,15 +677,17 @@ describe("ComposerPromptEditor prediction overlay", () => {
       mounted.editor.focus();
       await settleSelection();
 
-      for (const key of ["PageUp", "PageDown"]) {
-        const event = new KeyboardEvent("keydown", {
-          key,
-          ctrlKey: true,
-          bubbles: true,
-          cancelable: true,
-        });
-        mounted.editor.dispatchEvent(event);
-        expect(event.defaultPrevented).toBe(false);
+      for (const modifier of [{ ctrlKey: true }, { altKey: true }]) {
+        for (const key of ["PageUp", "PageDown"]) {
+          const event = new KeyboardEvent("keydown", {
+            key,
+            ...modifier,
+            bubbles: true,
+            cancelable: true,
+          });
+          mounted.editor.dispatchEvent(event);
+          expect(event.defaultPrevented).toBe(false);
+        }
       }
     });
 

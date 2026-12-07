@@ -26,17 +26,22 @@ const STRONG_MARK_DIRECTION: Readonly<Record<string, "ltr" | "rtl">> = {
 };
 
 /**
- * Where the last word starts: the whole word for spaced text, or only the last glyph for
- * scripts that break between characters, so the chip can stay next to the final glyph.
+ * Where the last word starts: the whole ending script run for spaced text, or only its last
+ * glyph for scripts that break between characters, so the chip can stay next to the final
+ * glyph without splitting a filename that fits.
  */
 function predictionTailStart(suggestion: string): number {
   const end = suggestion.trimEnd().length;
   const wordStart = Math.max(0, suggestion.slice(0, end).search(/\S+$/u));
-  const word = suggestion.slice(wordStart, end);
-  if (!UNSPACED_SCRIPT.test(word)) return wordStart;
-  let lastGlyph = "";
-  for (const { segment } of graphemeSegmenter.segment(word)) lastGlyph = segment;
-  return end - lastGlyph.length;
+  const glyphs = [...graphemeSegmenter.segment(suggestion.slice(wordStart, end))];
+  const last = glyphs[glyphs.length - 1];
+  if (!last) return wordStart;
+  const unspaced = UNSPACED_SCRIPT.test(last.segment);
+  let runStart = glyphs.length - 1;
+  while (runStart > 0 && UNSPACED_SCRIPT.test(glyphs[runStart - 1]!.segment) === unspaced) {
+    runStart -= 1;
+  }
+  return unspaced ? end - last.segment.length : wordStart + glyphs[runStart]!.index;
 }
 
 /**
