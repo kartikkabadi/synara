@@ -1618,6 +1618,20 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           { concurrency: "unbounded", discard: true },
         );
 
+      // Provider-level settlement: nothing this context owns can still run a
+      // tool, hold a turn, or answer an interaction. Used before a post-exit
+      // server stop is accepted as proven.
+      const isOpenCodeContextSettled = (context: OpenCodeSessionContext): boolean => {
+        if (!Ref.getUnsafe(context.stopped)) return false;
+        if (context.activeTurnId !== undefined) return false;
+        if (context.pendingPermissions.size > 0 || context.pendingQuestions.size > 0) return false;
+        for (const task of context.backgroundTasks.values()) if (!task.settled) return false;
+        for (const child of context.subagentSessions.values()) {
+          if (!Ref.getUnsafe(child.stopped) || child.activeTurnId !== undefined) return false;
+        }
+        return true;
+      };
+
       const stopOpenCodeContextTree = (
         context: OpenCodeSessionContext,
         beforeRelease?: Effect.Effect<void>,
@@ -4461,6 +4475,20 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           const sessionOwnsServerProcess = poolIsolationKey !== undefined;
 
           let sessionScopeTransferred = false;
+          // Provider-level settlement for the server teardown proof: a tool
+          // worker can live outside the server's process group, so an empty
+          // group alone is not proof. The closure checks every context bound to
+          // the acquired server at proof time (none means nothing was dispatched).
+          const settlement: { serverUrl?: string } = {};
+          const isToolSettlementComplete = (): boolean => {
+            const serverUrl = settlement.serverUrl;
+            if (serverUrl === undefined) return true;
+            for (const context of sessions.values()) {
+              if (context.server.url !== serverUrl) continue;
+              if (!isOpenCodeContextSettled(context)) return false;
+            }
+            return true;
+          };
           const serverConnectInput: Parameters<OpenCodeRuntimeShape["connectToOpenCodeServer"]>[0] =
             {
               binaryPath,
@@ -4475,6 +4503,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               ...(environment !== undefined ? { environment } : {}),
               ...(experimentalWebSockets ? { experimentalWebSockets: true } : {}),
               ...(poolIsolationKey ? { poolIsolationKey } : {}),
+              isToolSettlementComplete,
             };
           const installed = yield* Effect.acquireUseRelease(
             Scope.make(),
@@ -4484,6 +4513,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                   Effect.gen(function* () {
                     const server =
                       yield* openCodeRuntime.connectToOpenCodeServer(serverConnectInput);
+                    settlement.serverUrl = server.url;
                     if (retiringContext !== undefined) {
                       // The replacement was acquired, so the retired context can
                       // no longer be needed for cleanup reporting.
