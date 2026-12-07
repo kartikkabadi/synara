@@ -2,7 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import * as processRuntime from "@synara/shared/processRuntime";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { captureProcessTree } from "./processTreeController";
+import { captureProcessTree, createProcessTreeKiller } from "./processTreeController";
 
 const stubRootState = (state: string) =>
   vi
@@ -13,6 +13,7 @@ describe("asynchronous POSIX process capture", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
@@ -94,6 +95,31 @@ describe("asynchronous POSIX process capture", () => {
     });
   });
 
+  it("floors a fractional retry budget to whole milliseconds", async () => {
+    vi.useFakeTimers();
+    // deadline, first delay check, then a fractional remaining budget.
+    const nowValues = [0, 0, 4_049.5];
+    let nowIndex = 0;
+    vi.stubGlobal("performance", {
+      now: () => nowValues[Math.min(nowIndex++, nowValues.length - 1)],
+    });
+    const scan = vi
+      .spyOn(processRuntime, "execProcessFile")
+      .mockImplementation((_command, _args, _options, callback) => {
+        if (scan.mock.calls.length === 1) {
+          callback(Object.assign(new Error("spawn ps"), { code: "ENOENT" }), "", "");
+        } else {
+          callback(null, "101 100 S Sun Dec 6 12:00:00 2026 worker", "");
+        }
+        return { kill: vi.fn() } as unknown as ChildProcess;
+      });
+    const pending = captureProcessTree(100, { platform: "darwin" });
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toMatchObject({ captureComplete: true });
+    // 5000 - 4049.5 = 950.5 would be rejected by execFile; the retry uses 950.
+    expect(scan.mock.calls.map((call) => call[2].timeout)).toEqual([4_000, 950]);
+  });
+
   it.each([60_000, -60_000])(
     "ignores a %ims system clock jump during a failed scan",
     async (shiftMs) => {
@@ -154,6 +180,27 @@ describe("asynchronous POSIX process capture", () => {
       expect(scan).toHaveBeenCalledTimes(3);
     },
   );
+
+  it("requests untruncated command lines for identity checks", async () => {
+    const scan = vi
+      .spyOn(processRuntime, "execProcessFile")
+      .mockImplementation((_command, _args, _options, callback) => {
+        callback(null, "101 100 S Sun Dec 6 12:00:00 2026 worker", "");
+        return {} as ChildProcess;
+      });
+    const identityScan = vi
+      .spyOn(processRuntime, "spawnProcessSync")
+      .mockReturnValue({ status: 0, stdout: "" } as never);
+
+    await captureProcessTree(100, { platform: "darwin" });
+    createProcessTreeKiller({ platform: "darwin" }).inspect?.({
+      descendants: [{ pid: 101, command: "worker", startedAt: "Sun Dec 6 12:00:00 2026" }],
+      captureComplete: true,
+    });
+
+    expect(scan.mock.calls[0]?.[1]).toContain("-ww");
+    expect(identityScan.mock.calls[0]?.[1]).toContain("-ww");
+  });
 
   it("keeps descendants captured before the provider exits", async () => {
     vi.useFakeTimers();

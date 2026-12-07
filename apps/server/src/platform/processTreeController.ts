@@ -140,10 +140,12 @@ export function collectDescendantProcesses(
   return descendants;
 }
 
-const PROCESS_TABLE_SCAN_ARGS = ["-eo", "pid=,ppid=,lstart=,command="] as const;
+// -ww disables ps column truncation, which would otherwise cut command lines
+// (and break the exact command comparison in process identity checks).
+const PROCESS_TABLE_SCAN_ARGS = ["-ww", "-eo", "pid=,ppid=,lstart=,command="] as const;
 // The async scan also reads process state, so retry validation needs no second
 // probe: only the same snapshot may prove the owned root was live.
-const ASYNC_PROCESS_TABLE_SCAN_ARGS = ["-eo", "pid=,ppid=,stat=,lstart=,command="] as const;
+const ASYNC_PROCESS_TABLE_SCAN_ARGS = ["-ww", "-eo", "pid=,ppid=,stat=,lstart=,command="] as const;
 const LIVE_PROCESS_STATE_PATTERN = /^[RSDITUWt]/;
 
 // The scan and its retries share one budget on a monotonic clock. The first
@@ -243,7 +245,7 @@ function readCurrentProcesses(pids: readonly number[]): ProcessIdentityMap | nul
   try {
     const result = spawnProcessSync(
       "ps",
-      ["-p", uniquePids.join(","), "-o", "pid=,ppid=,lstart=,command="],
+      ["-ww", "-p", uniquePids.join(","), "-o", "pid=,ppid=,lstart=,command="],
       {
         env: { ...process.env, LC_ALL: "C" },
         encoding: "utf8",
@@ -449,8 +451,9 @@ export async function captureProcessTree(
     for (const delay of [50, 100]) {
       if (typeof snapshot !== "string" || performance.now() + delay >= deadline) break;
       await new Promise<void>((resolve) => setTimeout(resolve, delay));
-      const remainingMs = deadline - performance.now();
-      if (remainingMs <= 0) break;
+      // execFile rejects fractional timeouts, so round down and skip empty budget.
+      const remainingMs = Math.floor(deadline - performance.now());
+      if (remainingMs < 1) break;
       retried = true;
       snapshot = await captureProcessChildrenMap(
         Math.min(remainingMs, PROCESS_TREE_SCAN_TIMEOUT_MS),
