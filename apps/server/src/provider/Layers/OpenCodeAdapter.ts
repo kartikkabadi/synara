@@ -4370,6 +4370,23 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               : undefined;
           const resumedSessionId = extractResumeSessionId(input.resumeCursor);
           const persistedHarnessPolicyDelivery = extractHarnessPolicyDelivery(input.resumeCursor);
+          // A prior first start may have failed with an unproven server tree.
+          // Its cleanup is thread-level, so resolve it before any replacement,
+          // even when this attempt targets a different provider state.
+          const retainedCleanup = retainedStartCleanups.get(input.threadId);
+          if (retainedCleanup !== undefined) {
+            const retried =
+              retainedCleanup.serverInput !== undefined &&
+              openCodeRuntime.retryServerTeardown !== undefined
+                ? yield* Effect.exit(
+                    openCodeRuntime.retryServerTeardown(retainedCleanup.serverInput),
+                  )
+                : undefined;
+            if (retried === undefined || Exit.isFailure(retried)) {
+              return yield* toAdapterProcessError(input.threadId, retainedCleanup.failure);
+            }
+            retainedStartCleanups.delete(input.threadId);
+          }
           const existing = sessions.get(input.threadId);
           // The exit watcher may still be releasing this context: wait for its
           // cleanup result before deciding whether a replacement is allowed.
@@ -4598,13 +4615,6 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 );
                 if (Exit.isFailure(startedExit)) {
                   const startError = Cause.squash(startedExit.cause);
-                  if (
-                    resumedSessionId &&
-                    OpenCodeRuntimeError.is(startError) &&
-                    startError.operation === "session.update"
-                  ) {
-                    return yield* toAdapterRequestError(startError);
-                  }
                   // Nothing has been submitted to the provider yet. Declare a safe
                   // rejection only once the server tree is proven stopped. The
                   // failed acquire can own an unproven teardown even when this
@@ -4633,6 +4643,15 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                           : {}),
                       },
                     );
+                  }
+                  if (
+                    resumedSessionId &&
+                    OpenCodeRuntimeError.is(startError) &&
+                    startError.operation === "session.update"
+                  ) {
+                    // A failed resume is still a failed start: cleanup above
+                    // must be retained before returning the request error.
+                    return yield* toAdapterRequestError(startError);
                   }
                   return yield* toAdapterProcessError(
                     input.threadId,
