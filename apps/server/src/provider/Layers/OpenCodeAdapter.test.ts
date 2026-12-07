@@ -2745,6 +2745,32 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
     expect(runtime.connectCalls).toHaveLength(1);
   });
 
+  it("keeps a failed retirement owned so it can be retried", async () => {
+    const runtime = createMockOpenCodeRuntime({
+      scopeCloseError: new OpenCodeRuntimeError({
+        operation: "stopOpenCodeServerProcess",
+        detail: "Failed to prove OpenCode server process-tree exit: ps failed",
+      }),
+    });
+    const threadId = asThreadId("thread-restart-kept");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        yield* startFullAccess(adapter, threadId);
+        const restartExit = yield* Effect.exit(startFullAccess(adapter, threadId));
+        expect(Exit.isFailure(restartExit)).toBe(true);
+
+        // The failed retirement must stay owned and reachable, not be dropped.
+        expect((yield* adapter.listSessions()).some((s) => s.threadId === threadId)).toBe(true);
+
+        // Retrying settles the closed scope and starts a replacement.
+        yield* startFullAccess(adapter, threadId);
+        expect((yield* adapter.listSessions()).some((s) => s.threadId === threadId)).toBe(true);
+      }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
+    );
+  });
+
   it("keeps a failed start uncertain when its acquire could not prove a stop", async () => {
     const runtime = createMockOpenCodeRuntime({ connectUnprovenTeardown: true });
 

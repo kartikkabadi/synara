@@ -4344,13 +4344,15 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                 settleAllOpenCodeBackgroundTasks(existing, { status: "stopped" }),
               ),
             );
-            sessions.delete(input.threadId);
             if (Exit.isFailure(retireExit)) {
+              // Keep the context owned: its event consumers and server scope may
+              // still need cleanup, and stopSession must still reach it.
               if (Cause.hasInterrupts(retireExit.cause)) {
                 return yield* Effect.failCause(retireExit.cause);
               }
               return yield* toAdapterProcessError(input.threadId, Cause.squash(retireExit.cause));
             }
+            sessions.delete(input.threadId);
           }
 
           // OpenCode's MCP registry is process/directory scoped, not session
