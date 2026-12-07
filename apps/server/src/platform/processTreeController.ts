@@ -24,6 +24,8 @@ export interface CapturedProcess {
 
 export interface CapturedProcessTree {
   readonly descendants: CapturedProcess[];
+  /** The root itself when the scan could still see it; absent means the PID is free. */
+  readonly root?: CapturedProcess;
   /** False when the platform process snapshot failed and descendant absence is unproven. */
   readonly captureComplete?: boolean;
   readonly captureError?: string;
@@ -124,7 +126,7 @@ export function collectDescendantProcesses(
 }
 
 const PROCESS_TABLE_SCAN_ARGS = ["-eo", "pid=,ppid=,lstart=,command="] as const;
-const PROCESS_GROUP_SCAN_ARGS = ["-eo", "pid=,pgid=,lstart=,command="] as const;
+const PROCESS_GROUP_SCAN_ARGS = ["-eo", "pid=,pgid=,stat=,lstart=,command="] as const;
 
 // Same total budget as the previous bounded async capture: each scan is capped by
 // the shared timeout, and the retries share the sum of the configured attempts.
@@ -203,10 +205,12 @@ function captureProcessGroupMembers(
     if (typeof lines === "string") return lines;
     const members: Array<CapturedProcess> = [];
     for (const line of lines) {
-      const [pidRaw, pgidRaw, ...commandParts] = line.trim().split(/\s+/g);
+      const [pidRaw, pgidRaw, stat, ...commandParts] = line.trim().split(/\s+/g);
       const pid = Number(pidRaw);
       const pgid = Number(pgidRaw);
       if (!Number.isInteger(pid) || !Number.isInteger(pgid) || pgid !== groupPid) continue;
+      // A zombie still answers kill(-pgid, 0) but cannot run or write state.
+      if (stat?.startsWith("Z") === true || stat?.startsWith("X") === true) continue;
       const startedAt = commandParts.splice(0, 5).join(" ");
       const command = commandParts.join(" ").trim();
       if (command.length === 0) continue;
@@ -221,16 +225,19 @@ function capturedTreeFromChildrenMap(
   childrenByParentPid: ProcessChildrenMap | null,
 ): CapturedProcessTree {
   if (!childrenByParentPid) return { descendants: [], captureComplete: false };
+  const currentByPid = processesByPid(childrenByParentPid);
+  const root = currentByPid.get(rootPid);
   // A root absent from the snapshot — neither a child of another process
   // nor a parent key — is provably not running, and refusing to collect
   // also closes the stale-pid kill path. Sparse maps may legitimately list
   // a live root only as a parent key, so parentage alone counts as presence.
-  if (!childrenByParentPid.has(rootPid) && !processesByPid(childrenByParentPid).has(rootPid)) {
+  if (!childrenByParentPid.has(rootPid) && root === undefined) {
     return { descendants: [], captureComplete: true };
   }
   return {
     descendants: collectDescendantProcesses(rootPid, childrenByParentPid),
     captureComplete: true,
+    ...(root !== undefined ? { root } : {}),
   };
 }
 
@@ -447,11 +454,7 @@ export async function captureProcessTree(
   const childrenByParentPid = await (
     options.captureWindowsChildren ?? captureWindowsProcessChildrenMap
   )();
-  if (!childrenByParentPid) return { descendants: [], captureComplete: false };
-  return {
-    descendants: collectDescendantProcesses(rootPid, childrenByParentPid),
-    captureComplete: true,
-  };
+  return capturedTreeFromChildrenMap(rootPid, childrenByParentPid);
 }
 
 /**

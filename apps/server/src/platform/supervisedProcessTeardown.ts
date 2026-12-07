@@ -74,6 +74,8 @@ export interface SupervisedProcessTeardownResult {
   readonly ownershipSnapshotUsed?: boolean;
   /** True when the owned process group was proven empty (lifetime ownership). */
   readonly ownershipGroupUsed?: boolean;
+  /** True when a complete late scan of a non-reused root covered the lifetime (Windows). */
+  readonly lateOwnershipVerified?: boolean;
 }
 
 export interface SupervisedProcessTeardownDependencies {
@@ -431,7 +433,20 @@ export async function teardownProviderProcessTree(
       : undefined;
   const isGroupRunning = dependencies.isProcessGroupRunning ?? isProcessGroupRunning;
   const signalGroup = dependencies.signalProcessGroup ?? signalProcessGroup;
-  const groupGone = () => groupPid === undefined || !isGroupRunning(groupPid);
+  const captureGroup =
+    dependencies.captureProcessGroup ??
+    ((groupPid: number) => captureProcessGroup(groupPid, { platform }));
+  // kill(-pgid, 0) also succeeds for a zombie-only group, which cannot run or
+  // write provider state. A verified state scan distinguishes that from a live
+  // group; a failed scan is never treated as exit.
+  const groupGone = async (): Promise<boolean> => {
+    if (groupPid === undefined) return true;
+    if (!isGroupRunning(groupPid)) return true;
+    const members = await captureGroup(groupPid).catch(
+      (): CapturedProcessTree => ({ descendants: [], captureComplete: false }),
+    );
+    return members.captureComplete !== false && members.descendants.length === 0;
+  };
 
   let rootExited = false;
   void input.rootExited.then(
@@ -464,24 +479,37 @@ export async function teardownProviderProcessTree(
         })
       ).catch(() => false));
     const capturedBeforeRootExit = rootRunningAfterCapture && !rootExited;
+    const lateCaptureComplete = tree.captureComplete !== false;
+    // A complete late scan that no longer lists the root PID proves the id was
+    // not reused: a new process group with this id would need that PID as leader.
+    const lateRootFree = lateCaptureComplete && tree.root === undefined;
     let ownershipSnapshotUsed = false;
     let lateCaptureUnverified = false;
+    let lateOwnershipVerified = false;
     let retainedDescendants: ReadonlyArray<CapturedProcess> = [];
     if (!capturedBeforeRootExit && rootExited && input.ownershipSnapshot !== undefined) {
       const ownership = input.ownershipSnapshot;
       retainedDescendants = ownership.descendants;
       // Once root ownership is lost the live scan may describe an unrelated
-      // process that reused the PID. Keep only identities retained while the
-      // root was owned. A failed late scan still lets those identities be
-      // verified and stopped; it only keeps the overall proof unproven.
-      lateCaptureUnverified = tree.captureComplete === false;
+      // process that reused the PID. Keep identities retained while the root was
+      // owned, plus the late scan's own when its root is provably not reused. A
+      // failed late scan still lets retained identities be verified and stopped;
+      // it only keeps the overall proof unproven.
+      lateCaptureUnverified = !lateCaptureComplete;
       const captureError = ownership.captureError ?? tree.captureError;
+      const merged = new Map(ownership.descendants.map((process) => [process.pid, process]));
+      if (lateRootFree) {
+        for (const process of tree.descendants) merged.set(process.pid, process);
+      }
       tree = {
-        descendants: [...ownership.descendants],
+        descendants: [...merged.values()],
         captureComplete: ownership.captureComplete !== false,
         ...(captureError !== undefined ? { captureError } : {}),
       };
       ownershipSnapshotUsed = true;
+      // Windows keeps ParentProcessId after the parent exits, so a complete
+      // late scan with a free root is lifetime ownership evidence there.
+      lateOwnershipVerified = lateRootFree && ownership.captureComplete !== false;
     } else if (!capturedBeforeRootExit && rootExited && tree.descendants.length > 0) {
       // No retained ownership: the scan may have run before the root exited, so
       // its descendants can still be ours. Verify their identities and keep
@@ -506,22 +534,32 @@ export async function teardownProviderProcessTree(
           };
     }
     // A numeric group id can be reused after the original group empties. Only
-    // signal it when the root was captured alive or a current member matches an
-    // identity retained while the root was owned; otherwise stay unproven.
-    const captureGroup =
-      dependencies.captureProcessGroup ??
-      ((groupPid: number) => captureProcessGroup(groupPid, { platform }));
-    let canSignalGroup = capturedBeforeRootExit;
-    if (groupPid !== undefined && !canSignalGroup) {
-      const members = await captureGroup(groupPid).catch(
+    // signal it when ownership is verifiable: the root was captured alive, the
+    // late scan proves the root PID is free (so the group id was not reused), or
+    // a current member matches an identity retained while the root was owned.
+    const groupMembersMatchRetained = async (): Promise<boolean> => {
+      if (retainedDescendants.length === 0) return false;
+      const members = await captureGroup(groupPid!).catch(
         (): CapturedProcessTree => ({ descendants: [], captureComplete: false }),
       );
-      canSignalGroup =
+      return (
         members.captureComplete !== false &&
         members.descendants.some((member) =>
           retainedDescendants.some((known) => sameOwnedIdentity(known, member)),
-        );
-    }
+        )
+      );
+    };
+    const verifyGroupOwnership = async (): Promise<boolean> => {
+      if (groupPid === undefined) return false;
+      if (!rootExited) return true;
+      // Recheck the root PID now: a reused PID can own a new group with the
+      // stored numeric id. A free PID cannot have created one.
+      const rootOccupied = !!(await (
+        dependencies.isRootRunning?.(input.rootPid) ?? isProcessRunning(input.rootPid, { platform })
+      ).catch(() => true));
+      return rootOccupied ? groupMembersMatchRetained() : true;
+    };
+    let canSignalGroup = await verifyGroupOwnership();
     const signalErrors: Error[] = [];
 
     const signal = (
@@ -576,7 +614,11 @@ export async function teardownProviderProcessTree(
           lastInspectedAt = now();
           remainingDescendants = await inspectDescendants(remainingMs);
           if (remainingDescendants !== null) lastVerifiedDescendants = remainingDescendants;
-          if (remainingDescendants !== null && remainingDescendants.length === 0 && groupGone()) {
+          if (
+            remainingDescendants !== null &&
+            remainingDescendants.length === 0 &&
+            (await groupGone())
+          ) {
             return { proven: true as const, remainingDescendants };
           }
         }
@@ -596,7 +638,7 @@ export async function teardownProviderProcessTree(
           remainingDescendants = finalInspection;
           lastVerifiedDescendants = finalInspection;
         }
-        if (finalInspection !== null && finalInspection.length === 0 && groupGone()) {
+        if (finalInspection !== null && finalInspection.length === 0 && (await groupGone())) {
           return { proven: true as const, remainingDescendants: finalInspection };
         }
       }
@@ -627,6 +669,7 @@ export async function teardownProviderProcessTree(
         capturedBeforeRootExit,
         ...(ownershipSnapshotUsed ? { ownershipSnapshotUsed: true } : {}),
         ...(groupPid !== undefined ? { ownershipGroupUsed: true } : {}),
+        ...(lateOwnershipVerified ? { lateOwnershipVerified: true } : {}),
       };
     };
 
@@ -637,6 +680,11 @@ export async function teardownProviderProcessTree(
     if (graceful.proven) {
       return provenResult(false, graceful.remainingDescendants);
     }
+
+    // The group may have emptied and been reused during the grace period:
+    // revalidate immediately before escalating instead of reusing the first
+    // signal's authorization.
+    if (groupPid !== undefined) canSignalGroup = await verifyGroupOwnership();
 
     let forceTree = tree;
     let forceDescendantsVerified = false;
