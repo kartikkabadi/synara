@@ -294,6 +294,43 @@ describe("teardownProviderProcessTree", () => {
     expect(signaled[0]?.descendants).toEqual([]);
   });
 
+  it("does not signal descendants captured from a reused root PID", async () => {
+    const retained: CapturedProcess = { pid: 92, command: "worker", startedAt: "old-start" };
+    const reusedLive: CapturedProcess = { pid: 93, command: "unrelated", startedAt: "new-start" };
+    const current = new Map<number, CapturedProcess>([
+      [92, { pid: 92, command: "unrelated-worker", startedAt: "reused-start" }],
+      [93, reusedLive],
+    ]);
+    const signaled: Array<CapturedProcessTree> = [];
+    await teardownProviderProcessTree(
+      {
+        rootPid: 91,
+        rootExited: Promise.resolve(),
+        ownershipSnapshot: { descendants: [retained], captureComplete: true },
+      },
+      {
+        platform: "linux",
+        processTreeKiller: {
+          // The root PID was reused: this tree belongs to an unrelated process.
+          capture: () => ({ descendants: [reusedLive], captureComplete: true }),
+          inspect: (tree) => ({
+            verified: true,
+            survivors: tree.descendants.filter(
+              (process) => current.get(process.pid)?.startedAt === process.startedAt,
+            ),
+          }),
+          signal: ({ tree }) => {
+            signaled.push(tree);
+          },
+        },
+        ...deterministicClock(),
+      },
+    );
+    // Only retained identities may be considered after root ownership is lost;
+    // pid 93 was never owned by the original root.
+    expect(signaled[0]?.descendants).toEqual([]);
+  });
+
   it("escalates ignored TERM and returns only after root and descendants prove exit", async () => {
     const tree: CapturedProcessTree = {
       descendants: [{ pid: 102, command: "provider-worker" }],

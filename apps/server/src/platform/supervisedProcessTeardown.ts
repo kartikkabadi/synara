@@ -289,31 +289,6 @@ export async function forceTeardownEffectProcessTree(
 }
 
 /**
- * Adds descendants observed before the root exited to a late capture. A
- * different start identity for the same pid is PID reuse, so the live entry
- * wins. An incomplete ownership snapshot keeps the merged tree incomplete:
- * the teardown must not claim a proof it does not have.
- */
-function mergeOwnershipSnapshot(
-  live: CapturedProcessTree,
-  ownership: CapturedProcessTree,
-): CapturedProcessTree {
-  const descendants = new Map(live.descendants.map((process) => [process.pid, process]));
-  for (const process of ownership.descendants) {
-    const existing = descendants.get(process.pid);
-    if (existing === undefined || existing.startedAt === process.startedAt) {
-      descendants.set(process.pid, process);
-    }
-  }
-  const captureError = live.captureError ?? ownership.captureError;
-  return {
-    descendants: [...descendants.values()],
-    captureComplete: live.captureComplete !== false && ownership.captureComplete !== false,
-    ...(captureError !== undefined ? { captureError } : {}),
-  };
-}
-
-/**
  * Owns the complete process-tree stop sequence. Success means the exact root
  * emitted exit and every identity-matched descendant captured before TERM is gone.
  */
@@ -409,10 +384,23 @@ export async function teardownProviderProcessTree(
     const capturedBeforeRootExit = rootRunningAfterCapture && !rootExited;
     let ownershipSnapshotUsed = false;
     let retainedDescendants: ReadonlyArray<CapturedProcess> = [];
-    if (!capturedBeforeRootExit && input.ownershipSnapshot !== undefined) {
-      retainedDescendants = input.ownershipSnapshot.descendants;
-      tree = mergeOwnershipSnapshot(tree, input.ownershipSnapshot);
+    if (!capturedBeforeRootExit && rootExited && input.ownershipSnapshot !== undefined) {
+      const ownership = input.ownershipSnapshot;
+      retainedDescendants = ownership.descendants;
+      // Once root ownership is lost the live scan may describe an unrelated
+      // process that reused the PID. Keep only identities retained while the
+      // root was owned, and stay incomplete when either snapshot was.
+      const captureError = ownership.captureError ?? tree.captureError;
+      tree = {
+        descendants: [...ownership.descendants],
+        captureComplete: ownership.captureComplete !== false && tree.captureComplete !== false,
+        ...(captureError !== undefined ? { captureError } : {}),
+      };
       ownershipSnapshotUsed = true;
+    } else if (!capturedBeforeRootExit && rootExited) {
+      // No retained ownership: a late scan cannot attribute any descendant to
+      // the exited root, so only the root itself is considered.
+      tree = { ...tree, descendants: [] };
     }
     if (retainedDescendants.length > 0) {
       // A retained PID can be reused before the server exits. Keep only the
