@@ -2209,6 +2209,67 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
+  it("keeps the quarantine until provider tools are settled", async () => {
+    const url = "http://127.0.0.1:59000";
+    // OpenCode's shell runtime can put a tool worker outside the server group.
+    let toolProcessRunning = true;
+    const isToolSettlementComplete = () => !toolProcessRunning;
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrls: new Map([[url, 1]]),
+      postExitSnapshotUrls: new Set([url]),
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-tool-settlement",
+              isToolSettlementComplete,
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+          expect(Exit.isFailure(yield* Effect.exit(Scope.close(firstScope, Exit.void)))).toBe(true);
+
+          // The group proof succeeds, but the tool started after readiness is
+          // still running: the retry must not clear the quarantine.
+          const secondScope = yield* Scope.make();
+          const secondExit = yield* Effect.exit(
+            runtime
+              .connectToOpenCodeServer({
+                binaryPath: "opencode",
+                cwd: "/repo",
+                poolIsolationKey: "synara-thread-tool-settlement",
+                isToolSettlementComplete,
+              })
+              .pipe(Effect.provideService(Scope.Scope, secondScope)),
+          );
+          expect(Exit.isFailure(secondExit)).toBe(true);
+          expect(state.spawnUrls).toEqual([url]);
+
+          toolProcessRunning = false;
+          const thirdScope = yield* Scope.make();
+          const third = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-tool-settlement",
+              isToolSettlementComplete,
+            })
+            .pipe(Effect.provideService(Scope.Scope, thirdScope));
+          expect(third.url).toBe("http://127.0.0.1:59001");
+          yield* Scope.close(secondScope, Exit.void);
+          yield* Scope.close(thirdScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
   it("fails startup when the root exits during the readiness scan", async () => {
     const state = {
       spawnUrls: [] as Array<string>,

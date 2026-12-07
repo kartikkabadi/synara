@@ -253,6 +253,8 @@ export interface OpenCodeRuntimeShape {
     readonly instanceId?: string;
     readonly homeDir?: string;
     readonly isolationRootDir?: string;
+    /** Provider-level settlement of tool calls and child sessions at proof time. */
+    readonly isToolSettlementComplete?: () => boolean;
   }) => Effect.Effect<OpenCodeServerProcess, OpenCodeRuntimeError, Scope.Scope>;
   readonly connectToOpenCodeServer: (input: {
     readonly binaryPath: string;
@@ -273,6 +275,8 @@ export interface OpenCodeRuntimeShape {
      * credentials into process-scoped configuration.
      */
     readonly poolIsolationKey?: string;
+    /** Provider-level settlement of tool calls and child sessions at proof time. */
+    readonly isToolSettlementComplete?: () => boolean;
   }) => Effect.Effect<OpenCodeServerConnection, OpenCodeRuntimeError, Scope.Scope>;
   /**
    * Retries a retained unproven server teardown for this provider state.
@@ -525,9 +529,16 @@ function retainUnprovenDescendants(
 function acceptsPostExitProof(
   result: SupervisedProcessTeardownResult,
   groupOwned: boolean,
+  toolsSettled: boolean,
 ): boolean {
   if (result.capturedBeforeRootExit !== false) return true;
-  return groupOwned && result.ownershipGroupUsed === true;
+  // A tool worker can live outside the server group: the stop is only proven
+  // when the provider settled every tool call and child session too.
+  if (!toolsSettled) return false;
+  if (groupOwned) return result.ownershipGroupUsed === true;
+  // Windows has no group; a complete late scan that matched the recorded root
+  // identity is the recoverable path (a Job object would be stronger).
+  return result.lateOwnershipVerified === true;
 }
 
 /** The child owns its POSIX process group; Windows has no enumerable group. */
@@ -546,6 +557,7 @@ function retryProviderTeardownProof(
   child: ChildProcessSpawner.ChildProcessHandle,
   teardownProcessTree: typeof teardownProviderProcessTree,
   ownershipSnapshotRef: Ref.Ref<CapturedProcessTree | null>,
+  isToolSettlementComplete: (() => boolean) | undefined,
 ): Effect.Effect<boolean, OpenCodeRuntimeError> {
   return Effect.gen(function* () {
     const ownershipSnapshot = yield* Ref.get(ownershipSnapshotRef);
@@ -567,7 +579,11 @@ function retryProviderTeardownProof(
           cause,
         }),
     }).pipe(Effect.tapError((error) => retainUnprovenDescendants(ownershipSnapshotRef, error)));
-    return acceptsPostExitProof(result, groupPid !== undefined);
+    return acceptsPostExitProof(
+      result,
+      groupPid !== undefined,
+      isToolSettlementComplete?.() ?? true,
+    );
   });
 }
 
@@ -1486,7 +1502,13 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                       // its reparented descendants are gone, even when the kill
                       // succeeded. Only lifetime-scoped evidence (the owned
                       // process group) can.
-                      if (!acceptsPostExitProof(result, groupPid !== undefined)) {
+                      if (
+                        !acceptsPostExitProof(
+                          result,
+                          groupPid !== undefined,
+                          input.isToolSettlementComplete?.() ?? true,
+                        )
+                      ) {
                         return yield* new OpenCodeRuntimeError({
                           operation: "stopOpenCodeServerProcess",
                           detail: `Failed to prove ${cliSpec.displayName} server process-tree exit: the process snapshot was taken after the root exited.`,
@@ -1511,6 +1533,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                           child,
                           teardownProcessTree,
                           ownershipSnapshotRef,
+                          input.isToolSettlementComplete,
                         ),
                         failure: Cause.squash(closeExit.cause),
                       });
@@ -1882,6 +1905,8 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       readonly instanceId?: string;
       readonly homeDir?: string;
       readonly isolationRootDir?: string;
+      /** Provider-level settlement of tool calls and child sessions at proof time. */
+      readonly isToolSettlementComplete?: () => boolean;
       /** Receives the actual identity of the acquired (or attempted) server. */
       readonly stateIdentitySink?: { current?: string };
     }) =>
@@ -2094,6 +2119,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               ...(input.homeDir !== undefined ? { homeDir: input.homeDir } : {}),
               ...(input.isolationRootDir !== undefined
                 ? { isolationRootDir: input.isolationRootDir }
+                : {}),
+              ...(input.isToolSettlementComplete !== undefined
+                ? { isToolSettlementComplete: input.isToolSettlementComplete }
                 : {}),
               stateIdentitySink,
             }),
