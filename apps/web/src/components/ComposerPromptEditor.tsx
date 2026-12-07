@@ -528,9 +528,10 @@ interface ComposerPromptEditorProps {
   placeholder: string;
   /**
    * A predicted next message to show instead of the placeholder while the editor is empty:
-   * dimmed ghost text followed by a Tab key chip, wrapping in the editor's cell (the field
-   * grows with it) with the last word kept beside the chip. It never enters the Lexical
-   * document or the draft; the owner decides what Tab does with it.
+   * dimmed ghost text followed by a Tab key chip, wrapping in the editor's cell with the last
+   * word kept beside the chip. The field grows with it up to the editor's max height and then
+   * scrolls. It never enters the Lexical document or the draft; the owner decides what Tab
+   * does with it.
    */
   prediction?: string | null | undefined;
   ariaLabel?: string | undefined;
@@ -1237,8 +1238,9 @@ function ComposerPromptEditorInner({
     <ComposerRemoveTerminalContextContext.Provider value={onRemoveTerminalContext}>
       {/* With a prediction, the editor and its ghost text share one grid cell, so the field is
           as tall as whichever is taller: the ghost's rows grow the composer instead of
-          spilling over the controls below. */}
-      <div className={cn("relative", prediction && "grid")}>
+          spilling over the controls below. The field scrolls at the editor's own max height,
+          so a long prediction cannot push the composer past it. */}
+      <div className={cn("relative", prediction && "grid max-h-[200px] overflow-y-auto")}>
         <PlainTextPlugin
           contentEditable={
             <ContentEditable

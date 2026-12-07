@@ -274,6 +274,20 @@ function expectChipAttachedToText(direction: "ltr" | "rtl" = "ltr") {
   else expect(chipRect.right).toBeLessThanOrEqual(lastTextRow.left);
 }
 
+/** The rect of the first occurrence of `needle` in the element's text. */
+function textRect(element: HTMLElement, needle: string): DOMRect {
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const index = node.textContent?.indexOf(needle) ?? -1;
+    if (index < 0) continue;
+    const range = document.createRange();
+    range.setStart(node, index);
+    range.setEnd(node, index + needle.length);
+    return range.getBoundingClientRect();
+  }
+  throw new Error(`Missing "${needle}" in the prediction`);
+}
+
 describe("ComposerPromptEditor prediction overlay", () => {
   afterEach(() => {
     document.body.innerHTML = "";
@@ -375,6 +389,35 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expectChipAttachedToText("rtl");
     });
 
+    it("keeps a Latin tail in reading order inside a right-to-left suggestion", async () => {
+      const mixed = "أعد تشغيل integration tests";
+      await mountPredictionEditor({ singleLine, prediction: mixed });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
+      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
+      const integration = textRect(line, "integration");
+      const tests = textRect(line, "tests");
+      // Isolating the last word in its own box would flip the Latin run to "tests integration".
+      expect(integration.left).toBeLessThan(tests.left);
+      expect(Math.abs(integration.top - tests.top)).toBeLessThan(1);
+    });
+
+    it("keeps the chip beside the last glyph of an unspaced suggestion", async () => {
+      const unspaced =
+        "この長い予測は空白なしで折り返されるので、最後の文字の隣にタブキーが来ます。折り返してもキーは文字から離れません";
+      await mountPredictionEditor({ singleLine, prediction: unspaced }, { width: 240 });
+
+      await expect.poll(() => ghostRows()).toBeGreaterThan(1);
+      expect(overlay()?.textContent).toBe(`${unspaced}Tab`);
+      const { chip, textRows, lastTextRow } = ghostParts();
+      const chipRect = chip.getBoundingClientRect();
+      // The glued run is one line fragment, and the chip sits just after it.
+      expect(textRows).toHaveLength(1);
+      expect(chipRect.top).toBeLessThan(lastTextRow.bottom);
+      expect(chipRect.bottom).toBeGreaterThan(lastTextRow.top);
+      expect(chipRect.left - lastTextRow.right).toBeLessThanOrEqual(16);
+    });
+
     it("shows more than three rows without shortening the suggestion", async () => {
       const longSuggestion =
         "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please";
@@ -390,6 +433,24 @@ describe("ComposerPromptEditor prediction overlay", () => {
         overlay()!.getBoundingClientRect().bottom - 0.5,
       );
       expect(mounted.editor.getAttribute("aria-placeholder")).toBe(longSuggestion);
+    });
+
+    it("bounds a long prediction to the editor's height and keeps its end reachable", async () => {
+      const longSuggestion =
+        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
+      await mountPredictionEditor({ singleLine, prediction: longSuggestion }, { width: 140 });
+
+      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
+      const box = field();
+      // The field scrolls at the editor's own max height instead of growing past it.
+      expect(box.getBoundingClientRect().height).toBeLessThanOrEqual(200.5);
+      expect(overlay()?.textContent).toBe(`${longSuggestion}Tab`);
+
+      box.scrollTop = box.scrollHeight;
+      const chipRect = overlay()!.querySelector("kbd")!.getBoundingClientRect();
+      const boxRect = box.getBoundingClientRect();
+      expect(chipRect.top).toBeGreaterThanOrEqual(boxRect.top - 0.5);
+      expect(chipRect.bottom).toBeLessThanOrEqual(boxRect.bottom + 0.5);
     });
   });
 });
