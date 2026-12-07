@@ -7047,6 +7047,9 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
     ): Effect.Effect<void, ProviderAdapterProcessError> =>
       Effect.gen(function* () {
         context.stopped = true;
+        // Set before the first await: a message arriving during gateway
+        // cancellation must not end the iterator before the tree is captured.
+        context.stopTreeCapturePending = true;
         yield* Deferred.succeed(context.stoppedSignal, undefined);
         yield* cancelPendingEdgeBlockRetry(context);
         yield* cancelAgentGatewayTurn(context.gatewaySessionLease, context.turnState?.turnId);
@@ -7226,7 +7229,14 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         if (sessions.get(context.session.threadId) === context) {
           sessions.delete(context.session.threadId);
         }
-      });
+      }).pipe(
+        // A stop that fails before the capture still releases the stream guard.
+        Effect.ensuring(
+          Effect.sync(() => {
+            context.stopTreeCapturePending = false;
+          }),
+        ),
+      );
 
     const stopSessionInternal = (
       context: ClaudeSessionContext,

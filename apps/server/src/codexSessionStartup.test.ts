@@ -337,6 +337,33 @@ describe("Codex session startup failures", () => {
     await manager.stopAll();
   });
 
+  it("keeps the replacement barrier when post-exit teardown found surviving workers", async () => {
+    const { manager, child, input, teardownProcessTree } = createStartupHarness();
+    await manager.startSession(input);
+
+    teardownProcessTree.mockRejectedValue(
+      new ProviderProcessExitUnprovenError({
+        rootPid: child.pid,
+        rootExited: true,
+        remainingDescendantPids: [42_425],
+        captureComplete: true,
+      }),
+    );
+    child.exit();
+
+    await expect(manager.startSession(input)).rejects.toThrow(
+      "Failed to prove Codex app-server process-tree exit",
+    );
+    expect(spawnProcess).toHaveBeenCalledTimes(1);
+
+    teardownProcessTree.mockResolvedValue({
+      escalated: false,
+      signalErrors: [],
+      capturedBeforeRootExit: false,
+    });
+    await manager.stopAll();
+  });
+
   it("keeps a turn uncertain when stdin closes after accepting its frame", async () => {
     const { manager, child, input } = createStartupHarness();
     await manager.startSession(input);

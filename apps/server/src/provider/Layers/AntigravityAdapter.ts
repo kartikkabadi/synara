@@ -431,15 +431,34 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
               ctx.teardownComplete,
             );
             const teardown = Effect.gen(function* () {
-              yield* Effect.ignore(Scope.close(ctx.scope, Exit.void));
+              const closeExit = yield* Effect.exit(Scope.close(ctx.scope, Exit.void));
+              const cleanupFailure = Exit.isFailure(closeExit)
+                ? (() => {
+                    const cause = Cause.squash(closeExit.cause);
+                    return cause instanceof Error ? cause.message : String(cause);
+                  })()
+                : undefined;
+              if (cleanupFailure !== undefined) {
+                yield* Effect.logWarning("antigravity.acp.teardown_unproven", {
+                  threadId: ctx.threadId,
+                  detail: cleanupFailure,
+                });
+              }
+              // Never drop the observed exit or report it as graceful when the
+              // process tree could not be proven gone.
               yield* offerRuntimeEvent(ctx.lifecycleGeneration, {
                 type: "session.exited",
                 ...(yield* makeEventStamp()),
                 provider: PROVIDER,
                 threadId: ctx.threadId,
                 payload: {
-                  exitKind: options?.exitKind ?? "graceful",
-                  ...(options?.reason ? { reason: options.reason } : {}),
+                  exitKind:
+                    cleanupFailure !== undefined ? "error" : (options?.exitKind ?? "graceful"),
+                  ...(cleanupFailure !== undefined
+                    ? { reason: `Process-tree cleanup failed: ${cleanupFailure}` }
+                    : options?.reason
+                      ? { reason: options.reason }
+                      : {}),
                 },
               });
             }).pipe(Effect.ensuring(completeTeardown));

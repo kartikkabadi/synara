@@ -62,6 +62,7 @@ import { isWindowsShellCommandMissingResult } from "../shell-command-detection.t
 import { parseOpenCodeReasoningOptions } from "./openCodeReasoningOptions.ts";
 import { detectOpenCodeProtocol } from "./openCodeProtocol.ts";
 import { isOpenCodeV2Client, withOpenCodeV2Client } from "./openCodeV2Client.ts";
+import { captureProcessTree, type CapturedProcessTree } from "../platform/processTreeController.ts";
 
 const DEFAULT_OPENCODE_SERVER_TIMEOUT_MS = 20_000;
 const DEFAULT_HOSTNAME = "127.0.0.1";
@@ -948,6 +949,7 @@ const collectStreamAsString = <E>(stream: Stream.Stream<Uint8Array, E>): Effect.
 export interface OpenCodeRuntimeLiveOptions extends ProviderProcessTeardownPreparationOptions {
   readonly netService?: NetServiceShape;
   readonly fetchImpl?: (url: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  readonly captureProcessTree?: typeof captureProcessTree;
 }
 
 const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
@@ -1101,6 +1103,11 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             });
           }
         }
+        const captureServerProcessTree = options?.captureProcessTree ?? captureProcessTree;
+        // A tree captured while the server is alive survives its exit. Closing
+        // the scope after exit cannot recover reparented workers, so teardown
+        // verifies these identities instead.
+        let retainedTree: CapturedProcessTree | undefined;
         const child = yield* spawnProviderProcess(
           {
             // Own the returned native handle before cancellation can resume.
@@ -1110,9 +1117,12 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 Effect.tryPromise({
                   try: async () => {
                     try {
-                      return await teardownEffectProcessTree(
-                        child,
-                        preparedTeardown.teardownProcessTree,
+                      const retained = retainedTree;
+                      const teardownDependencies = retained
+                        ? { captureProcessTree: async () => retained }
+                        : {};
+                      return await teardownEffectProcessTree(child, (input) =>
+                        preparedTeardown.teardownProcessTree(input, teardownDependencies),
                       );
                     } finally {
                       preparedTeardown.dispose();
@@ -1328,6 +1338,15 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           });
         }
 
+        // Preserve process-tree evidence while the server is alive; a later
+        // post-exit scan cannot see reparented workers.
+        retainedTree = yield* Effect.tryPromise(() =>
+          captureServerProcessTree(Number(child.pid)),
+        ).pipe(
+          Effect.map((tree) => (tree.captureComplete === false ? undefined : tree)),
+          Effect.orElseSucceed(() => undefined),
+        );
+
         return {
           url: readyOption.value,
           serverPassword,
@@ -1504,7 +1523,14 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               );
 
               if (Exit.isFailure(startedExit)) {
-                yield* Scope.close(serverScope, Exit.void).pipe(Effect.ignore);
+                const closeExit = yield* Effect.exit(Scope.close(serverScope, Exit.void));
+                if (Exit.isFailure(closeExit)) {
+                  // The startup error carries the exit code and redacted output;
+                  // report the cleanup failure separately instead of replacing it.
+                  yield* Effect.logWarning("opencode.server.startup_cleanup_unproven", {
+                    detail: openCodeRuntimeErrorDetail(Cause.squash(closeExit.cause)),
+                  });
+                }
                 return yield* Effect.failCause(startedExit.cause);
               }
 

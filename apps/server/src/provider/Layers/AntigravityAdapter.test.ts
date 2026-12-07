@@ -76,6 +76,7 @@ function makeControllableRuntime(
     readonly nativeMode?: string;
     readonly ignoredConfigUpdate?: string;
     readonly modelChanged?: (value: string) => Acp.SessionConfigOption | undefined;
+    readonly failScopeClose?: boolean;
   } = {},
 ) {
   const events = Effect.runSync(Queue.unbounded<AcpParsedSessionEvent>());
@@ -175,7 +176,12 @@ function makeControllableRuntime(
       }),
   };
   const makeRuntime = ((input: AntigravityAcpRuntimeInput) =>
-    Effect.sync(() => {
+    Effect.gen(function* () {
+      if (options.failScopeClose) {
+        // Registered on the adapter's session scope, so its close reports a
+        // cleanup failure exactly like an unproven process-tree teardown.
+        yield* Effect.addFinalizer(() => Effect.die(new Error("process-tree cleanup unproven")));
+      }
       runtimeInputs.push(input);
       return runtime;
     })) as unknown as NonNullable<AntigravityAdapterDependencies["makeRuntime"]>;
@@ -1398,6 +1404,28 @@ describe("Antigravity ACP adapter", () => {
       ],
     ]);
     expect(JSON.stringify(warnings)).not.toContain("fixture prompt");
+  });
+
+  it("publishes the observed exit when session cleanup is unproven", async () => {
+    const fake = makeControllableRuntime({ failScopeClose: true });
+    const events = await runWithAdapter({ makeRuntime: fake.makeRuntime }, (adapter) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.makeUnsafe("thread-agy-unproven-exit");
+        const collector = yield* adapter.streamEvents.pipe(
+          Stream.takeUntil((event) => event.type === "session.exited"),
+          Stream.runCollect,
+          Effect.forkChild,
+        );
+        yield* adapter.startSession(startInput(threadId));
+        yield* fake.exit;
+        return yield* Fiber.join(collector).pipe(Effect.timeout("3 seconds"));
+      }),
+    );
+    const exited = Array.from(events).find((event) => event.type === "session.exited");
+    expect(exited?.payload).toMatchObject({
+      exitKind: "error",
+      reason: expect.stringContaining("Process-tree cleanup failed"),
+    });
   });
 
   it("refuses to replace a conversation it could not resume", async () => {

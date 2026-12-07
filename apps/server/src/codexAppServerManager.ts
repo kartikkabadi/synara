@@ -945,7 +945,15 @@ function spawnCodexAppServer(input: {
 function isPostExitTeardownUnproven(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; current instanceof Error && depth < 8; depth += 1) {
-    if (current instanceof ProviderProcessExitUnprovenError) return current.rootExited;
+    if (current instanceof ProviderProcessExitUnprovenError) {
+      // Known survivors keep the replacement barrier and their identities in
+      // the stored error. Unknown or empty captures after root exit cannot be
+      // retried into proof, so they must not block recovery forever.
+      return (
+        current.rootExited &&
+        (current.remainingDescendantPids === null || current.remainingDescendantPids.length === 0)
+      );
+    }
     current = current.cause;
   }
   return false;

@@ -131,7 +131,8 @@ export function prepareProviderProcessTeardown(
   return {
     ...(waitUntilReady ? { waitUntilReady } : {}),
     teardownProcessTree: windowsObserver
-      ? (input) => teardown(input, { windowsProcessSnapshotObserver: windowsObserver })
+      ? (input, dependencies) =>
+          teardown(input, { ...dependencies, windowsProcessSnapshotObserver: windowsObserver })
       : teardown,
     dispose: () => {
       if (disposed) return;

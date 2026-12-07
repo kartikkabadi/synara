@@ -38,6 +38,7 @@ import {
   openCodeBinarySearchDirectories,
 } from "./providerBinaryResolution.ts";
 import type { TeardownProcessChildrenSnapshotObserver } from "../platform/windowsProcessSnapshot.ts";
+import type { CapturedProcessTree } from "../platform/processTreeController.ts";
 
 const encoder = new TextEncoder();
 let testHome: string;
@@ -171,7 +172,11 @@ function openCodeRuntimePoolTestLayer(state: {
   killUrls: Array<string>;
   readyPrefix?: string;
   exitCodes?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
-  teardown?: (rootPid: number) => Promise<{ escalated: boolean; signalErrors: Error[] }>;
+  captureProcessTree?: (rootPid: number) => Promise<CapturedProcessTree>;
+  teardown?: (
+    rootPid: number,
+    dependencies?: { captureProcessTree?: (rootPid: number) => Promise<CapturedProcessTree> },
+  ) => Promise<{ escalated: boolean; signalErrors: Error[] }>;
 }) {
   const processUrls = new Map<number, string>();
   return Layer.merge(
@@ -183,9 +188,10 @@ function openCodeRuntimePoolTestLayer(state: {
         findAvailablePort: () => Effect.succeed(59_000),
       },
       fetchImpl: legacyProbeResponse,
-      teardownProcessTree: async ({ rootPid }) => {
-        if (state.teardown) return state.teardown(rootPid);
-        const url = processUrls.get(rootPid);
+      ...(state.captureProcessTree ? { captureProcessTree: state.captureProcessTree } : {}),
+      teardownProcessTree: async (input, dependencies) => {
+        if (state.teardown) return state.teardown(input.rootPid, dependencies);
+        const url = processUrls.get(input.rootPid);
         if (url) state.killUrls.push(url);
         return { escalated: false, signalErrors: [] };
       },
@@ -545,6 +551,32 @@ describe("OpenCodeRuntime startup diagnostics", () => {
     expect(error.detail).toContain('OpenCode ready prefix: "server listening"');
     expect(error.detail).toContain("stdout:\nbooting custom OpenCode wrapper");
     expect(error.detail).toContain("stderr:\nloading provider credentials");
+  });
+
+  it("keeps the startup error primary when failed server cleanup is unproven", async () => {
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      readyPrefix: "never-ready",
+      exitCodes: [Effect.succeed(1 as ChildProcessSpawner.ExitCode)],
+      teardown: async () => {
+        throw new Error("root exited before capture");
+      },
+    };
+
+    const error = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          return yield* runtime
+            .connectToOpenCodeServer({ binaryPath: "opencode" })
+            .pipe(Effect.flip);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+
+    expect(OpenCodeRuntimeError.is(error)).toBe(true);
+    expect(error.detail).toContain("exited before startup completed");
   });
 
   it("accepts the OpenCode 2.x server startup marker", async () => {
@@ -1586,6 +1618,60 @@ describe("OpenCodeRuntime local server pool", () => {
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
     expect(Exit.isSuccess(outcome)).toBe(true);
+  });
+
+  it("releases a pooled key after its root exits when retained evidence proves cleanup", async () => {
+    const exit = Effect.runSync(Deferred.make<ChildProcessSpawner.ExitCode>());
+    const teardownDone = Effect.runSync(Deferred.make<void>());
+    const retainedTree: CapturedProcessTree = {
+      descendants: [{ pid: 59_001, command: "opencode-worker" }],
+      captureComplete: true,
+    };
+    const capturedTrees: Array<unknown> = [];
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      exitCodes: [Deferred.await(exit)],
+      captureProcessTree: async () => retainedTree,
+      teardown: async (
+        rootPid: number,
+        dependencies?: { captureProcessTree?: (rootPid: number) => Promise<CapturedProcessTree> },
+      ) => {
+        const capture = dependencies?.captureProcessTree;
+        if (!capture) throw new Error("root exited before its tree was captured");
+        capturedTrees.push(await capture(rootPid));
+        Effect.runSync(Deferred.succeed(teardownDone, undefined));
+        return { escalated: false, signalErrors: [] };
+      },
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          const first = yield* runtime
+            .connectToOpenCodeServer({ binaryPath: "opencode" })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+          expect(first.url).toBe("http://127.0.0.1:59000");
+
+          yield* Deferred.succeed(exit, 0 as ChildProcessSpawner.ExitCode);
+          yield* Deferred.await(teardownDone);
+
+          // The dead server is not reused; the key is free for a fresh one.
+          const secondScope = yield* Scope.make();
+          const second = yield* runtime
+            .connectToOpenCodeServer({ binaryPath: "opencode" })
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+          expect(second.url).toBe("http://127.0.0.1:59001");
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
+          expect(capturedTrees).toEqual([retainedTree]);
+
+          yield* Scope.close(firstScope, Exit.void);
+          yield* Scope.close(secondScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
   });
 
   it("isolates same-cwd owners and closes private servers immediately on release", async () => {
