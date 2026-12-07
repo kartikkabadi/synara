@@ -90,6 +90,7 @@
     "vitest": "catalog:"
   },
   "overrides": {
+    "@earendil-works/pi-coding-agent>undici": "8.12.2",
     "@effect/platform-node-shared>effect": "catalog:",
     "@effect/platform-node>effect": "catalog:",
     "@effect/sql-sqlite-bun>effect": "catalog:",
@@ -102,12 +103,11 @@
     "hono": "^4.12.25",
     "ip-address": "^10.2.0",
     "joi": "^18.2.1",
+    "katex": "^0.18.2",
     "lodash": "^4.18.1",
-    "micromark-extension-math>katex": "^0.18.2",
     "postcss": "^8.5.10",
     "protobufjs": "^7.6.3",
     "qs": "^6.15.2",
-    "rehype-katex>katex": "^0.18.2",
     "seroval": "^1.8.5",
     "seroval-plugins": "^1.8.1",
     "smol-toml": "^1.6.1",
