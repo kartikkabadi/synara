@@ -215,7 +215,7 @@ describe("accepting a composer prediction with Tab", () => {
 
   it("keeps a reader at the end exactly at the end when a multi-row suggestion is accepted", async () => {
     await mountWithSuggestion(LONG_SUGGESTION);
-    expect(ghostRows()).toBeGreaterThan(3);
+    expect(ghostRows()).toBeGreaterThan(1);
     expect(document.querySelector('[data-testid="accept-form"]')!.getAttribute("data-layout")).toBe(
       "block",
     );

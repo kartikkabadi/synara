@@ -258,11 +258,11 @@ function ghostParts() {
   const range = document.createRange();
   range.selectNodeContents(tail);
   const textRows = Array.from(range.getClientRects());
-  return { box, chip, lastTextRow: textRows[textRows.length - 1]! };
+  return { box, chip, textRows, lastTextRow: textRows[textRows.length - 1]! };
 }
 
 /** The chip is fully inside the ghost and sits after the last word, never over it. */
-function expectChipAttachedToText() {
+function expectChipAttachedToText(direction: "ltr" | "rtl" = "ltr") {
   const { box, chip, lastTextRow } = ghostParts();
   const boxRect = box.getBoundingClientRect();
   const chipRect = chip.getBoundingClientRect();
@@ -270,7 +270,8 @@ function expectChipAttachedToText() {
   expect(chipRect.bottom).toBeLessThanOrEqual(boxRect.bottom + 0.5);
   expect(chipRect.top).toBeLessThan(lastTextRow.bottom);
   expect(chipRect.bottom).toBeGreaterThan(lastTextRow.top);
-  expect(chipRect.left).toBeGreaterThanOrEqual(lastTextRow.right);
+  if (direction === "ltr") expect(chipRect.left).toBeGreaterThanOrEqual(lastTextRow.right);
+  else expect(chipRect.right).toBeLessThanOrEqual(lastTextRow.left);
 }
 
 describe("ComposerPromptEditor prediction overlay", () => {
@@ -352,7 +353,26 @@ describe("ComposerPromptEditor prediction overlay", () => {
 
       await expect.poll(() => ghostRows()).toBe(2);
       expect(overlay()?.textContent).toBe(`${prediction}Tab`);
+      const { textRows, lastTextRow } = ghostParts();
+      const leading = document.createRange();
+      leading.setStart(line, 0);
+      leading.setEndBefore(box.querySelector("[data-prediction-tail]")!);
+      const leadingRows = Array.from(leading.getClientRects());
+      // The last word stayed whole and moved below the leading text, not split under the chip.
+      expect(textRows).toHaveLength(1);
+      expect(lastTextRow.top).toBeGreaterThanOrEqual(
+        leadingRows[leadingRows.length - 1]!.bottom - 0.5,
+      );
       expectChipAttachedToText();
+    });
+
+    it("keeps the Tab chip after the last word in a right-to-left suggestion", async () => {
+      const rtlPrediction = "أعد تشغيل هذا الاختبار.";
+      await mountPredictionEditor({ singleLine, prediction: rtlPrediction });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${rtlPrediction}Tab`);
+      expect(ghostRows()).toBe(1);
+      expectChipAttachedToText("rtl");
     });
 
     it("shows more than three rows without shortening the suggestion", async () => {
