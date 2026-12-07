@@ -447,14 +447,12 @@ export async function captureProcessTree(
     let snapshot = await captureProcessChildrenMap(
       ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS - PROCESS_TREE_SCAN_TIMEOUT_MS,
     );
-    let retried = false;
     for (const delay of [50, 100]) {
       if (typeof snapshot !== "string" || performance.now() + delay >= deadline) break;
       await new Promise<void>((resolve) => setTimeout(resolve, delay));
       // execFile rejects fractional timeouts, so round down and skip empty budget.
       const remainingMs = Math.floor(deadline - performance.now());
       if (remainingMs < 1) break;
-      retried = true;
       snapshot = await captureProcessChildrenMap(
         Math.min(remainingMs, PROCESS_TREE_SCAN_TIMEOUT_MS),
       );
@@ -462,16 +460,15 @@ export async function captureProcessTree(
     if (typeof snapshot === "string") {
       return { descendants: [], captureComplete: false, captureError: snapshot };
     }
-    if (retried) {
-      // The root may have exited between failed scans and had its children
-      // reparented. Judge it from the same snapshot that captured the tree:
-      // a zombie is rejected, but an exit after the scan keeps the descendants.
-      const rootPresent =
-        snapshot.childrenByParentPid.has(rootPid) ||
-        processesByPid(snapshot.childrenByParentPid).has(rootPid);
-      if (!rootPresent || snapshot.exitedPids.has(rootPid)) {
-        return { descendants: [], captureComplete: false };
-      }
+    // The root may have exited before or between scans and had its children
+    // reparented. Judge it from the same snapshot that captured the tree: an
+    // absent or zombie root is unproven, while an exit after the scan keeps
+    // the descendants it captured.
+    const rootPresent =
+      snapshot.childrenByParentPid.has(rootPid) ||
+      processesByPid(snapshot.childrenByParentPid).has(rootPid);
+    if (!rootPresent || snapshot.exitedPids.has(rootPid)) {
+      return { descendants: [], captureComplete: false };
     }
     return capturedTreeFromChildrenMap(rootPid, snapshot.childrenByParentPid);
   }

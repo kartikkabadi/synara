@@ -141,33 +141,40 @@ describe("asynchronous POSIX process capture", () => {
     },
   );
 
-  it.each([
-    {
-      case: "the root is gone",
-      stdout: "1 0 S Sun Dec 6 12:00:00 2026 launchd",
-      expected: { descendants: [], captureComplete: false },
-    },
-    {
-      case: "the root is a zombie",
-      stdout: "100 1 Z Sun Dec 6 12:00:00 2026 root",
-      expected: { descendants: [], captureComplete: false },
-    },
-    {
-      case: "the root is alive",
-      stdout: "100 1 S Sun Dec 6 12:00:00 2026 root\n101 100 S Sun Dec 6 12:00:00 2026 worker",
-      expected: {
-        descendants: [{ pid: 101, command: "worker", startedAt: "Sun Dec 6 12:00:00 2026" }],
-        captureComplete: true,
-      },
-    },
-  ])(
-    "requires a live root in a snapshot taken after failed scans ($case)",
-    async ({ stdout, expected }) => {
+  it.each(
+    [
+      { failedScans: 0, context: "first scan" },
+      { failedScans: 2, context: "after failed scans" },
+    ].flatMap(({ failedScans, context }) =>
+      [
+        {
+          case: "the root is gone",
+          stdout: "1 0 S Sun Dec 6 12:00:00 2026 launchd",
+          expected: { descendants: [], captureComplete: false },
+        },
+        {
+          case: "the root is a zombie",
+          stdout: "100 1 Z Sun Dec 6 12:00:00 2026 root",
+          expected: { descendants: [], captureComplete: false },
+        },
+        {
+          case: "the root is alive",
+          stdout: "100 1 S Sun Dec 6 12:00:00 2026 root\n101 100 S Sun Dec 6 12:00:00 2026 worker",
+          expected: {
+            descendants: [{ pid: 101, command: "worker", startedAt: "Sun Dec 6 12:00:00 2026" }],
+            captureComplete: true,
+          },
+        },
+      ].map((rootCase) => ({ ...rootCase, failedScans, context })),
+    ),
+  )(
+    "requires a live root in a snapshot ($context, $case)",
+    async ({ failedScans, stdout, expected }) => {
       vi.useFakeTimers();
       const scan = vi
         .spyOn(processRuntime, "execProcessFile")
         .mockImplementation((_command, _args, _options, callback) => {
-          if (scan.mock.calls.length <= 2) {
+          if (scan.mock.calls.length <= failedScans) {
             callback(Object.assign(new Error("spawn ps"), { code: "ENOENT" }), "", "");
           } else {
             callback(null, stdout, "");
@@ -177,7 +184,7 @@ describe("asynchronous POSIX process capture", () => {
       const pending = captureProcessTree(100, { platform: "darwin" });
       await vi.runAllTimersAsync();
       await expect(pending).resolves.toEqual(expected);
-      expect(scan).toHaveBeenCalledTimes(3);
+      expect(scan).toHaveBeenCalledTimes(failedScans + 1);
     },
   );
 
