@@ -335,6 +335,20 @@ describe("ComposerPromptEditor prediction overlay", () => {
     expect(mounted.editor.getAttribute("aria-placeholder")).toBe("Write a message");
   });
 
+  it("leaves a plain draft's scroll position alone when the field resizes", async () => {
+    const mounted = await mountEditor({ value: "one\ntwo\nthree\nfour", cursor: 3 });
+    const box = mounted.editor.parentElement!;
+    box.style.maxHeight = "40px";
+    box.style.overflowY = "auto";
+    await settleSelection();
+
+    box.scrollTop = 0;
+    box.style.width = "160px";
+    await settleSelection();
+    // Without a prediction there is nothing to keep at the end.
+    expect(box.scrollTop).toBe(0);
+  });
+
   it("hides the ghost text once the editor has content", async () => {
     const mounted = await mountEditor({ value: "", cursor: 0, prediction });
     await expect.poll(() => overlay()).not.toBeNull();
@@ -461,6 +475,15 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expectChipAttachedToText("rtl");
     });
 
+    it("keeps the chip after a final number in a right-to-left prediction", async () => {
+      const numbered = "أعد الاختبار 123";
+      await mountPredictionEditor({ singleLine, prediction: numbered });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${numbered}Tab`);
+      // The number has no strong direction of its own: the sentence's RTL run decides.
+      expectChipAttachedToText("rtl");
+    });
+
     it("keeps a Latin tail in reading order inside a right-to-left suggestion", async () => {
       const mixed = "أعد تشغيل integration tests";
       await mountPredictionEditor({ singleLine, prediction: mixed });
@@ -519,6 +542,17 @@ describe("ComposerPromptEditor prediction overlay", () => {
       const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
       // The path stays one group instead of splitting before .ts.
       expect(textRect(line, "src/変更.ts").height).toBeLessThan(lineHeightOf(overlay()!) * 1.5);
+      expectChipAttachedToText("ltr");
+    });
+
+    it("keeps a mixed-script bare filename with the chip", async () => {
+      const mixed = "Open the file 更新履歴.ts";
+      await mountPredictionEditor({ singleLine, prediction: mixed }, { width: 200 });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
+      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
+      // The whole filename stays one group instead of leaving 更新履 behind.
+      expect(textRect(line, "更新履歴.ts").height).toBeLessThan(lineHeightOf(overlay()!) * 1.5);
       expectChipAttachedToText("ltr");
     });
 

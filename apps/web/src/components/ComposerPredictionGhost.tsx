@@ -37,7 +37,13 @@ function predictionTailStart(suggestion: string): number {
   while (runStart > 0 && UNSPACED_SCRIPT.test(glyphs[runStart - 1]!.segment) === unspaced) {
     runStart -= 1;
   }
-  return unspaced ? end - last.segment.length : wordStart + glyphs[runStart]!.index;
+  if (unspaced) return end - last.segment.length;
+  // A bare filename keeps its stem too: an extension-only run would leave it behind.
+  const run = word.slice(glyphs[runStart]!.index);
+  if (/^(\.[\p{L}\d]+)+$/u.test(run)) {
+    while (runStart > 0 && UNSPACED_SCRIPT.test(glyphs[runStart - 1]!.segment)) runStart -= 1;
+  }
+  return wordStart + glyphs[runStart]!.index;
 }
 
 /** The fonts that decide the tail's width: the suggestion text's and the chip's. */
@@ -78,15 +84,20 @@ export function ComposerPredictionGhost({
     const tail = tailRef.current;
     if (!tail) return;
     // Resolve the ending run with the browser's bidi rule (dir="auto"), which knows every
-    // right-to-left script; a letter-range heuristic does not.
+    // right-to-left script; a letter-range heuristic does not. A run with no strong
+    // character keeps the paragraph's direction, so compare it with a forced RTL probe.
     const probe = document.createElement("span");
     probe.dir = "auto";
-    probe.textContent = suggestion.slice(tailStart, tailEnd);
     probe.style.cssText = "position: absolute; visibility: hidden; white-space: pre;";
     tail.append(probe);
-    const resolved = getComputedStyle(probe).direction;
+    const resolve = (text: string) => {
+      probe.textContent = text;
+      return getComputedStyle(probe).direction;
+    };
+    const text = suggestion.slice(tailStart, tailEnd);
+    const own = resolve(text);
+    const next = own === resolve(`${text}\u200F`) ? (own === "rtl" ? "rtl" : "ltr") : null;
     probe.remove();
-    const next = resolved === "rtl" ? "rtl" : "ltr";
     setTailDirection((current) => (current === next ? current : next));
   }, [suggestion, tailEnd, tailStart]);
 

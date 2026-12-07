@@ -1026,7 +1026,7 @@ function ComposerPromptEditorInner({
   const predictionAtEndRef = useRef(true);
   useLayoutEffect(() => {
     const box = predictionBoxRef.current;
-    if (!box) return;
+    if (!box || !prediction) return;
     predictionAtEndRef.current = true;
     const keepAtEnd = () => {
       if (predictionAtEndRef.current) box.scrollTop = box.scrollHeight;
