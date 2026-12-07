@@ -500,6 +500,62 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expect(gap).toBeGreaterThanOrEqual(0);
       expect(gap).toBeLessThanOrEqual(16);
     });
+
+    it("keeps the editable line in view while the preview scrolls", async () => {
+      const longSuggestion =
+        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
+      const mounted = await mountPredictionEditor(
+        { singleLine, prediction: longSuggestion },
+        { width: 140 },
+      );
+      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
+      mounted.editor.focus();
+      await settleSelection();
+
+      const boxRect = field().getBoundingClientRect();
+      const editorRect = mounted.editor.getBoundingClientRect();
+      // The editable line stays pinned at the top instead of scrolling out of the field.
+      expect(editorRect.top).toBeGreaterThanOrEqual(boxRect.top - 0.5);
+      expect(editorRect.top).toBeLessThanOrEqual(boxRect.bottom);
+      // The Tab hint is visible at the same time.
+      const chipRect = overlay()!.querySelector("kbd")!.getBoundingClientRect();
+      expect(chipRect.top).toBeGreaterThanOrEqual(boxRect.top - 0.5);
+      expect(chipRect.bottom).toBeLessThanOrEqual(boxRect.bottom + 0.5);
+    });
+
+    it("keeps the preview at its end after a reflow only while it was there", async () => {
+      const longSuggestion =
+        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
+      await mountPredictionEditor({ singleLine, prediction: longSuggestion }, { width: 480 });
+      const box = field();
+      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
+      await expect.poll(() => ghostRows()).toBeGreaterThan(3);
+      expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+
+      // Narrowing adds rows: a reader at the end stays at the end.
+      box.style.width = "200px";
+      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+
+      // A reader who scrolled up is not pulled away by the next reflow.
+      box.scrollTop = 0;
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      box.style.width = "198px";
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      expect(box.scrollTop).toBe(0);
+    });
+
+    it("moves a hyphenated final word with the chip instead of leaving a prefix", async () => {
+      const hyphenated = "Walk through the setup end-to-end";
+      await mountPredictionEditor({ singleLine, prediction: hyphenated });
+      const { box, chip } = ghostParts();
+      const line = box.querySelector("[data-prediction-line]")!;
+      box.style.width = `${Math.ceil(line.getBoundingClientRect().width - chip.getBoundingClientRect().width / 2)}px`;
+
+      await expect.poll(() => ghostRows()).toBe(2);
+      const { textRows } = ghostParts();
+      // The whole final word moved with the chip; no "end-to-" is left on the previous row.
+      expect(new Set(textRows.map((row) => Math.round(row.top))).size).toBe(1);
+    });
   });
 });
 

@@ -1020,13 +1020,24 @@ function ComposerPromptEditorInner({
     }
   }, [disabled, editor, isEditable]);
 
-  // A prediction longer than the field's cap scrolls: open at its end, where the Tab hint
-  // is, the way the editor follows its caret. The full suggestion stays one scroll away.
+  // A prediction longer than the field's cap scrolls. Open at its end, where the Tab hint
+  // is, and keep it there after a reflow only while the reader is already at the end.
   const predictionBoxRef = useRef<HTMLDivElement>(null);
+  const predictionAtEndRef = useRef(true);
   useLayoutEffect(() => {
     const box = predictionBoxRef.current;
-    if (box) box.scrollTop = box.scrollHeight;
-  }, [prediction, singleLine]);
+    if (!box) return;
+    predictionAtEndRef.current = true;
+    const keepAtEnd = () => {
+      if (predictionAtEndRef.current) box.scrollTop = box.scrollHeight;
+    };
+    keepAtEnd();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(keepAtEnd);
+    const line = box.querySelector("[data-prediction-line]");
+    if (line) observer.observe(line);
+    return () => observer.disconnect();
+  }, [prediction]);
 
   useLayoutEffect(() => {
     const normalizedCursor = clampCollapsedComposerCursor(value, cursor);
@@ -1251,6 +1262,10 @@ function ComposerPromptEditorInner({
       <div
         ref={predictionBoxRef}
         className={cn("relative", prediction && "grid max-h-[200px] overflow-y-auto")}
+        onScroll={(event) => {
+          const box = event.currentTarget;
+          predictionAtEndRef.current = box.scrollHeight - box.clientHeight - box.scrollTop <= 1;
+        }}
       >
         <PlainTextPlugin
           contentEditable={
@@ -1261,9 +1276,9 @@ function ComposerPromptEditorInner({
                 COMPOSER_EDITOR_MIN_HEIGHT_CLASS_NAME,
                 COMPOSER_EDITOR_CONTENT_RESET_CLASS_NAME,
                 singleLine && "min-h-[1lh]",
-                // Stretch over the ghost so every visible preview row stays clickable and
-                // focusable while the field scrolls; an empty editor has nothing to cap.
-                prediction && "col-start-1 row-start-1 max-h-none",
+                // Pin the editable line over the scrolling preview: the caret stays visible,
+                // and every visible row still hit-tests to the editor.
+                prediction && "sticky top-0 col-start-1 row-start-1",
                 className,
               )}
               data-testid="composer-editor"

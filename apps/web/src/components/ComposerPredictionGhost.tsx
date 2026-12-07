@@ -5,6 +5,8 @@
 // Layer: Composer UI
 // Exports: ComposerPredictionGhost
 
+import { useLayoutEffect, useRef, useState } from "react";
+
 import { COMPOSER_PREDICTION_ACCEPT_KEY_LABEL } from "~/lib/composerPrediction";
 import { cn } from "~/lib/utils";
 import {
@@ -37,17 +39,42 @@ export function ComposerPredictionGhost({
   suggestion: string;
   className?: string | undefined;
 }) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const wholeWidthRef = useRef(0);
+  // The tail is one unbreakable run while it fits the field; only a wider one splits.
+  const [tailFit, setTailFit] = useState({ source: suggestion, split: false });
+  const splitTail = tailFit.source === suggestion && tailFit.split;
+
   const tailStart = predictionTailStart(suggestion);
   const tailEnd = suggestion.trimEnd().length;
-  // The chip is glued to the tail's last glyph, not the whole tail: an oversized final
-  // token can still wrap anywhere, and the chip follows its last fragment.
   let glyphStart = tailEnd;
   for (const { index } of graphemeSegmenter.segment(suggestion.slice(tailStart, tailEnd))) {
     glyphStart = tailStart + index;
   }
 
+  useLayoutEffect(() => {
+    const box = boxRef.current;
+    if (!box) return;
+    const check = () => {
+      if (box.clientWidth <= 0) return;
+      if (!splitTail) {
+        if (box.scrollWidth <= box.clientWidth + 1) return;
+        wholeWidthRef.current = box.scrollWidth;
+        setTailFit({ source: suggestion, split: true });
+      } else if (box.clientWidth >= wholeWidthRef.current) {
+        setTailFit({ source: suggestion, split: false });
+      }
+    };
+    check();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(check);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, [suggestion, splitTail]);
+
   return (
     <div
+      ref={boxRef}
       dir="auto"
       className={cn(
         "pointer-events-none min-w-0 wrap-anywhere",
@@ -60,9 +87,9 @@ export function ComposerPredictionGhost({
       <span className={COMPOSER_PLACEHOLDER_TEXT_CLASS_NAME} data-prediction-line="">
         {suggestion.slice(0, tailStart)}
         <span data-prediction-tail="">
-          {suggestion.slice(tailStart, glyphStart)}
+          {splitTail ? suggestion.slice(tailStart, glyphStart) : null}
           <span className="whitespace-nowrap">
-            {suggestion.slice(glyphStart, tailEnd)}
+            {suggestion.slice(splitTail ? glyphStart : tailStart, tailEnd)}
             {suggestion.slice(tailEnd)}
             <span className="ms-1.5 inline-flex h-[1lh] items-center align-top">
               <ShortcutKbd
