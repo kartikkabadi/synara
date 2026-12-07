@@ -113,6 +113,7 @@ import { assertCodexWorkingDirectoryExists } from "./codexWorkingDirectory.ts";
 import { startEventLoopDeadline } from "./eventLoopDeadline.ts";
 import { executableIdentity, resolveExecutable } from "./executableLookup.ts";
 import {
+  ProviderProcessExitUnprovenError,
   teardownChildProcessTree,
   teardownProviderProcessTree,
 } from "./provider/supervisedProcessTeardown.ts";
@@ -941,6 +942,15 @@ function spawnCodexAppServer(input: {
   );
 }
 
+function isPostExitTeardownUnproven(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; current instanceof Error && depth < 8; depth += 1) {
+    if (current instanceof ProviderProcessExitUnprovenError) return current.rootExited;
+    current = current.cause;
+  }
+  return false;
+}
+
 export function normalizeCodexModelSlug(
   model: string | undefined | null,
   preferredId?: string,
@@ -1442,7 +1452,23 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     try {
       const existing = this.sessions.get(threadId);
       if (existing) {
-        await this.stopSession(threadId);
+        try {
+          await this.stopSession(threadId);
+        } catch (error) {
+          // A snapshot taken after the app-server exited can never be retried
+          // into proof: its workers are already reparented. Record the
+          // uncertainty but do not block recovery forever on the same scan.
+          if (!isPostExitTeardownUnproven(error)) {
+            throw error;
+          }
+          log.warn("codex app-server cleanup unproven after exit; starting a replacement", {
+            threadId,
+            error,
+          });
+          if (this.sessions.get(threadId) === existing) {
+            this.sessions.delete(threadId);
+          }
+        }
       }
       previousSessionStopped = true;
 

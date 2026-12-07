@@ -124,6 +124,8 @@ interface PooledOpenCodeServer {
   refCount: number;
   /** False once the server root exits; the entry is never handed out again. */
   reusable: boolean;
+  /** A failed scope close. Effect already closed the scope, so it is final. */
+  cleanupFailure?: Exit.Exit<void>;
   idleCloseFiber: Fiber.Fiber<void, never> | null;
   exitWatchFiber: Fiber.Fiber<void, never> | null;
 }
@@ -1367,7 +1369,18 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         yield* Fiber.interrupt(exitWatchFiber).pipe(Effect.ignore);
       }
 
-      yield* Scope.close(pooledServer.scope, Exit.void);
+      if (pooledServer.cleanupFailure !== undefined) {
+        // The failed close already marked the scope closed. A second close is a
+        // no-op success and cannot re-prove the tree, so keep the entry.
+        return;
+      }
+
+      const closeExit = yield* Effect.exit(Scope.close(pooledServer.scope, Exit.void));
+      if (Exit.isFailure(closeExit)) {
+        pooledServer.cleanupFailure = closeExit;
+        pooledServer.reusable = false;
+        return yield* Effect.failCause(closeExit.cause);
+      }
       yield* detachPooledServer(pooledServer);
     });
 
@@ -1410,7 +1423,14 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 return;
               }
               pooledServer.exitWatchFiber = null;
-              yield* Scope.close(pooledServer.scope, Exit.void);
+              const closeExit = yield* Effect.exit(Scope.close(pooledServer.scope, Exit.void));
+              if (Exit.isFailure(closeExit)) {
+                // Keep the entry: the scope is closed, so no later close can
+                // re-prove the tree, and a replacement must stay blocked.
+                pooledServer.cleanupFailure = closeExit;
+                pooledServer.reusable = false;
+                return;
+              }
               yield* detachPooledServer(pooledServer);
             }),
           );

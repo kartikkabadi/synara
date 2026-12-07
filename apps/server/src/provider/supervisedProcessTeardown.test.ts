@@ -108,6 +108,56 @@ describe("teardownProviderProcessTree", () => {
     }
   });
 
+  it("terms only retained Windows descendants whose identity still matches", async () => {
+    const rootExit = deferred<void>();
+    // The pid 92 row is a different process that reused the captured pid.
+    const current = new Map([
+      [
+        91,
+        [
+          { pid: 92, command: "unrelated.exe", startedAt: "reused" },
+          { pid: 93, command: "worker.exe", startedAt: "worker-start" },
+        ],
+      ],
+    ]);
+    const observer: TeardownProcessChildrenSnapshotObserver = {
+      capture: vi.fn(async () => current),
+      captureWithin: vi.fn(async () => current),
+      retryDelayMs: () => 0,
+      dispose: vi.fn(),
+    };
+    const signals: Array<{ tree: CapturedProcessTree; includeRootTree: boolean | undefined }> = [];
+    const signal = vi
+      .spyOn(defaultProcessTreeKiller, "signal")
+      .mockImplementation(({ tree, includeRootTree }) => {
+        signals.push({ tree, includeRootTree });
+        rootExit.resolve(undefined);
+        current.clear();
+      });
+    try {
+      const result = await teardownProviderProcessTree(
+        { rootPid: 91, rootExited: rootExit.promise, termGraceMs: 50, forceExitMs: 50 },
+        {
+          platform: "win32",
+          windowsProcessSnapshotObserver: observer,
+          captureProcessTree: async () => ({
+            descendants: [
+              { pid: 92, command: "worker.exe", startedAt: "worker-start" },
+              { pid: 93, command: "worker.exe", startedAt: "worker-start" },
+            ],
+            captureComplete: true,
+          }),
+          ...deterministicClock(),
+        },
+      );
+      expect(result.escalated).toBe(false);
+      expect(signals[0]?.tree.descendants.map((descendant) => descendant.pid)).toEqual([93]);
+    } finally {
+      signal.mockRestore();
+      observer.dispose();
+    }
+  });
+
   it("keeps failed borrowed Windows snapshots unproven after the root exits", async () => {
     const observer: TeardownProcessChildrenSnapshotObserver = {
       capture: vi.fn(async () => null),

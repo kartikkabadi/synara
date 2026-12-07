@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CodexAppServerManager } from "./codexAppServerManager.ts";
 import { CodexSessionStartError } from "./codexErrorClassification.ts";
+import { ProviderProcessExitUnprovenError } from "./provider/supervisedProcessTeardown.ts";
 import { ServerConfig } from "./config.ts";
 import { AGENT_GATEWAY_NO_CAPABILITIES } from "./agentGateway/sessionLease.ts";
 import { classifyProviderAttemptOutcome } from "./orchestration/Layers/ProviderCommandReactor.ts";
@@ -293,6 +294,43 @@ describe("Codex session startup failures", () => {
     expect(sessions.has(input.threadId)).toBe(true);
     finishTeardown?.();
     await vi.waitFor(() => expect(sessions.has(input.threadId)).toBe(false));
+  });
+
+  it("recovers a new start when post-exit cleanup cannot be retried into proof", async () => {
+    const { manager, child, input, teardownProcessTree } = createStartupHarness();
+    await manager.startSession(input);
+
+    teardownProcessTree.mockRejectedValue(
+      new ProviderProcessExitUnprovenError({
+        rootPid: child.pid,
+        rootExited: true,
+        remainingDescendantPids: null,
+        captureComplete: false,
+      }),
+    );
+    child.exit();
+
+    const replacement = new FakeCodexChild();
+    replacement.stdin.on("data", (chunk: Buffer) => {
+      const request = JSON.parse(chunk.toString()) as { id?: number };
+      if (request.id === undefined) return;
+      queueMicrotask(() => {
+        replacement.stdout.write(
+          `${JSON.stringify({ id: request.id, result: { thread: { id: "native-thread-2" } } })}\n`,
+        );
+      });
+    });
+    vi.mocked(spawnProcess).mockReturnValueOnce(
+      replacement as unknown as ChildProcessWithoutNullStreams,
+    );
+
+    await expect(manager.startSession(input)).resolves.toMatchObject({
+      threadId: input.threadId,
+    });
+    expect(spawnProcess).toHaveBeenCalledTimes(2);
+
+    teardownProcessTree.mockResolvedValue({ escalated: false, signalErrors: [] });
+    await manager.stopAll();
   });
 
   it("keeps a turn uncertain when stdin closes after accepting its frame", async () => {

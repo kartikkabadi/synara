@@ -6541,6 +6541,72 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
+  it.effect("keeps the Claude message stream open until the stop capture finishes", () => {
+    const query = new FakeClaudeQuery();
+    const captureStarted = Deferred.makeUnsafe<void>();
+    const finishCapture = Deferred.makeUnsafe<void>();
+    const ownedProcess = {
+      pid: 73_316,
+      exitCode: 0,
+      signalCode: null,
+    } as unknown as ClaudeOwnedProcess;
+    const layer = makeClaudeAdapterLive({
+      spawnClaudeCodeProcess: () => ownedProcess,
+      captureProcessTree: async () => {
+        Effect.runSync(Deferred.succeed(captureStarted, undefined));
+        await Effect.runPromise(Deferred.await(finishCapture));
+        return { descendants: [], captureComplete: true };
+      },
+      teardownProcessTree: async () => ({ escalated: false, signalErrors: [] }),
+      createQuery: (input) => {
+        input.options.spawnClaudeCodeProcess?.({
+          command: "claude",
+          args: [],
+          env: {},
+          signal: new AbortController().signal,
+        });
+        return query;
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        runtimeMode: "full-access",
+      });
+      for (let i = 0; i < 10_000 && query.iteratorNextCalls === 0; i += 1) {
+        yield* Effect.yieldNow;
+      }
+
+      const stopping = yield* adapter.stopSession(THREAD_ID).pipe(Effect.forkChild);
+      yield* Deferred.await(captureStarted);
+      query.emit({
+        type: "system",
+        subtype: "background_tasks_changed",
+        tasks: [],
+        session_id: "sdk-session-capture",
+        uuid: "capture-pending-message",
+      } as unknown as SDKMessage);
+      for (let i = 0; i < 100; i += 1) {
+        yield* Effect.yieldNow;
+      }
+      // A message arriving mid-capture must not end the iterator.
+      assert.equal(query.iteratorReturnCalls, 0);
+
+      yield* Deferred.succeed(finishCapture, undefined);
+      yield* Fiber.join(stopping);
+      assert.equal(query.iteratorReturnCalls, 1);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
   it.effect("stops an idle session without waiting on the SDK query's pending read", () => {
     // Regression: quit left Claude running. Interrupting the stream awaited the SDK
     // generator's return(), which queues behind a read that never settles while

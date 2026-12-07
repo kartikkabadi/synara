@@ -468,7 +468,26 @@ export async function teardownProviderProcessTree(
       return { proven: false as const, remainingDescendants };
     };
 
-    signal("SIGTERM", !rootExited);
+    // A caller-supplied capture may be a retained snapshot from an earlier
+    // attempt, so a worker's pid can have exited and been reused. Only then,
+    // recheck identities before the first TERM: when the check is unverified,
+    // signal just the root and leave descendants to the identity-checked
+    // SIGKILL path rather than TERM an unrelated process.
+    if (dependencies.captureProcessTree !== undefined) {
+      const termIdentityCheck = await inspectTree(
+        tree,
+        Math.min(
+          positiveDuration(input.inspectIntervalMs, DEFAULT_INSPECT_INTERVAL_MS),
+          FINAL_PROOF_INSPECTION_MAX_MS,
+        ),
+      );
+      const termTree: CapturedProcessTree = termIdentityCheck.verified
+        ? { descendants: termIdentityCheck.survivors, captureComplete: true }
+        : { descendants: [], captureComplete: false };
+      signal("SIGTERM", !rootExited, termTree);
+    } else {
+      signal("SIGTERM", !rootExited);
+    }
     const graceful = await waitForExitProof(
       positiveDuration(input.termGraceMs, DEFAULT_TERM_GRACE_MS),
     );

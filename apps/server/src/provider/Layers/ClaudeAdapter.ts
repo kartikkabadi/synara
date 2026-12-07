@@ -560,6 +560,9 @@ interface ClaudeSessionContext {
   // Context-size warnings already emitted for this session (once per threshold).
   readonly emittedContextUsageWarnings: Set<string>;
   stopped: boolean;
+  // True while a stop is scanning the owned tree: keep consuming the SDK
+  // iterator (dropping messages) so its return() cannot start cleanup early.
+  stopTreeCapturePending: boolean;
   // Unrecognized SDK message kinds already surfaced as a runtime warning. Newer
   // Claude SDKs stream high-frequency telemetry (e.g. `thinking_tokens`); de-duping
   // here keeps a single unknown kind from flooding the conversation timeline.
@@ -4343,6 +4346,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           rerouteOriginalApiModelId: undefined,
           emittedContextUsageWarnings: new Set(),
           stopped: false,
+          stopTreeCapturePending: false,
           warnedUnhandledSdkKinds: context.warnedUnhandledSdkKinds,
           subagentRuns: new Map(),
           pendingSubagentSteers: new Map(),
@@ -6954,8 +6958,12 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
       Stream.fromAsyncIterable(context.messageStream ?? context.query, (cause) =>
         toError(cause, "Claude runtime stream failed."),
       ).pipe(
-        Stream.takeWhile(() => !context.stopped),
-        Stream.runForEach((message) => handleSdkMessage(context, message)),
+        // A stop scan needs the iterator open: ending it here would run the SDK
+        // cleanup and reparent workers before their identities are captured.
+        Stream.takeWhile(() => !context.stopped || context.stopTreeCapturePending),
+        Stream.runForEach((message) =>
+          context.stopped ? Effect.void : handleSdkMessage(context, message),
+        ),
       );
 
     const handleStreamExit = (
@@ -7109,7 +7117,14 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           context.processOwner.process !== undefined,
           (observer) =>
             Effect.gen(function* () {
-              yield* captureOwnerProcessTree(context.processOwner, observer);
+              context.stopTreeCapturePending = true;
+              yield* captureOwnerProcessTree(context.processOwner, observer).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    context.stopTreeCapturePending = false;
+                  }),
+                ),
+              );
 
               yield* Queue.shutdown(context.promptQueue);
 
@@ -8208,6 +8223,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             rerouteOriginalApiModelId: undefined,
             emittedContextUsageWarnings: new Set(),
             stopped: false,
+            stopTreeCapturePending: false,
             warnedUnhandledSdkKinds: new Set(),
             subagentRuns: new Map(),
             pendingSubagentSteers,

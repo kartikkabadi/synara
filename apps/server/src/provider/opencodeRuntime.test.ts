@@ -1574,6 +1574,14 @@ describe("OpenCodeRuntime local server pool", () => {
           expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
 
           yield* Scope.close(firstScope, Exit.void);
+          yield* advanceOpenCodePoolIdleClock;
+          // The idle close is a no-op on an already-closed scope; it must not
+          // count as exit proof and let a replacement start.
+          const afterIdleClose = yield* runtime
+            .connectToOpenCodeServer({ binaryPath: "opencode" })
+            .pipe(Effect.exit);
+          expect(Exit.isFailure(afterIdleClose)).toBe(true);
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
