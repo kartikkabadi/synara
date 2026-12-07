@@ -256,7 +256,8 @@ function ghostParts() {
   const tail = box.querySelector<HTMLElement>("[data-prediction-tail]")!;
   const chip = box.querySelector<HTMLElement>("kbd")!;
   const range = document.createRange();
-  range.selectNodeContents(tail);
+  range.setStart(tail, 0);
+  range.setEndBefore(chip);
   const textRows = Array.from(range.getClientRects());
   return { box, chip, textRows, lastTextRow: textRows[textRows.length - 1]! };
 }
@@ -274,18 +275,31 @@ function expectChipAttachedToText(direction: "ltr" | "rtl" = "ltr") {
   else expect(chipRect.right).toBeLessThanOrEqual(lastTextRow.left);
 }
 
-/** The rect of the first occurrence of `needle` in the element's text. */
+/** The rect of the first occurrence of `needle` in the element's text, across elements. */
 function textRect(element: HTMLElement, needle: string): DOMRect {
   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  const nodes: Text[] = [];
+  let text = "";
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const index = node.textContent?.indexOf(needle) ?? -1;
-    if (index < 0) continue;
-    const range = document.createRange();
-    range.setStart(node, index);
-    range.setEnd(node, index + needle.length);
-    return range.getBoundingClientRect();
+    nodes.push(node as Text);
+    text += node.textContent ?? "";
   }
-  throw new Error(`Missing "${needle}" in the prediction`);
+  const index = text.indexOf(needle);
+  if (index < 0) throw new Error(`Missing "${needle}" in the prediction`);
+  const locate = (offset: number) => {
+    for (const node of nodes) {
+      const length = node.textContent?.length ?? 0;
+      if (offset <= length) return { node, offset };
+      offset -= length;
+    }
+    throw new Error(`Offset ${offset} is outside the prediction`);
+  };
+  const start = locate(index);
+  const end = locate(index + needle.length);
+  const range = document.createRange();
+  range.setStart(start.node, start.offset);
+  range.setEnd(end.node, end.offset);
+  return range.getBoundingClientRect();
 }
 
 describe("ComposerPromptEditor prediction overlay", () => {
@@ -373,7 +387,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
       leading.setEndBefore(box.querySelector("[data-prediction-tail]")!);
       const leadingRows = Array.from(leading.getClientRects());
       // The last word stayed whole and moved below the leading text, not split under the chip.
-      expect(textRows).toHaveLength(1);
+      expect(new Set(textRows.map((row) => Math.round(row.top))).size).toBe(1);
       expect(lastTextRow.top).toBeGreaterThanOrEqual(
         leadingRows[leadingRows.length - 1]!.bottom - 0.5,
       );
@@ -438,7 +452,10 @@ describe("ComposerPromptEditor prediction overlay", () => {
     it("bounds a long prediction to the editor's height and keeps its end reachable", async () => {
       const longSuggestion =
         "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      await mountPredictionEditor({ singleLine, prediction: longSuggestion }, { width: 140 });
+      const mounted = await mountPredictionEditor(
+        { singleLine, prediction: longSuggestion },
+        { width: 140 },
+      );
 
       await expect.poll(() => ghostRows()).toBeGreaterThan(10);
       const box = field();
@@ -451,6 +468,28 @@ describe("ComposerPromptEditor prediction overlay", () => {
       const boxRect = box.getBoundingClientRect();
       expect(chipRect.top).toBeGreaterThanOrEqual(boxRect.top - 0.5);
       expect(chipRect.bottom).toBeLessThanOrEqual(boxRect.bottom + 0.5);
+      // The last visible row is still the editor, so a click there focuses it.
+      const hit = document.elementFromPoint(
+        chipRect.left + chipRect.width / 2,
+        chipRect.top + chipRect.height / 2,
+      );
+      expect(hit === mounted.editor || mounted.editor.contains(hit)).toBe(true);
+    });
+
+    it("wraps an oversized final token and keeps the chip beside its last fragment", async () => {
+      const longToken = "ComposerPredictionGhostSuggestionOverlayWrapperClassName".repeat(3);
+      const oversized = `please update ${longToken}`;
+      await mountPredictionEditor({ singleLine, prediction: oversized }, { width: 240 });
+
+      await expect.poll(() => ghostRows()).toBeGreaterThan(1);
+      expect(overlay()?.textContent).toBe(`${oversized}Tab`);
+      const { box, chip, lastTextRow } = ghostParts();
+      const chipRect = chip.getBoundingClientRect();
+      const boxRect = box.getBoundingClientRect();
+      // The tail wrapped instead of forcing a horizontal scroll, and the chip follows it.
+      expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth + 1);
+      expect(chipRect.right).toBeLessThanOrEqual(boxRect.right + 0.5);
+      expect(chipRect.left - lastTextRow.right).toBeLessThanOrEqual(16);
     });
   });
 });

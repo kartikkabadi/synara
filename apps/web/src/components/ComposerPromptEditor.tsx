@@ -1250,7 +1250,9 @@ function ComposerPromptEditorInner({
                 COMPOSER_EDITOR_MIN_HEIGHT_CLASS_NAME,
                 COMPOSER_EDITOR_CONTENT_RESET_CLASS_NAME,
                 singleLine && "min-h-[1lh]",
-                prediction && "col-start-1 row-start-1",
+                // Stretch over the ghost so every visible preview row stays clickable and
+                // focusable while the field scrolls; an empty editor has nothing to cap.
+                prediction && "col-start-1 row-start-1 max-h-none",
                 className,
               )}
               data-testid="composer-editor"

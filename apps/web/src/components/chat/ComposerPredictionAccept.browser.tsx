@@ -58,7 +58,7 @@ const waitForFrames = (count = 3) =>
     step(count);
   });
 
-function AcceptHarness({ direction }: { direction: "ltr" | "rtl" }) {
+function AcceptHarness({ direction, width = 640 }: { direction: "ltr" | "rtl"; width?: number }) {
   const formRef = useRef<HTMLFormElement>(null);
   const editorRef = useRef<ComposerPromptEditorHandle>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
@@ -118,7 +118,7 @@ function AcceptHarness({ direction }: { direction: "ltr" | "rtl" }) {
   };
 
   return (
-    <div dir={direction} style={{ position: "relative", width: 640, height: 480 }}>
+    <div dir={direction} style={{ position: "relative", width, height: 480 }}>
       <div data-testid="transcript" ref={transcriptRef} style={{ height: 480, overflow: "auto" }}>
         <div style={{ height: 2000, paddingBottom: insetPx }} />
       </div>
@@ -199,9 +199,13 @@ function recordPaintedLayouts() {
   };
 }
 
-async function mountWithSuggestion(suggestion: string, direction: "ltr" | "rtl" = "ltr") {
+async function mountWithSuggestion(
+  suggestion: string,
+  direction: "ltr" | "rtl" = "ltr",
+  width = 640,
+) {
   nativeApi.suggestion = suggestion;
-  await render(<AcceptHarness direction={direction} />);
+  await render(<AcceptHarness direction={direction} width={width} />);
   await expect.poll(() => ghostRows()).toBeGreaterThan(0);
   await waitForFrames();
 }
@@ -236,6 +240,23 @@ describe("accepting a composer prediction with Tab", () => {
     expect(gapFromEnd()).toBeLessThan(1);
     expect(document.querySelector('[data-testid="composer-prediction"]')).toBeNull();
     expect(composerPredictionStore.getState().entries.get(TARGET.key)?.status).toBe("done");
+  });
+
+  it("focuses the editor from the last visible prediction row and accepts it with Tab", async () => {
+    const hugeSuggestion = `${LONG_SUGGESTION}, then send me a short summary of what changed and what still needs a look`;
+    await mountWithSuggestion(hugeSuggestion, "ltr", 200);
+    const ghost = document.querySelector<HTMLElement>('[data-testid="composer-prediction"]')!;
+    const editor = document.querySelector<HTMLElement>('[data-testid="composer-editor"]')!;
+    const box = editor.parentElement!;
+
+    // The preview is taller than the field's cap, so its last rows need scrolling.
+    expect(ghost.getBoundingClientRect().height).toBeGreaterThan(200);
+    box.scrollTop = box.scrollHeight;
+    await userEvent.click(ghost.querySelector("kbd")!, { force: true });
+
+    expect(document.activeElement).toBe(editor);
+    await userEvent.keyboard("{Tab}");
+    await expect.poll(() => editor.textContent).toBe(hugeSuggestion);
   });
 
   it("leaves a reader who scrolled up where they were", async () => {

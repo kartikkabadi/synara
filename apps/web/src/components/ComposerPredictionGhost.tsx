@@ -17,8 +17,8 @@ const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme
 const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 
 /**
- * Where the run glued to the Tab chip starts: the last word, or only the last glyph for
- * scripts that break between characters, so the chip stays next to the final glyph.
+ * Where the last word starts: the whole word for spaced text, or only the last glyph for
+ * scripts that break between characters, so the chip can stay next to the final glyph.
  */
 function predictionTailStart(suggestion: string): number {
   const end = suggestion.trimEnd().length;
@@ -38,6 +38,13 @@ export function ComposerPredictionGhost({
   className?: string | undefined;
 }) {
   const tailStart = predictionTailStart(suggestion);
+  const tailEnd = suggestion.trimEnd().length;
+  // The chip is glued to the tail's last glyph, not the whole tail: an oversized final
+  // token can still wrap anywhere, and the chip follows its last fragment.
+  let glyphStart = tailEnd;
+  for (const { index } of graphemeSegmenter.segment(suggestion.slice(tailStart, tailEnd))) {
+    glyphStart = tailStart + index;
+  }
 
   return (
     <div
@@ -52,16 +59,18 @@ export function ComposerPredictionGhost({
       {/* The text and chip alone, so the single-row layout can measure their natural width. */}
       <span className={COMPOSER_PLACEHOLDER_TEXT_CLASS_NAME} data-prediction-line="">
         {suggestion.slice(0, tailStart)}
-        {/* One unbreakable inline run: the chip follows the last glyph, and the text keeps
-            its bidirectional flow instead of isolating the tail in a separate box. */}
-        <span className="whitespace-nowrap">
-          <span data-prediction-tail="">{suggestion.slice(tailStart)}</span>
-          <span className="ms-1.5 inline-flex h-[1lh] items-center align-top">
-            <ShortcutKbd
-              dir="ltr"
-              shortcutLabel={COMPOSER_PREDICTION_ACCEPT_KEY_LABEL}
-              className="max-h-full"
-            />
+        <span data-prediction-tail="">
+          {suggestion.slice(tailStart, glyphStart)}
+          <span className="whitespace-nowrap">
+            {suggestion.slice(glyphStart, tailEnd)}
+            {suggestion.slice(tailEnd)}
+            <span className="ms-1.5 inline-flex h-[1lh] items-center align-top">
+              <ShortcutKbd
+                dir="ltr"
+                shortcutLabel={COMPOSER_PREDICTION_ACCEPT_KEY_LABEL}
+                className="max-h-full"
+              />
+            </span>
           </span>
         </span>
       </span>
