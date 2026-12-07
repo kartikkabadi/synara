@@ -5223,6 +5223,12 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           return context !== undefined && !Ref.getUnsafe(context.stopped);
         });
 
+      // A stopped context can stay owned until its teardown is verified. Report
+      // that membership separately so it is not mistaken for a live runtime.
+      const hasRetainedSession: NonNullable<OpenCodeAdapterShape["hasRetainedSession"]> = (
+        threadId,
+      ) => Effect.sync(() => sessions.has(threadId));
+
       const readThread: OpenCodeAdapterShape["readThread"] = Effect.fn("readThread")(
         function* (threadId) {
           const context = ensureAdapterSessionContext(threadId);
@@ -5886,6 +5892,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         stopSession,
         listSessions,
         hasSession,
+        hasRetainedSession,
         readThread,
         readExternalThread,
         rollbackThread,

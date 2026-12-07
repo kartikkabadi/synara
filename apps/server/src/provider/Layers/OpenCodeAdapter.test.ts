@@ -2824,6 +2824,9 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
         const secondStop = yield* Effect.exit(adapter.stopSession(threadId));
         expect(Exit.isFailure(secondStop)).toBe(true);
         expect((yield* adapter.listSessions()).some((s) => s.threadId === threadId)).toBe(true);
+        // The context stays findable for cleanup, but is not a live runtime.
+        expect(yield* adapter.hasRetainedSession!(threadId)).toBe(true);
+        expect(yield* adapter.hasSession(threadId)).toBe(false);
       }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
     );
   });
