@@ -84,10 +84,9 @@ export function archivedWorktreeHasNoOtherOwners(input: {
 }
 
 /**
- * The only thread state managed-worktree retention reads. Structural on purpose so
- * both the narrow projection row and a full `OrchestrationThread` satisfy it, and so
- * the prune path never pulls a whole read model into memory just to look at five
- * columns.
+ * The only thread state managed-worktree retention reads. Kept structural so the
+ * narrow projection row and a full `OrchestrationThread` both fit, but every
+ * removal path requires an explicit `busy: false`: a missing value fails closed.
  */
 export interface ManagedWorktreeThreadRef {
   readonly id: string;
