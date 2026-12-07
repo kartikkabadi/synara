@@ -55,6 +55,7 @@ import { buildProviderProcessEnv } from "./providerProcessEnv.ts";
 import { readOpenCodeAuthFileUtf8 } from "./openCodeAuthPaths.ts";
 import {
   teardownEffectProcessTree,
+  teardownProviderProcessTree,
   prepareProviderProcessTeardown,
   type ProviderProcessTeardownPreparationOptions,
 } from "./supervisedProcessTeardown.ts";
@@ -397,12 +398,12 @@ function openCodeProcessEnvDriver(cliSpec: OpenCodeCompatibleCliSpec): "opencode
 }
 
 /**
- * Identity of the provider state a server can mutate: the effective data
- * directory, resolved exactly like the spawn environment does. OPENCODE_DATA_DIR
- * wins over XDG_DATA_HOME, which wins over the home fallback, so a shared data
- * directory is one identity even from different homes, while a different data
- * directory is another identity. cwd and the binary never participate.
- * Metadata-only resolution, so no directory is created.
+ * Identity of the provider state a server can mutate: the effective state root.
+ * It is the data directory the CLI actually writes to - `OPENCODE_DATA_DIR` for
+ * OpenCode, then `XDG_DATA_HOME`, then the home fallback - with the CLI's own
+ * `dataDirectoryName` appended, so OpenCode and Kilo never share an identity.
+ * cwd and the binary never participate. Metadata-only resolution, so no
+ * directory is created.
  */
 export function pooledServerStateIdentity(input: {
   readonly cliSpec?: OpenCodeCompatibleCliSpec;
@@ -411,19 +412,48 @@ export function pooledServerStateIdentity(input: {
   readonly homeDir?: string | undefined;
   readonly isolationRootDir?: string | undefined;
 }): string {
+  const cliSpec = input.cliSpec ?? OPENCODE_CLI_SPEC;
   const env = buildProviderProcessEnv({
-    driver: openCodeProcessEnvDriver(input.cliSpec ?? OPENCODE_CLI_SPEC),
+    driver: openCodeProcessEnvDriver(cliSpec),
     ...(input.environment !== undefined ? { environment: input.environment } : {}),
     ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
     ...(input.homeDir !== undefined ? { homeDir: input.homeDir } : {}),
     ...(input.isolationRootDir !== undefined ? { isolationRootDir: input.isolationRootDir } : {}),
     skipHomePreparation: true,
   });
-  return (
-    env.OPENCODE_DATA_DIR?.trim() ||
-    env.XDG_DATA_HOME?.trim() ||
-    (env.HOME ?? env.USERPROFILE ?? "").trim()
-  );
+  // Same override semantics as the auth-path resolution: OPENCODE_DATA_DIR
+  // names OpenCode's data root directly and never applies to Kilo.
+  const dataOverride =
+    cliSpec.dataDirectoryName === "opencode" ? env.OPENCODE_DATA_DIR?.trim() : undefined;
+  if (dataOverride) return dataOverride;
+  const dataRoot = env.XDG_DATA_HOME?.trim() || (env.HOME ?? env.USERPROFILE ?? "").trim();
+  return dataRoot ? resolvePath(dataRoot, cliSpec.dataDirectoryName) : cliSpec.dataDirectoryName;
+}
+
+/**
+ * Retries the one proof a detached server still allows: a teardown while its
+ * root is alive, where a complete capture still sees the real tree. Once the
+ * root exited, descendants may have been reparented, so an empty capture is not
+ * proof and the quarantine stays closed.
+ */
+function retryProviderTeardownProof(
+  child: ChildProcessSpawner.ChildProcessHandle,
+  teardownProcessTree: typeof teardownProviderProcessTree,
+): Effect.Effect<boolean, OpenCodeRuntimeError> {
+  return Effect.gen(function* () {
+    const running = yield* child.isRunning.pipe(Effect.orElseSucceed(() => false));
+    if (!running) return false;
+    yield* Effect.tryPromise({
+      try: () => teardownEffectProcessTree(child, teardownProcessTree),
+      catch: (cause) =>
+        new OpenCodeRuntimeError({
+          operation: "stopOpenCodeServerProcess",
+          detail: `Failed to prove OpenCode server process-tree exit: ${openCodeRuntimeErrorDetail(cause)}`,
+          cause,
+        }),
+    });
+    return true;
+  });
 }
 
 function environmentFingerprint(
@@ -992,8 +1022,11 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
     const pooledServerMutex = yield* Semaphore.make(1);
     const pooledServers = new Map<string, PooledOpenCodeServer>();
     // State identities whose server tree was detached without process-exit proof.
-    // A later start must not spawn a second server over the same provider state.
+    // A later start must not spawn a second server over the same provider state
+    // until a retried teardown proves the old tree stopped.
     const unretiredServerIdentities = new Set<string>();
+    const pendingTeardownProofs = new Map<string, Effect.Effect<boolean, OpenCodeRuntimeError>>();
+    const teardownProcessTree = options?.teardownProcessTree ?? teardownProviderProcessTree;
 
     const runOpenCodeCommand: OpenCodeRuntimeShape["runOpenCodeCommand"] = (input) =>
       Effect.gen(function* () {
@@ -1059,6 +1092,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       Effect.gen(function* () {
         const runtimeScope = yield* Scope.Scope;
         const cliSpec = input.cliSpec ?? OPENCODE_CLI_SPEC;
+        const serverStateIdentity = pooledServerStateIdentity(input);
 
         const hostname = input.hostname ?? DEFAULT_HOSTNAME;
         const port =
@@ -1159,7 +1193,21 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                       detail: `Failed to prove ${cliSpec.displayName} server process-tree exit: ${openCodeRuntimeErrorDetail(cause)}`,
                       cause,
                     }),
-                }).pipe(Effect.asVoid, Effect.orDie),
+                }).pipe(
+                  Effect.asVoid,
+                  // Keep the child handle and a proof that can still be retried
+                  // while the root is alive; the identity stays blocked until then.
+                  Effect.onError(() =>
+                    Effect.sync(() => {
+                      unretiredServerIdentities.add(serverStateIdentity);
+                      pendingTeardownProofs.set(
+                        serverStateIdentity,
+                        retryProviderTeardownProof(child, teardownProcessTree),
+                      );
+                    }),
+                  ),
+                  Effect.orDie,
+                ),
               ),
           },
           expandHomePath(input.binaryPath),
@@ -1511,11 +1559,21 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             return existing;
           }
           if (unretiredServerIdentities.has(stateIdentity)) {
-            // Fail closed: the previous tree may still hold this provider state.
-            return yield* new OpenCodeRuntimeError({
-              operation: "stopOpenCodeServerProcess",
-              detail: `Refusing to start a replacement ${pooledInput.cliSpec?.displayName ?? "OpenCode"} server: the previous server process tree for this state directory was not proven stopped.`,
-            });
+            // Retry the retained proof. Only a successful teardown clears the
+            // quarantine; an exited root or another failure stays blocked.
+            const retry = pendingTeardownProofs.get(stateIdentity);
+            const proved =
+              retry !== undefined &&
+              (yield* retry.pipe(Effect.catchCause(() => Effect.succeed(false))));
+            if (!proved) {
+              // Fail closed: the previous tree may still hold this provider state.
+              return yield* new OpenCodeRuntimeError({
+                operation: "stopOpenCodeServerProcess",
+                detail: `Refusing to start a replacement ${pooledInput.cliSpec?.displayName ?? "OpenCode"} server: the previous server process tree for this state directory was not proven stopped.`,
+              });
+            }
+            unretiredServerIdentities.delete(stateIdentity);
+            pendingTeardownProofs.delete(stateIdentity);
           }
 
           // Start lazily on first real use, then keep warm only while recent sessions need it.

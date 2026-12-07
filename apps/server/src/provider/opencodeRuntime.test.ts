@@ -86,12 +86,13 @@ function mockOpenCodeServerHandle(input: {
   stderr: string;
   pid?: number;
   exitCode?: Effect.Effect<ChildProcessSpawner.ExitCode, never>;
+  isRunning?: Effect.Effect<boolean, never>;
   kill?: () => Effect.Effect<void, never>;
 }) {
   return ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(input.pid ?? 0x7fff_fffe),
     exitCode: input.exitCode ?? Effect.never,
-    isRunning: Effect.succeed(true),
+    isRunning: input.isRunning ?? Effect.succeed(true),
     kill: input.kill ?? (() => Effect.void),
     stdin: Sink.drain,
     stdout: Stream.make(encoder.encode(input.stdout)),
@@ -124,6 +125,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
   processUrls?: Map<number, string>;
   readyPrefix?: string;
   serverExits?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
+  serverRunning?: boolean;
 }) {
   return Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
@@ -145,6 +147,9 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
           stderr: "",
           pid,
           ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(state.serverRunning !== undefined
+            ? { isRunning: Effect.succeed(state.serverRunning) }
+            : {}),
           kill: () =>
             Effect.sync(() => {
               state.killUrls.push(url);
@@ -176,10 +181,13 @@ function openCodeRuntimePoolTestLayer(state: {
   serverExits?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
   /** Server URL whose teardown cannot prove process-tree exit. */
   unprovenUrl?: string;
+  /** How many teardowns of that URL stay unproven; unlimited when omitted. */
+  unprovenAttempts?: number;
   /** Runs when the unproven teardown starts, so a test can await it deterministically. */
   onUnprovenTeardown?: () => void;
 }) {
   const processUrls = new Map<number, string>();
+  let remainingUnprovenAttempts = state.unprovenAttempts ?? Number.POSITIVE_INFINITY;
   return Layer.merge(
     makeOpenCodeRuntimeLive({
       netService: {
@@ -192,7 +200,8 @@ function openCodeRuntimePoolTestLayer(state: {
       teardownProcessTree: async ({ rootPid }) => {
         const url = processUrls.get(rootPid);
         if (url) state.killUrls.push(url);
-        if (url !== undefined && url === state.unprovenUrl) {
+        if (url !== undefined && url === state.unprovenUrl && remainingUnprovenAttempts > 0) {
+          remainingUnprovenAttempts -= 1;
           state.onUnprovenTeardown?.();
           throw new ProviderProcessExitUnprovenError({
             rootPid,
@@ -1732,6 +1741,104 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
+  it("clears a quarantine only after a later teardown proves the stop", async () => {
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrl: "http://127.0.0.1:59000",
+      unprovenAttempts: 2,
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-quarantine",
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+          const closeExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
+          expect(Exit.isFailure(closeExit)).toBe(true);
+
+          // The first retry still cannot prove the stop: stay blocked.
+          const blockedScope = yield* Scope.make();
+          const blocked = yield* Effect.exit(
+            runtime
+              .connectToOpenCodeServer({
+                binaryPath: "opencode",
+                cwd: "/repo",
+                poolIsolationKey: "synara-thread-quarantine",
+              })
+              .pipe(Effect.provideService(Scope.Scope, blockedScope)),
+          );
+          expect(Exit.isFailure(blocked)).toBe(true);
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
+          yield* Scope.close(blockedScope, Exit.void);
+
+          // The next retry proves it, so the identity recovers.
+          const recoveredScope = yield* Scope.make();
+          const recovered = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-quarantine",
+            })
+            .pipe(Effect.provideService(Scope.Scope, recoveredScope));
+          expect(recovered.url).toBe("http://127.0.0.1:59001");
+          yield* Scope.close(recoveredScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
+  it("does not clear a quarantine from an exited root alone", async () => {
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrl: "http://127.0.0.1:59000",
+      serverRunning: false,
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-exited-root",
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+          const closeExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
+          expect(Exit.isFailure(closeExit)).toBe(true);
+
+          // The root exited, so a fresh capture could not see reparented
+          // descendants: that is not proof, and the teardown must not run.
+          const secondScope = yield* Scope.make();
+          const secondExit = yield* Effect.exit(
+            runtime
+              .connectToOpenCodeServer({
+                binaryPath: "opencode",
+                cwd: "/repo",
+                poolIsolationKey: "synara-thread-exited-root",
+              })
+              .pipe(Effect.provideService(Scope.Scope, secondScope)),
+          );
+          expect(Exit.isFailure(secondExit)).toBe(true);
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
+          expect(state.killUrls).toEqual(["http://127.0.0.1:59000"]);
+          yield* Scope.close(secondScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
   it("keys the quarantine identity on the effective data directory", () => {
     const base = { homeDir: "/tmp/pr2475-home", isolationRootDir: "/tmp/pr2475-state" };
     const accountA = pooledServerStateIdentity({ ...base, instanceId: "account-a" });
@@ -1754,6 +1861,19 @@ describe("OpenCodeRuntime local server pool", () => {
       pooledServerStateIdentity({
         ...base,
         environment: { HOME: "/tmp/pr2475-home-b", XDG_DATA_HOME: sharedData },
+      }),
+    );
+
+    // OpenCode and Kilo have separate state roots under the same data directory.
+    expect(
+      pooledServerStateIdentity({
+        cliSpec: OPENCODE_CLI_SPEC,
+        environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: sharedData },
+      }),
+    ).not.toBe(
+      pooledServerStateIdentity({
+        cliSpec: KILO_CLI_SPEC,
+        environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: sharedData },
       }),
     );
 
