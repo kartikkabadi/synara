@@ -27,6 +27,7 @@ import {
   OPENCODE_LOCAL_SERVER_IDLE_TTL_MS,
   parseOpenCodeCliModelsOutput,
   parseOpenCodeCredentialProviderIDs,
+  pooledServerStateIdentity,
   supportsVerboseModelsCommandFailure,
   toOpenCodeFileParts,
   KILO_CLI_SPEC,
@@ -1608,14 +1609,14 @@ describe("OpenCodeRuntime local server pool", () => {
           const closeExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
           expect(Exit.isFailure(closeExit)).toBe(true);
 
-          // The old tree may still hold the state directory, so no second server
-          // may start over it, even under a fresh per-thread isolation key.
+          // The old tree may still hold the provider home, so no second server
+          // may start over it, even under a fresh isolation key and another cwd.
           const secondScope = yield* Scope.make();
           const secondExit = yield* Effect.exit(
             runtime
               .connectToOpenCodeServer({
                 binaryPath: "opencode",
-                cwd: "/repo",
+                cwd: "/repo-other",
                 poolIsolationKey: "synara-thread-unproven-retry",
               })
               .pipe(Effect.provideService(Scope.Scope, secondScope)),
@@ -1626,6 +1627,63 @@ describe("OpenCodeRuntime local server pool", () => {
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
+  });
+
+  it("does not block a start with a different effective provider home", async () => {
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrl: "http://127.0.0.1:59000",
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              environment: { HOME: "/tmp/pr2475-provider-home-a" },
+              poolIsolationKey: "synara-thread-home-a",
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+
+          const closeExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
+          expect(Exit.isFailure(closeExit)).toBe(true);
+
+          // Another account home is unrelated provider state: it must not block.
+          const secondScope = yield* Scope.make();
+          const second = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              environment: { HOME: "/tmp/pr2475-provider-home-b" },
+              poolIsolationKey: "synara-thread-home-b",
+            })
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+          expect(second.url).toBe("http://127.0.0.1:59001");
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
+          yield* Scope.close(secondScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
+  it("keys the quarantine identity on the effective provider home only", () => {
+    const base = { homeDir: "/tmp/pr2475-home", isolationRootDir: "/tmp/pr2475-state" };
+    const accountA = pooledServerStateIdentity({ ...base, instanceId: "account-a" });
+
+    // Deterministic and free of volatile values: the ambient home is the default.
+    expect(pooledServerStateIdentity({})).toBe(process.env.HOME ?? process.env.USERPROFILE ?? "");
+    expect(pooledServerStateIdentity({ ...base, instanceId: "account-a" })).toBe(accountA);
+
+    // A different instance or a selected HOME is a different provider state.
+    expect(pooledServerStateIdentity({ ...base, instanceId: "account-b" })).not.toBe(accountA);
+    expect(
+      pooledServerStateIdentity({ ...base, environment: { HOME: "/tmp/pr2475-selected-home" } }),
+    ).not.toBe(accountA);
   });
 
   it("reports and blocks a server whose exit-watcher teardown is unproven", async () => {

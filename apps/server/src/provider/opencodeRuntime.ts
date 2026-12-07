@@ -392,23 +392,32 @@ function pooledOpenCodeServerKey(input: {
   });
 }
 
+function openCodeProcessEnvDriver(cliSpec: OpenCodeCompatibleCliSpec): "opencode" | "kilo" {
+  return cliSpec.configContentEnvVar === KILO_CLI_SPEC.configContentEnvVar ? "kilo" : "opencode";
+}
+
 /**
- * Identity of the provider state a server can mutate. A server whose teardown is
- * unproven must block every later start that would share this state, even when a
- * per-thread pool isolation key makes the pool key unique.
+ * Identity of the provider state a server can mutate: its effective provider
+ * home, resolved exactly like the spawn environment does. instanceId and a
+ * selected HOME move it; cwd and the binary do not. Metadata-only resolution,
+ * so no home directory is created.
  */
-function pooledServerStateIdentity(input: {
-  readonly binaryPath: string;
-  readonly cwd?: string | undefined;
+export function pooledServerStateIdentity(input: {
+  readonly cliSpec?: OpenCodeCompatibleCliSpec;
+  readonly environment?: Readonly<Record<string, string>>;
+  readonly instanceId?: string | undefined;
   readonly homeDir?: string | undefined;
   readonly isolationRootDir?: string | undefined;
 }): string {
-  return JSON.stringify({
-    binaryPath: input.binaryPath,
-    cwd: input.cwd ?? null,
-    homeDir: input.homeDir ?? null,
-    isolationRootDir: input.isolationRootDir ?? null,
+  const env = buildProviderProcessEnv({
+    driver: openCodeProcessEnvDriver(input.cliSpec ?? OPENCODE_CLI_SPEC),
+    ...(input.environment !== undefined ? { environment: input.environment } : {}),
+    ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
+    ...(input.homeDir !== undefined ? { homeDir: input.homeDir } : {}),
+    ...(input.isolationRootDir !== undefined ? { isolationRootDir: input.isolationRootDir } : {}),
+    skipHomePreparation: true,
   });
+  return (env.HOME ?? env.USERPROFILE ?? "").trim();
 }
 
 function environmentFingerprint(
@@ -896,7 +905,7 @@ export function buildOpenCodeServerProcessEnv(input: {
 }): NodeJS.ProcessEnv {
   const cliSpec = input.cliSpec ?? OPENCODE_CLI_SPEC;
   const accountIsolatedEnv = buildProviderProcessEnv({
-    driver: cliSpec.configContentEnvVar === KILO_CLI_SPEC.configContentEnvVar ? "kilo" : "opencode",
+    driver: openCodeProcessEnvDriver(cliSpec),
     ...(input.baseEnv !== undefined ? { env: input.baseEnv } : {}),
     ...(input.environment !== undefined ? { environment: input.environment } : {}),
     ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
