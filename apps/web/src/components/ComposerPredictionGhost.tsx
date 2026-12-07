@@ -8,7 +8,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 
 import { COMPOSER_PREDICTION_ACCEPT_KEY_LABEL } from "~/lib/composerPrediction";
-import { countStrongLetters } from "~/lib/markdownDirection";
 import { cn } from "~/lib/utils";
 import {
   COMPOSER_EDITOR_TYPOGRAPHY_CLASS_NAME,
@@ -18,12 +17,6 @@ import { ShortcutKbd } from "./ui/kbd";
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
-/** Directional marks are strong characters for the bidi rule, but not letters. */
-const STRONG_MARK_DIRECTION: Readonly<Record<string, "ltr" | "rtl">> = {
-  "\u200E": "ltr", // left-to-right mark
-  "\u200F": "rtl", // right-to-left mark
-  "\u061C": "rtl", // Arabic letter mark
-};
 
 /**
  * Where the last word starts: the whole ending script run for spaced text, or only its last
@@ -45,21 +38,6 @@ function predictionTailStart(suggestion: string): number {
     runStart -= 1;
   }
   return unspaced ? end - last.segment.length : wordStart + glyphs[runStart]!.index;
-}
-
-/**
- * The first strong character's direction, as dir="auto" reads it: marks count, not only
- * letters. The tail applies its direction as CSS, so the outer scan still sees its text.
- */
-function textDirection(text: string): "ltr" | "rtl" | null {
-  for (const character of text) {
-    const mark = STRONG_MARK_DIRECTION[character];
-    if (mark) return mark;
-    const counts = countStrongLetters(character);
-    if (counts.rtl > 0) return "rtl";
-    if (counts.ltr > 0) return "ltr";
-  }
-  return null;
 }
 
 /** The fonts that decide the tail's width: the suggestion text's and the chip's. */
@@ -89,11 +67,28 @@ export function ComposerPredictionGhost({
 
   const tailStart = predictionTailStart(suggestion);
   const tailEnd = suggestion.trimEnd().length;
-  const direction = textDirection(suggestion.slice(tailStart, tailEnd));
+  const tailRef = useRef<HTMLSpanElement>(null);
+  const [tailDirection, setTailDirection] = useState<"ltr" | "rtl" | null>(null);
   let glyphStart = tailEnd;
   for (const { index } of graphemeSegmenter.segment(suggestion.slice(tailStart, tailEnd))) {
     glyphStart = tailStart + index;
   }
+
+  useLayoutEffect(() => {
+    const tail = tailRef.current;
+    if (!tail) return;
+    // Resolve the ending run with the browser's bidi rule (dir="auto"), which knows every
+    // right-to-left script; a letter-range heuristic does not.
+    const probe = document.createElement("span");
+    probe.dir = "auto";
+    probe.textContent = suggestion.slice(tailStart, tailEnd);
+    probe.style.cssText = "position: absolute; visibility: hidden; white-space: pre;";
+    tail.append(probe);
+    const resolved = getComputedStyle(probe).direction;
+    probe.remove();
+    const next = resolved === "rtl" ? "rtl" : "ltr";
+    setTailDirection((current) => (current === next ? current : next));
+  }, [suggestion, tailEnd, tailStart]);
 
   useLayoutEffect(() => {
     const box = boxRef.current;
@@ -148,8 +143,9 @@ export function ComposerPredictionGhost({
               reordering a preceding Latin run in an RTL line. CSS direction keeps the
               tail out of the bidi flow only, so the outer dir="auto" still scans it. */}
           <span
+            ref={tailRef}
             className="whitespace-nowrap"
-            style={direction ? { direction, unicodeBidi: "embed" } : undefined}
+            style={tailDirection ? { direction: tailDirection, unicodeBidi: "embed" } : undefined}
           >
             {suggestion.slice(splitTail ? glyphStart : tailStart, tailEnd)}
             {suggestion.slice(tailEnd)}

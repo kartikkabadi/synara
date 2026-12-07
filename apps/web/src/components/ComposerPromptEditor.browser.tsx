@@ -445,6 +445,22 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expect(textRect(line, "123").left).toBeGreaterThan(textRect(line, "tests").left);
     });
 
+    it("keeps the chip after a final Adlam word", async () => {
+      const adlam = "𞤀𞤁𞤂";
+      const mixed = `Update the file ${adlam}`;
+      await mountPredictionEditor({ singleLine, prediction: mixed });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
+      // Adlam is right-to-left: the chip follows the word on its left.
+      await expect
+        .poll(
+          () =>
+            getComputedStyle(overlay()!.querySelector("[data-prediction-tail] > span")!).direction,
+        )
+        .toBe("rtl");
+      expectChipAttachedToText("rtl");
+    });
+
     it("keeps a Latin tail in reading order inside a right-to-left suggestion", async () => {
       const mixed = "أعد تشغيل integration tests";
       await mountPredictionEditor({ singleLine, prediction: mixed });
@@ -699,6 +715,43 @@ describe("ComposerPromptEditor prediction overlay", () => {
           mounted.editor.dispatchEvent(event);
           expect(event.defaultPrevented).toBe(false);
         }
+      }
+    });
+
+    it("keeps the Tab hint in view when the ghost mounts after the prediction", async () => {
+      const longSuggestion =
+        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
+      const mounted = await mountPredictionEditor(
+        { singleLine, value: "Recalled draft", cursor: 14 },
+        { width: 140 },
+      );
+      const box = field();
+      // Hold the box at its cap, so mounting the ghost cannot resize it and deliver a
+      // reflow to the box observer.
+      box.style.minHeight = "200px";
+      await settleSelection();
+
+      // The prediction returns while the recalled draft is still there; its effect
+      // runs with no ghost to observe. The draft clears afterwards.
+      await mounted.update({ prediction: longSuggestion });
+      expect(overlay()).toBeNull();
+      await mounted.update({ value: "", cursor: 0 });
+      await expect.poll(() => overlay()).not.toBeNull();
+      await expect
+        .poll(() => box.scrollHeight - box.clientHeight - box.scrollTop)
+        .toBeLessThanOrEqual(1);
+
+      document.documentElement.style.setProperty("--app-font-size-chat", "20px");
+      try {
+        await expect
+          .poll(() => {
+            const chip = overlay()!.querySelector("kbd")!.getBoundingClientRect();
+            const boxRect = box.getBoundingClientRect();
+            return chip.bottom <= boxRect.bottom + 0.5 && chip.top >= boxRect.top - 0.5;
+          })
+          .toBe(true);
+      } finally {
+        document.documentElement.style.removeProperty("--app-font-size-chat");
       }
     });
 

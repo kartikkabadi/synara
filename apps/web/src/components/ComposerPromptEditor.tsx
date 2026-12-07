@@ -1037,10 +1037,25 @@ function ComposerPromptEditorInner({
     // Observe the scroll box for viewport changes and the block wrapping the inline
     // line for reflows: an inline span gets no size deliveries of its own.
     observer.observe(box);
-    const line = box.querySelector("[data-prediction-line]");
-    const block = line?.parentElement;
-    if (block) observer.observe(block);
-    return () => observer.disconnect();
+    let block: HTMLElement | null = null;
+    const observeBlock = () => {
+      const line = box.querySelector("[data-prediction-line]");
+      const next = line?.parentElement;
+      if (!next || next === block) return;
+      if (block) observer.unobserve(block);
+      block = next;
+      observer.observe(next);
+    };
+    // The ghost is a Lexical placeholder and can mount after this effect ran (a restored
+    // draft clears later), so watch for it instead of looking only once.
+    observeBlock();
+    const mutations =
+      typeof MutationObserver === "undefined" ? null : new MutationObserver(observeBlock);
+    mutations?.observe(box, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      mutations?.disconnect();
+    };
   }, [prediction]);
 
   useLayoutEffect(() => {
