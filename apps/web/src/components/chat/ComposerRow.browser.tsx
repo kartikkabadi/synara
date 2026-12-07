@@ -317,3 +317,95 @@ it("settles in the block when the row rejects a prediction line the wider block 
   await expect.element(page.getByTestId("marginal-form")).toHaveAttribute("data-layout", "block");
   expect(layouts).toEqual(["row", "block"]);
 });
+
+/**
+ * A row whose editor sits in a scrolling wrapper, like the prediction preview. With a
+ * classic scrollbar the editor is narrower than the slot the row really has.
+ */
+function ScrollbarSlotRow({
+  prediction,
+  line,
+  predictionWidth = 390,
+}: {
+  prediction?: string;
+  line?: ReactNode;
+  predictionWidth?: number;
+}) {
+  const formRef = useRef<HTMLFormElement>(null);
+  const row = useComposerSingleRow({
+    formRef,
+    eligible: true,
+    prompt: prediction ? "" : "draft",
+    prediction,
+  });
+  return (
+    <div style={{ width: 400 }}>
+      <form ref={formRef} data-testid="scrollbar-form" data-layout={row ? "row" : "block"}>
+        <div
+          data-chat-composer-surface=""
+          className={`${COMPOSER_INPUT_SURFACE_CLASS_NAME} ${row ? COMPOSER_SINGLE_ROW_SURFACE_CLASS_NAME : ""}`}
+        >
+          <div className={row ? COMPOSER_SINGLE_ROW_EDITOR_CLASS_NAME : ""}>
+            <div
+              className="scroll-slot"
+              style={{
+                height: 40,
+                overflowY: prediction ? "scroll" : "visible",
+                // Headless Chromium uses overlay scrollbars; the gutter reserves the
+                // same 16px a classic scrollbar takes.
+                scrollbarGutter: prediction ? "stable" : "auto",
+              }}
+            >
+              <div data-testid="composer-editor" style={{ lineHeight: "20px" }}>
+                {prediction ? <p /> : line}
+              </div>
+              {prediction ? (
+                <div data-testid="composer-prediction">
+                  <span data-prediction-line="">
+                    <span style={{ display: "inline-block", width: predictionWidth, height: 20 }} />
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          </div>
+          {row ? (
+            <>
+              <button type="button" aria-label="Add" style={{ width: 40 }}>
+                +
+              </button>
+              <button type="button" className="col-start-3 row-start-1" style={{ width: 40 }}>
+                Send
+              </button>
+            </>
+          ) : null}
+        </div>
+      </form>
+    </div>
+  );
+}
+
+it("measures the row slot outside the preview scrollbar", async () => {
+  const form = page.getByTestId("scrollbar-form");
+  const screen = await render(<ScrollbarSlotRow prediction="short" predictionWidth={100} />);
+  await expect.element(form).toHaveAttribute("data-layout", "row");
+  const editor = document.querySelector<HTMLElement>('[data-testid="composer-editor"]')!;
+  const slot = document.querySelector<HTMLElement>(".scroll-slot")!;
+  const narrowWidth = editor.getBoundingClientRect().width;
+  expect(slot.getBoundingClientRect().width - narrowWidth).toBeGreaterThan(4);
+
+  // A wide prediction caches the row width while the scrollbar is still there.
+  await screen.rerender(<ScrollbarSlotRow prediction="long" />);
+  await expect.element(form).toHaveAttribute("data-layout", "block");
+
+  // A draft that fits the real row slot, but not the scrollbar-narrowed one.
+  await screen.rerender(
+    <ScrollbarSlotRow
+      line={
+        <p style={{ margin: 0 }}>
+          <span style={{ display: "inline-block", width: narrowWidth + 4, height: 20 }} />
+        </p>
+      }
+    />,
+  );
+  await expect.element(form).toHaveAttribute("data-layout", "row");
+});

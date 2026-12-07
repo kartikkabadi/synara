@@ -64,7 +64,8 @@ import {
 import { parseBareComposerLink } from "~/lib/linkChips";
 import { type TerminalContextDraft } from "~/lib/terminalContext";
 import { shouldCollapsePastedText } from "~/lib/composerPastedText";
-import type { ProviderMentionReference } from "@synara/contracts";
+import { resolveShortcutCommand } from "~/keybindings";
+import type { ProviderMentionReference, ResolvedKeybindingsConfig } from "@synara/contracts";
 import { useStore } from "~/store";
 import { createComposerThreadMentionSourcesSelector } from "~/storeSelectors";
 import { resolveThreadDisplayProvider } from "~/lib/threadDisplayProvider";
@@ -534,6 +535,8 @@ interface ComposerPromptEditorProps {
    * does with it.
    */
   prediction?: string | null | undefined;
+  /** Configured shortcuts; a bare page key bound to a command is left to it. */
+  keybindings?: ResolvedKeybindingsConfig | undefined;
   ariaLabel?: string | undefined;
   className?: string;
   /** One-line field for the single-row composer: one line tall, placeholder truncated. */
@@ -957,6 +960,7 @@ function ComposerPromptEditorInner({
   disabled,
   placeholder,
   prediction,
+  keybindings,
   ariaLabel,
   className,
   singleLine,
@@ -1024,12 +1028,16 @@ function ComposerPromptEditorInner({
   // is, and keep it there after a reflow only while the reader is already at the end.
   const predictionBoxRef = useRef<HTMLDivElement>(null);
   const predictionAtEndRef = useRef(true);
+  // Where the last automatic scrollTop write landed, so its queued scroll event is ignored.
+  const lastAutoScrollTopRef = useRef(-1);
   useLayoutEffect(() => {
     const box = predictionBoxRef.current;
     if (!box || !prediction) return;
     predictionAtEndRef.current = true;
     const keepAtEnd = () => {
-      if (predictionAtEndRef.current) box.scrollTop = box.scrollHeight;
+      if (!predictionAtEndRef.current) return;
+      box.scrollTop = box.scrollHeight;
+      lastAutoScrollTopRef.current = box.scrollTop;
     };
     keepAtEnd();
     if (typeof ResizeObserver === "undefined") return;
@@ -1283,6 +1291,9 @@ function ComposerPromptEditorInner({
         className={cn("relative", prediction && "grid max-h-[200px] overflow-y-auto")}
         onScroll={(event) => {
           const box = event.currentTarget;
+          // The scroll event queued by our own scrollTop write reports an older height;
+          // ignoring it keeps a reader who never scrolled attached to the end.
+          if (Math.abs(box.scrollTop - lastAutoScrollTopRef.current) < 1) return;
           predictionAtEndRef.current = box.scrollHeight - box.clientHeight - box.scrollTop <= 1;
         }}
         onKeyDown={(event) => {
@@ -1292,6 +1303,8 @@ function ComposerPromptEditorInner({
           if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
           const box = event.currentTarget;
           if (box.scrollHeight <= box.clientHeight) return;
+          // A configured binding for a bare page key owns the press.
+          if (resolveShortcutCommand(event.nativeEvent, keybindings ?? [])) return;
           const page = box.clientHeight * 0.9;
           if (event.key === "PageUp") box.scrollTop -= page;
           else if (event.key === "PageDown") box.scrollTop += page;
@@ -1373,6 +1386,7 @@ export const ComposerPromptEditor = forwardRef<
     disabled,
     placeholder,
     prediction,
+    keybindings,
     ariaLabel,
     className,
     singleLine,
@@ -1415,6 +1429,7 @@ export const ComposerPromptEditor = forwardRef<
         disabled={disabled}
         placeholder={placeholder}
         prediction={prediction}
+        keybindings={keybindings}
         ariaLabel={ariaLabel}
         onRemoveTerminalContext={onRemoveTerminalContext}
         onChange={onChange}

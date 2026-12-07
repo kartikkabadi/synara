@@ -789,6 +789,58 @@ describe("ComposerPromptEditor prediction overlay", () => {
       }
     });
 
+    it("keeps following the end when a scroll event trails an automatic scroll", async () => {
+      const longSuggestion =
+        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
+      await mountPredictionEditor({ singleLine, prediction: longSuggestion }, { width: 140 });
+      const box = field();
+      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
+      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
+      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+
+      // A reflow adds rows while the scroll event queued by the last automatic write is
+      // still pending: that stale event must not detach the reader.
+      const extra = document.createElement("div");
+      extra.style.height = "120px";
+      overlay()!.append(extra);
+      box.dispatchEvent(new Event("scroll", { bubbles: true }));
+      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+    });
+
+    it("leaves a configured page-key shortcut to its command", async () => {
+      const longSuggestion =
+        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
+      const mounted = await mountPredictionEditor(
+        {
+          singleLine,
+          prediction: longSuggestion,
+          keybindings: [
+            {
+              command: "threadTab.next",
+              shortcut: {
+                key: "pageup",
+                metaKey: false,
+                ctrlKey: false,
+                shiftKey: false,
+                altKey: false,
+                modKey: false,
+              },
+            },
+          ],
+        },
+        { width: 140 },
+      );
+      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
+
+      const event = new KeyboardEvent("keydown", {
+        key: "PageUp",
+        bubbles: true,
+        cancelable: true,
+      });
+      mounted.editor.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(false);
+    });
+
     it("moves a hyphenated final word with the chip instead of leaving a prefix", async () => {
       const hyphenated = "Walk through the setup end-to-end";
       await mountPredictionEditor({ singleLine, prediction: hyphenated });

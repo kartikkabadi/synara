@@ -49,6 +49,19 @@ function measureDraftLineWidth(editor: HTMLElement): number {
   return measureLineWidth(line, editor);
 }
 
+/**
+ * The editor slot's width: outside a scrolling wrapper, whose scrollbar is not part of it.
+ * Measuring the editor alone would cache the scrollbar-narrowed width as the row's.
+ */
+function measureSlotWidth(editor: HTMLElement): number {
+  const wrapper = editor.parentElement;
+  if (!wrapper || !/(auto|scroll)/.test(getComputedStyle(wrapper).overflowY)) {
+    return editor.getBoundingClientRect().width;
+  }
+  // The wrapper's border box includes the scrollbar the editor's own width loses.
+  return wrapper.getBoundingClientRect().width;
+}
+
 export function useComposerSingleRow(input: {
   formRef: RefObject<HTMLFormElement | null>;
   eligible: boolean;
@@ -118,7 +131,7 @@ export function useComposerSingleRow(input: {
       // Fractional widths: rounded clientWidth would leave a sub-pixel band where the row
       // wraps while the block measures the same line as fitting.
       const surfaceWidth = surface.getBoundingClientRect().width;
-      const editorWidth = editor.getBoundingClientRect().width;
+      const editorWidth = measureSlotWidth(editor);
       // Dictation and hidden panes have no measurable editor slot. Preserve the last
       // visible layout until ResizeObserver sees the editor again.
       if (surfaceWidth <= 0 || editorWidth <= 0) return;
