@@ -64,9 +64,7 @@ import {
 import { parseBareComposerLink } from "~/lib/linkChips";
 import { type TerminalContextDraft } from "~/lib/terminalContext";
 import { shouldCollapsePastedText } from "~/lib/composerPastedText";
-import { resolveShortcutCommand } from "~/keybindings";
-import { isTerminalFocused } from "~/lib/terminalFocus";
-import type { ProviderMentionReference, ResolvedKeybindingsConfig } from "@synara/contracts";
+import type { ProviderMentionReference } from "@synara/contracts";
 import { useStore } from "~/store";
 import { createComposerThreadMentionSourcesSelector } from "~/storeSelectors";
 import { resolveThreadDisplayProvider } from "~/lib/threadDisplayProvider";
@@ -536,8 +534,6 @@ interface ComposerPromptEditorProps {
    * does with it.
    */
   prediction?: string | null | undefined;
-  /** Configured shortcuts; a bare page key bound to a command is left to it. */
-  keybindings?: ResolvedKeybindingsConfig | undefined;
   ariaLabel?: string | undefined;
   className?: string;
   /** One-line field for the single-row composer: one line tall, placeholder truncated. */
@@ -961,7 +957,6 @@ function ComposerPromptEditorInner({
   disabled,
   placeholder,
   prediction,
-  keybindings,
   ariaLabel,
   className,
   singleLine,
@@ -1031,6 +1026,8 @@ function ComposerPromptEditorInner({
   const predictionAtEndRef = useRef(true);
   // Where the last automatic scrollTop write landed, so its queued scroll event is ignored.
   const lastAutoScrollTopRef = useRef(-1);
+  // The last scroll position a real scroll event left us at, to tell a clamp from a return.
+  const lastScrollTopRef = useRef(-1);
   useLayoutEffect(() => {
     const box = predictionBoxRef.current;
     if (!box || !prediction) return;
@@ -1293,10 +1290,13 @@ function ComposerPromptEditorInner({
         onScroll={(event) => {
           const box = event.currentTarget;
           const atEnd = box.scrollHeight - box.clientHeight - box.scrollTop <= 1;
-          // Returning to the bottom rearms follow. The scroll event queued by our own
-          // scrollTop write reports an older height, so it cannot detach an at-bottom
-          // reader.
+          // The scroll event queued by our own scrollTop write reports an older height,
+          // so it cannot detach a reader who is still at the bottom.
           if (!atEnd && Math.abs(box.scrollTop - lastAutoScrollTopRef.current) < 1) return;
+          // A resize that clamps the position down to the new bottom is not the reader
+          // returning; a real return moves down. Keep the previous position on ignore.
+          if (atEnd && box.scrollTop < lastScrollTopRef.current) return;
+          lastScrollTopRef.current = box.scrollTop;
           predictionAtEndRef.current = atEnd;
         }}
         onKeyDown={(event) => {
@@ -1304,21 +1304,22 @@ function ComposerPromptEditorInner({
           // keyboard readers can see the lines above the end without changing the draft.
           // Only unmodified page keys: modified chords belong to shortcuts.
           if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+          if (event.key !== "PageUp" && event.key !== "PageDown") return;
           const box = event.currentTarget;
           if (box.scrollHeight <= box.clientHeight) return;
-          // A configured binding for a bare page key owns the press, judged in the
-          // composer's context so inactive terminal bindings do not match.
-          if (
-            resolveShortcutCommand(event.nativeEvent, keybindings ?? [], {
-              context: { composerFocus: true, terminalFocus: isTerminalFocused() },
-            })
-          )
-            return;
-          const page = box.clientHeight * 0.9;
-          if (event.key === "PageUp") box.scrollTop -= page;
-          else if (event.key === "PageDown") box.scrollTop += page;
-          else return;
-          event.preventDefault();
+          const native = event.nativeEvent;
+          // Let the app's shortcut handlers see the key first; page only if none consumed
+          // it, so their real context decides instead of a guess made here.
+          const page = (later: KeyboardEvent) => {
+            if (later !== native) return;
+            window.removeEventListener("keydown", page);
+            if (later.defaultPrevented) return;
+            const amount = box.clientHeight * 0.9;
+            box.scrollTop += later.key === "PageUp" ? -amount : amount;
+            later.preventDefault();
+          };
+          window.addEventListener("keydown", page);
+          window.setTimeout(() => window.removeEventListener("keydown", page), 0);
         }}
       >
         <PlainTextPlugin
@@ -1395,7 +1396,6 @@ export const ComposerPromptEditor = forwardRef<
     disabled,
     placeholder,
     prediction,
-    keybindings,
     ariaLabel,
     className,
     singleLine,
@@ -1438,7 +1438,6 @@ export const ComposerPromptEditor = forwardRef<
         disabled={disabled}
         placeholder={placeholder}
         prediction={prediction}
-        keybindings={keybindings}
         ariaLabel={ariaLabel}
         onRemoveTerminalContext={onRemoveTerminalContext}
         onChange={onChange}

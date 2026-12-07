@@ -84,19 +84,18 @@ export function ComposerPredictionGhost({
     const tail = tailRef.current;
     if (!tail) return;
     // Resolve the ending run with the browser's bidi rule (dir="auto"), which knows every
-    // right-to-left script; a letter-range heuristic does not. A run with no strong
-    // character keeps the paragraph's direction, so compare it with a forced RTL probe.
+    // right-to-left script; a letter-range heuristic does not. Probe with both marks: when
+    // they disagree the run has no strong character, so it stays in the surrounding flow.
     const probe = document.createElement("span");
     probe.dir = "auto";
     probe.style.cssText = "position: absolute; visibility: hidden; white-space: pre;";
     tail.append(probe);
-    const resolve = (text: string) => {
-      probe.textContent = text;
+    const resolve = (mark: string) => {
+      probe.textContent = `${suggestion.slice(tailStart, tailEnd)}${mark}`;
       return getComputedStyle(probe).direction;
     };
-    const text = suggestion.slice(tailStart, tailEnd);
-    const own = resolve(text);
-    const next = own === resolve(`${text}\u200F`) ? (own === "rtl" ? "rtl" : "ltr") : null;
+    const withRtl = resolve("\u200F");
+    const next = withRtl === resolve("\u200E") ? (withRtl === "rtl" ? "rtl" : "ltr") : null;
     probe.remove();
     setTailDirection((current) => (current === next ? current : next));
   }, [suggestion, tailEnd, tailStart]);

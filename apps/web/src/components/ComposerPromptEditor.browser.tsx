@@ -201,6 +201,11 @@ describe("ComposerPromptEditor focus ownership", () => {
   });
 });
 
+/** Stands in for a chat shortcut handler that owns a page key in its real context. */
+function consumePageUp(event: KeyboardEvent) {
+  if (event.key === "PageUp") event.preventDefault();
+}
+
 const overlay = () => document.querySelector<HTMLElement>('[data-testid="composer-prediction"]');
 const field = () =>
   document.querySelector<HTMLElement>('[data-testid="composer-editor"]')!.parentElement!;
@@ -482,6 +487,16 @@ describe("ComposerPromptEditor prediction overlay", () => {
       await expect.poll(() => overlay()?.textContent).toBe(`${numbered}Tab`);
       // The number has no strong direction of its own: the sentence's RTL run decides.
       expectChipAttachedToText("rtl");
+    });
+
+    it("keeps a final number with the preceding left-to-right text", async () => {
+      const mixed = "أعد المحاولة Node 20";
+      await mountPredictionEditor({ singleLine, prediction: mixed });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
+      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
+      // Neutral digits stay in the Latin run instead of becoming a separate RTL tail.
+      expect(textRect(line, "Node").left).toBeLessThan(textRect(line, "20").left);
     });
 
     it("keeps a Latin tail in reading order inside a right-to-left suggestion", async () => {
@@ -829,77 +844,53 @@ describe("ComposerPromptEditor prediction overlay", () => {
       await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
     });
 
-    it("leaves a configured page-key shortcut to its command", async () => {
+    it("leaves a page key to a shortcut handler that consumes it", async () => {
       const longSuggestion =
         "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
       const mounted = await mountPredictionEditor(
-        {
-          singleLine,
-          prediction: longSuggestion,
-          keybindings: [
-            {
-              command: "threadTab.next",
-              shortcut: {
-                key: "pageup",
-                metaKey: false,
-                ctrlKey: false,
-                shiftKey: false,
-                altKey: false,
-                modKey: false,
-              },
-            },
-          ],
-        },
-        { width: 140 },
-      );
-      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
-
-      const event = new KeyboardEvent("keydown", {
-        key: "PageUp",
-        bubbles: true,
-        cancelable: true,
-      });
-      mounted.editor.dispatchEvent(event);
-      expect(event.defaultPrevented).toBe(false);
-    });
-
-    it("pages the preview when a page key is bound outside the composer", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      const mounted = await mountPredictionEditor(
-        {
-          singleLine,
-          prediction: longSuggestion,
-          keybindings: [
-            {
-              command: "terminal.toggle",
-              shortcut: {
-                key: "pageup",
-                metaKey: false,
-                ctrlKey: false,
-                shiftKey: false,
-                altKey: false,
-                modKey: false,
-              },
-              whenAst: { type: "not", node: { type: "identifier", name: "composerFocus" } },
-            },
-          ],
-        },
+        { singleLine, prediction: longSuggestion },
         { width: 140 },
       );
       await expect.poll(() => ghostRows()).toBeGreaterThan(10);
       const box = field();
       const before = box.scrollTop;
+      window.addEventListener("keydown", consumePageUp);
+      try {
+        const event = new KeyboardEvent("keydown", {
+          key: "PageUp",
+          bubbles: true,
+          cancelable: true,
+        });
+        mounted.editor.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(true);
+        expect(box.scrollTop).toBe(before);
+      } finally {
+        window.removeEventListener("keydown", consumePageUp);
+      }
+    });
 
-      const event = new KeyboardEvent("keydown", {
-        key: "PageUp",
-        bubbles: true,
-        cancelable: true,
-      });
-      mounted.editor.dispatchEvent(event);
-      // The binding is inactive while the composer is focused, so the preview pages.
-      expect(event.defaultPrevented).toBe(true);
-      expect(box.scrollTop).toBeLessThan(before);
+    it("stays detached when a resize clamps the scroll position", async () => {
+      const longSuggestion =
+        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
+      await mountPredictionEditor({ singleLine, prediction: longSuggestion }, { width: 140 });
+      const box = field();
+      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
+      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
+      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+
+      box.scrollTop = 200;
+      box.dispatchEvent(new Event("scroll", { bubbles: true }));
+      expect(distanceFromEnd()).toBeGreaterThan(1);
+
+      // Widening shortens the preview until the browser clamps the position down to
+      // the new bottom; that clamp is not the reader returning.
+      box.style.width = "900px";
+      await settleSelection();
+      box.style.width = "140px";
+      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
+      await settleSelection();
+      await settleSelection();
+      expect(distanceFromEnd()).toBeGreaterThan(1);
     });
 
     it("moves a hyphenated final word with the chip instead of leaving a prefix", async () => {

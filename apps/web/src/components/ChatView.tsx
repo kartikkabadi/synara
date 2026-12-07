@@ -6860,7 +6860,6 @@ export default function ChatView({
                 <ComposerPromptEditor
                   key={threadId}
                   ref={composerEditorRef}
-                  keybindings={keybindings}
                   value={
                     isComposerApprovalState
                       ? ""
