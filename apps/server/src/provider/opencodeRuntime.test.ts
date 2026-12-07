@@ -124,6 +124,8 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
   killUrls: Array<string>;
   processUrls?: Map<number, string>;
   readyPrefix?: string;
+  /** Per-spawn ready line; falls back to readyPrefix. */
+  readyPrefixes?: Array<string | undefined>;
   serverExits?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
   serverRunning?: boolean;
 }) {
@@ -141,9 +143,10 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
       state.spawnCwds?.push(cmd.options?.cwd);
       state.spawnEnvironments?.push(cmd.options?.env);
       state.processUrls?.set(pid, url);
+      const readyPrefix = state.readyPrefixes?.[index] ?? state.readyPrefix;
       return Effect.succeed(
         mockOpenCodeServerHandle({
-          stdout: `${state.readyPrefix ?? OPENCODE_CLI_SPEC.serverReadyPrefix} on ${url}\n`,
+          stdout: `${readyPrefix ?? OPENCODE_CLI_SPEC.serverReadyPrefix} on ${url}\n`,
           stderr: "",
           pid,
           ...(exitCode !== undefined ? { exitCode } : {}),
@@ -216,7 +219,12 @@ function openCodeRuntimePoolTestLayer(state: {
           });
         }
         if (url !== undefined && state.postExitSnapshotUrls?.has(url)) {
-          return { escalated: false, signalErrors: [], capturedBeforeRootExit: false };
+          return {
+            escalated: false,
+            signalErrors: [],
+            capturedBeforeRootExit: false,
+            ...(ownershipSnapshot !== undefined ? { ownershipSnapshotUsed: true } : {}),
+          };
         }
         return { escalated: false, signalErrors: [] };
       },
@@ -1877,7 +1885,7 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
-  it("does not clear a quarantine from a post-exit snapshot", async () => {
+  it("does not accept a post-readiness startup snapshot as exit proof", async () => {
     const url = "http://127.0.0.1:59000";
     const state = {
       spawnUrls: [] as Array<string>,
@@ -1915,6 +1923,51 @@ describe("OpenCodeRuntime local server pool", () => {
           );
           expect(Exit.isFailure(secondExit)).toBe(true);
           expect(state.spawnUrls).toEqual([url]);
+          yield* Scope.close(secondScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
+  it("recovers an early server exit once its owned tree is proven", async () => {
+    const firstUrl = "http://127.0.0.1:59000";
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      serverExits: [Effect.succeed(ChildProcessSpawner.ExitCode(1))],
+      // The first CLI exits before it ever prints its ready line.
+      readyPrefixes: ["exited before ready"],
+      postExitSnapshotUrls: new Set([firstUrl]),
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          const firstExit = yield* Effect.exit(
+            runtime
+              .connectToOpenCodeServer({
+                binaryPath: "opencode",
+                cwd: "/repo",
+                poolIsolationKey: "synara-thread-early-a",
+              })
+              .pipe(Effect.provideService(Scope.Scope, firstScope)),
+          );
+          expect(Exit.isFailure(firstExit)).toBe(true);
+
+          // The CLI exited before readiness, so the launch snapshot covers it and
+          // a fixed configuration can start again without a runtime restart.
+          const secondScope = yield* Scope.make();
+          const second = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-early-b",
+            })
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+          expect(second.url).toBe("http://127.0.0.1:59001");
+          yield* Scope.close(firstScope, Exit.void);
           yield* Scope.close(secondScope, Exit.void);
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),

@@ -305,9 +305,11 @@ function mergeOwnershipSnapshot(
       descendants.set(process.pid, process);
     }
   }
+  const captureError = live.captureError ?? ownership.captureError;
   return {
     descendants: [...descendants.values()],
     captureComplete: live.captureComplete !== false && ownership.captureComplete !== false,
+    ...(captureError !== undefined ? { captureError } : {}),
   };
 }
 
@@ -406,9 +408,25 @@ export async function teardownProviderProcessTree(
       ).catch(() => false));
     const capturedBeforeRootExit = rootRunningAfterCapture && !rootExited;
     let ownershipSnapshotUsed = false;
+    let retainedDescendants: ReadonlyArray<CapturedProcess> = [];
     if (!capturedBeforeRootExit && input.ownershipSnapshot !== undefined) {
+      retainedDescendants = input.ownershipSnapshot.descendants;
       tree = mergeOwnershipSnapshot(tree, input.ownershipSnapshot);
       ownershipSnapshotUsed = true;
+    }
+    if (retainedDescendants.length > 0) {
+      // A retained PID can be reused before the server exits. Keep only the
+      // identities that still match their captured start time before TERM;
+      // without an inspection, never signal them.
+      const verified = await inspectTree(tree, FINAL_PROOF_INSPECTION_MAX_MS);
+      const retainedPids = new Set(retainedDescendants.map((process) => process.pid));
+      tree = verified.verified
+        ? { ...tree, descendants: verified.survivors }
+        : {
+            ...tree,
+            descendants: tree.descendants.filter((process) => !retainedPids.has(process.pid)),
+            captureComplete: false,
+          };
     }
     const signalErrors: Error[] = [];
 

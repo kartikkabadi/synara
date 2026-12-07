@@ -206,7 +206,7 @@ describe("teardownProviderProcessTree", () => {
   it("verifies retained pre-exit descendants when the snapshot is collected after root exit", async () => {
     const retained: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
     const live: CapturedProcessTree = { descendants: [], captureComplete: true };
-    let inspected: CapturedProcessTree | undefined;
+    const inspected: Array<CapturedProcessTree> = [];
     const result = await teardownProviderProcessTree(
       {
         rootPid: 91,
@@ -218,7 +218,7 @@ describe("teardownProviderProcessTree", () => {
         processTreeKiller: {
           capture: () => live,
           inspect: (tree) => {
-            inspected = tree;
+            inspected.push(tree);
             return { verified: true, survivors: [] };
           },
           signal: () => undefined,
@@ -226,8 +226,9 @@ describe("teardownProviderProcessTree", () => {
         ...deterministicClock(),
       },
     );
-    // The late live snapshot is empty, but the retained identity is what gets verified.
-    expect(inspected?.descendants).toEqual([retained]);
+    // The late live snapshot is empty, but the retained identity is verified
+    // against the current process table before any signal is sent.
+    expect(inspected[0]?.descendants).toEqual([retained]);
     expect(result).toEqual({
       escalated: false,
       signalErrors: [],
@@ -257,6 +258,40 @@ describe("teardownProviderProcessTree", () => {
         },
       ),
     ).rejects.toBeInstanceOf(ProviderProcessExitUnprovenError);
+  });
+
+  it("does not signal a retained PID whose identity was reused", async () => {
+    const retained: CapturedProcess = { pid: 92, command: "worker", startedAt: "old-start" };
+    const live: CapturedProcessTree = { descendants: [], captureComplete: true };
+    const current = new Map<number, CapturedProcess>([
+      [92, { pid: 92, command: "unrelated", startedAt: "new-start" }],
+    ]);
+    const signaled: Array<CapturedProcessTree> = [];
+    await teardownProviderProcessTree(
+      {
+        rootPid: 91,
+        rootExited: Promise.resolve(),
+        ownershipSnapshot: { descendants: [retained], captureComplete: true },
+      },
+      {
+        platform: "linux",
+        processTreeKiller: {
+          capture: () => live,
+          inspect: (tree) => ({
+            verified: true,
+            survivors: tree.descendants.filter(
+              (process) => current.get(process.pid)?.startedAt === process.startedAt,
+            ),
+          }),
+          signal: ({ tree }) => {
+            signaled.push(tree);
+          },
+        },
+        ...deterministicClock(),
+      },
+    );
+    // The captured start time no longer matches, so pid 92 is never signaled.
+    expect(signaled[0]?.descendants).toEqual([]);
   });
 
   it("escalates ignored TERM and returns only after root and descendants prove exit", async () => {

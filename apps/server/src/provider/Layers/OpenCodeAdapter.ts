@@ -4336,6 +4336,9 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           const resumedSessionId = extractResumeSessionId(input.resumeCursor);
           const persistedHarnessPolicyDelivery = extractHarnessPolicyDelivery(input.resumeCursor);
           const existing = sessions.get(input.threadId);
+          // Kept until the replacement server is acquired: a failed start must
+          // leave the stopped context reachable for a later Stop.
+          let retiringContext: OpenCodeSessionContext | undefined;
           if (existing) {
             // The previous session is being retired, not resumed. Never start a
             // replacement server while the old tree may still run: an unproven
@@ -4355,7 +4358,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               }
               return yield* toAdapterProcessError(input.threadId, Cause.squash(retireExit.cause));
             }
-            sessions.delete(input.threadId);
+            retiringContext = existing;
           }
 
           // OpenCode's MCP registry is process/directory scoped, not session
@@ -4404,6 +4407,12 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                       ...(experimentalWebSockets ? { experimentalWebSockets: true } : {}),
                       ...(poolIsolationKey ? { poolIsolationKey } : {}),
                     });
+                    if (retiringContext !== undefined) {
+                      // The replacement was acquired, so the retired context can
+                      // no longer be needed for cleanup reporting.
+                      sessions.delete(input.threadId);
+                      retiringContext = undefined;
+                    }
                     const clientServerPassword = serverPasswordForOpenCodeClient(
                       server,
                       serverPassword,

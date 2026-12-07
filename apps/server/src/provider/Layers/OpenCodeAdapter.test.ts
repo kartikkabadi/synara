@@ -161,7 +161,7 @@ const OPEN_CODE_PLAN_PERMISSION_RULES = [
 function createMockOpenCodeRuntime(options?: {
   readonly inventory?: OpenCodeInventory;
   readonly inventoryError?: OpenCodeRuntimeError;
-  readonly connectError?: OpenCodeRuntimeError;
+  readonly connectError?: OpenCodeRuntimeError | (() => OpenCodeRuntimeError | undefined);
   readonly cliModelsError?: OpenCodeRuntimeError;
   readonly cliModels?: ReadonlyArray<OpenCodeCliModelDescriptor>;
   readonly credentialProviderIDs?: ReadonlyArray<string>;
@@ -348,8 +348,12 @@ function createMockOpenCodeRuntime(options?: {
     connectToOpenCodeServer: (input) =>
       Effect.gen(function* () {
         connectCalls.push(input);
-        if (options?.connectError) {
-          return yield* options.connectError;
+        const connectError =
+          typeof options?.connectError === "function"
+            ? options.connectError()
+            : options?.connectError;
+        if (connectError) {
+          return yield* connectError;
         }
         if (options?.connectUnprovenTeardown) {
           // Production carries the failed acquire's unproven teardown into the
@@ -2794,6 +2798,39 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
         expect(Exit.isFailure(restartExit)).toBe(true);
         // The retained context stays stopped, so a later Stop must surface the
         // unproven teardown instead of deleting it and reporting success.
+        const stopExit = yield* Effect.exit(adapter.stopSession(threadId));
+        expect(Exit.isFailure(stopExit)).toBe(true);
+      }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
+    );
+  });
+
+  it("keeps a failed retirement attached when the replacement cannot acquire", async () => {
+    let connects = 0;
+    const runtime = createMockOpenCodeRuntime({
+      scopeCloseError: new OpenCodeRuntimeError({
+        operation: "stopOpenCodeServerProcess",
+        detail: "Failed to prove OpenCode server process-tree exit: ps failed",
+      }),
+      connectError: () =>
+        ++connects === 2
+          ? new OpenCodeRuntimeError({
+              operation: "stopOpenCodeServerProcess",
+              detail: "previous server tree is still unproven",
+            })
+          : undefined,
+    });
+    const threadId = asThreadId("thread-retirement-attached");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        yield* startFullAccess(adapter, threadId);
+        const restartExit = yield* Effect.exit(startFullAccess(adapter, threadId));
+        expect(Exit.isFailure(restartExit)).toBe(true);
+
+        // The replacement could not acquire, so the retired context stays
+        // attached: the thread list still owns it and a later Stop surfaces it.
+        expect((yield* adapter.listSessions()).some((s) => s.threadId === threadId)).toBe(true);
         const stopExit = yield* Effect.exit(adapter.stopSession(threadId));
         expect(Exit.isFailure(stopExit)).toBe(true);
       }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
