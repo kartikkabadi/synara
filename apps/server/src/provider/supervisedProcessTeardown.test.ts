@@ -356,6 +356,103 @@ describe("teardownProviderProcessTree", () => {
     expect(signaled[0]?.descendants).toEqual([]);
   });
 
+  it("signals the owned process group and proves it empty", async () => {
+    let groupAlive = true;
+    const groupSignals: TerminalKillSignal[] = [];
+    const result = await teardownProviderProcessTree(
+      {
+        rootPid: 91,
+        rootExited: Promise.resolve(),
+        ownershipGroupPid: 91,
+        termGraceMs: 5,
+        forceExitMs: 5,
+        pollMs: 1,
+      },
+      {
+        platform: "linux",
+        processTreeKiller: {
+          capture: () => ({ descendants: [], captureComplete: true }),
+          inspect: () => ({ verified: true, survivors: [] }),
+          signal: () => undefined,
+        },
+        isProcessGroupRunning: () => groupAlive,
+        signalProcessGroup: (_groupPid, signal) => {
+          groupSignals.push(signal);
+          groupAlive = false;
+          return null;
+        },
+        ...deterministicClock(),
+      },
+    );
+    // The kernel group covers reparented workers, so its emptiness is proof.
+    expect(groupSignals).toEqual(["SIGTERM"]);
+    expect(result).toMatchObject({ capturedBeforeRootExit: false, ownershipGroupUsed: true });
+  });
+
+  it("does not prove exit while the owned process group still runs", async () => {
+    const failure = await teardownProviderProcessTree(
+      {
+        rootPid: 91,
+        rootExited: Promise.resolve(),
+        ownershipGroupPid: 91,
+        termGraceMs: 5,
+        forceExitMs: 5,
+        pollMs: 1,
+      },
+      {
+        platform: "linux",
+        processTreeKiller: {
+          capture: () => ({ descendants: [], captureComplete: true }),
+          inspect: () => ({ verified: true, survivors: [] }),
+          signal: () => undefined,
+        },
+        isProcessGroupRunning: () => true,
+        signalProcessGroup: () => null,
+        ...deterministicClock(),
+      },
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
+  });
+
+  it("verifies retained identities when the late capture fails but keeps the stop unproven", async () => {
+    const retained: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
+    const signaled: Array<CapturedProcessTree> = [];
+    const failure = await teardownProviderProcessTree(
+      {
+        rootPid: 91,
+        rootExited: Promise.resolve(),
+        ownershipSnapshot: { descendants: [retained], captureComplete: true },
+        termGraceMs: 5,
+        forceExitMs: 5,
+        pollMs: 1,
+      },
+      {
+        platform: "linux",
+        captureProcessTree: async () => ({
+          descendants: [],
+          captureComplete: false,
+          captureError: "ps failed",
+        }),
+        inspectProcessTree: async (tree) =>
+          tree.captureComplete === false
+            ? { verified: false, survivors: [...tree.descendants] }
+            : { verified: true, survivors: [retained] },
+        processTreeKiller: {
+          capture: () => ({ descendants: [], captureComplete: true }),
+          signal: ({ tree }) => {
+            signaled.push(tree);
+          },
+        },
+        isRootRunning: async () => false,
+        ...deterministicClock(),
+      },
+    ).catch((error: unknown) => error);
+    // The failed late scan keeps the overall proof unproven, but the retained
+    // identity is still verified and handed to cleanup.
+    expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
+    expect(signaled[0]?.descendants).toEqual([retained]);
+  });
+
   it("escalates ignored TERM and returns only after root and descendants prove exit", async () => {
     const tree: CapturedProcessTree = {
       descendants: [{ pid: 102, command: "provider-worker" }],

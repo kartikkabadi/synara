@@ -40,6 +40,11 @@ export interface SupervisedProcessTeardownInput {
    * extend the proof window instead of accepting an empty late snapshot.
    */
   readonly ownershipSnapshot?: CapturedProcessTree | undefined;
+  /**
+   * POSIX process-group id owned by the root (it was spawned as a group leader).
+   * Group membership survives reparenting, so it covers the server's lifetime.
+   */
+  readonly ownershipGroupPid?: number | undefined;
   readonly termGraceMs?: number;
   readonly forceExitMs?: number;
   readonly pollMs?: number;
@@ -66,6 +71,8 @@ export interface SupervisedProcessTeardownResult {
   readonly capturedBeforeRootExit?: boolean;
   /** True when retained pre-exit descendants were merged into a late snapshot. */
   readonly ownershipSnapshotUsed?: boolean;
+  /** True when the owned process group was proven empty (lifetime ownership). */
+  readonly ownershipGroupUsed?: boolean;
 }
 
 export interface SupervisedProcessTeardownDependencies {
@@ -79,6 +86,9 @@ export interface SupervisedProcessTeardownDependencies {
   ) => Promise<CapturedProcessTreeInspection>;
   /** Fresh native liveness observation, taken after the descendant snapshot. */
   readonly isRootRunning: (rootPid: number) => Promise<boolean>;
+  /** Kernel check: does the owned process group still have members? */
+  readonly isProcessGroupRunning: (groupPid: number) => boolean;
+  readonly signalProcessGroup: (groupPid: number, signal: TerminalKillSignal) => Error | null;
   readonly now: () => number;
   readonly sleep: (milliseconds: number) => Promise<void>;
 }
@@ -95,6 +105,11 @@ export function prepareProviderProcessTeardown(
 ): {
   readonly teardownProcessTree: typeof teardownProviderProcessTree;
   readonly waitUntilReady?: () => Promise<boolean>;
+  /** Startup ownership scan through the prepared Windows observer, when one exists. */
+  readonly captureOwnedProcessTree?: (
+    rootPid: number,
+    timeoutMs: number,
+  ) => Promise<CapturedProcessTree>;
   readonly dispose: () => void;
 } {
   // Injected teardown stays isolated unless its caller also supplies an
@@ -118,6 +133,15 @@ export function prepareProviderProcessTeardown(
     teardownProcessTree: windowsObserver
       ? (input) => teardown(input, { windowsProcessSnapshotObserver: windowsObserver })
       : teardown,
+    ...(windowsObserver
+      ? {
+          captureOwnedProcessTree: (rootPid: number, timeoutMs: number) =>
+            captureProcessTree(rootPid, {
+              platform: "win32",
+              captureWindowsChildren: () => windowsObserver.captureWithin(timeoutMs),
+            }),
+        }
+      : {}),
     dispose: () => {
       if (disposed) return;
       disposed = true;
@@ -170,6 +194,35 @@ function positiveDuration(value: number | undefined, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
+/**
+ * POSIX providers own a process group, so membership survives reparenting.
+ * Windows keeps the attached launch its taskkill /T tree control depends on.
+ */
+export function ownsProviderProcessGroup(): boolean {
+  return globalThis.process.platform !== "win32";
+}
+
+/** Kernel process-group liveness: ESRCH is the only evidence of an empty group. */
+function isProcessGroupRunning(groupPid: number): boolean {
+  try {
+    globalThis.process.kill(-groupPid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function signalProcessGroup(groupPid: number, signal: TerminalKillSignal): Error | null {
+  try {
+    globalThis.process.kill(-groupPid, signal);
+    return null;
+  } catch (error) {
+    const errno = error as NodeJS.ErrnoException;
+    if (errno?.code === "ESRCH") return null;
+    return error instanceof Error ? error : new Error(String(error));
+  }
+}
+
 function waitForOwnedProcessExit(process: ProcessExitHandle): Promise<void> {
   if (process.exitCode !== null || process.signalCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
@@ -203,11 +256,13 @@ export function teardownEffectProcessTree(
   process: EffectProcessExitHandle,
   teardownProcessTree: typeof teardownProviderProcessTree = teardownProviderProcessTree,
   ownershipSnapshot?: CapturedProcessTree,
+  ownershipGroupPid?: number,
 ): Promise<SupervisedProcessTeardownResult> {
   return teardownProcessTree({
     rootPid: Number(process.pid),
     rootExited: Effect.runPromise(Effect.exit(process.exitCode)),
     ...(ownershipSnapshot !== undefined ? { ownershipSnapshot } : {}),
+    ...(ownershipGroupPid !== undefined ? { ownershipGroupPid } : {}),
   });
 }
 
@@ -355,6 +410,19 @@ export async function teardownProviderProcessTree(
   const sleep =
     dependencies.sleep ??
     ((milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds)));
+  // Only a POSIX group owned by the root can be addressed with kill(-pgid).
+  // Guard the id: -1 would signal every process this user can reach.
+  const groupPid =
+    platform !== "win32" &&
+    input.ownershipGroupPid !== undefined &&
+    Number.isInteger(input.ownershipGroupPid) &&
+    input.ownershipGroupPid > 1 &&
+    input.ownershipGroupPid !== globalThis.process.pid
+      ? input.ownershipGroupPid
+      : undefined;
+  const isGroupRunning = dependencies.isProcessGroupRunning ?? isProcessGroupRunning;
+  const signalGroup = dependencies.signalProcessGroup ?? signalProcessGroup;
+  const groupGone = () => groupPid === undefined || !isGroupRunning(groupPid);
 
   let rootExited = false;
   void input.rootExited.then(
@@ -388,17 +456,20 @@ export async function teardownProviderProcessTree(
       ).catch(() => false));
     const capturedBeforeRootExit = rootRunningAfterCapture && !rootExited;
     let ownershipSnapshotUsed = false;
+    let lateCaptureUnverified = false;
     let retainedDescendants: ReadonlyArray<CapturedProcess> = [];
     if (!capturedBeforeRootExit && rootExited && input.ownershipSnapshot !== undefined) {
       const ownership = input.ownershipSnapshot;
       retainedDescendants = ownership.descendants;
       // Once root ownership is lost the live scan may describe an unrelated
       // process that reused the PID. Keep only identities retained while the
-      // root was owned, and stay incomplete when either snapshot was.
+      // root was owned. A failed late scan still lets those identities be
+      // verified and stopped; it only keeps the overall proof unproven.
+      lateCaptureUnverified = tree.captureComplete === false;
       const captureError = ownership.captureError ?? tree.captureError;
       tree = {
         descendants: [...ownership.descendants],
-        captureComplete: ownership.captureComplete !== false && tree.captureComplete !== false,
+        captureComplete: ownership.captureComplete !== false,
         ...(captureError !== undefined ? { captureError } : {}),
       };
       ownershipSnapshotUsed = true;
@@ -441,6 +512,12 @@ export async function teardownProviderProcessTree(
         includeRootTree,
         onError: (error) => signalErrors.push(error),
       });
+      // Group membership survives reparenting: signalling the group reaches
+      // workers the late tree scan can no longer see.
+      if (groupPid !== undefined) {
+        const error = signalGroup(groupPid, killSignal);
+        if (error) signalErrors.push(error);
+      }
     };
 
     const inspectDescendants = async (
@@ -468,7 +545,7 @@ export async function teardownProviderProcessTree(
         if (rootExited && (sinceLastInspect === null || sinceLastInspect >= inspectIntervalMs)) {
           lastInspectedAt = now();
           remainingDescendants = await inspectDescendants(remainingMs);
-          if (remainingDescendants !== null && remainingDescendants.length === 0) {
+          if (remainingDescendants !== null && remainingDescendants.length === 0 && groupGone()) {
             return { proven: true as const, remainingDescendants };
           }
         }
@@ -487,11 +564,35 @@ export async function teardownProviderProcessTree(
         if (finalInspection !== null) {
           remainingDescendants = finalInspection;
         }
-        if (finalInspection !== null && finalInspection.length === 0) {
+        if (finalInspection !== null && finalInspection.length === 0 && groupGone()) {
           return { proven: true as const, remainingDescendants: finalInspection };
         }
       }
       return { proven: false as const, remainingDescendants };
+    };
+
+    // A successful wait with a failed late scan is still not overall proof:
+    // cleanup ran against the retained identities, but unseen ones may remain.
+    const provenResult = (
+      escalated: boolean,
+      remaining: ReadonlyArray<CapturedProcess> | null,
+    ): SupervisedProcessTeardownResult => {
+      if (lateCaptureUnverified) {
+        throw new ProviderProcessExitUnprovenError({
+          rootPid: input.rootPid,
+          rootExited,
+          remainingDescendants: remaining,
+          captureComplete: tree.captureComplete !== false,
+          captureError: tree.captureError,
+        });
+      }
+      return {
+        escalated,
+        signalErrors,
+        capturedBeforeRootExit,
+        ...(ownershipSnapshotUsed ? { ownershipSnapshotUsed: true } : {}),
+        ...(groupPid !== undefined ? { ownershipGroupUsed: true } : {}),
+      };
     };
 
     signal("SIGTERM", !rootExited);
@@ -499,12 +600,7 @@ export async function teardownProviderProcessTree(
       positiveDuration(input.termGraceMs, DEFAULT_TERM_GRACE_MS),
     );
     if (graceful.proven) {
-      return {
-        escalated: false,
-        signalErrors,
-        capturedBeforeRootExit,
-        ...(ownershipSnapshotUsed ? { ownershipSnapshotUsed: true } : {}),
-      };
+      return provenResult(false, graceful.remainingDescendants);
     }
 
     let forceTree = tree;
@@ -538,12 +634,7 @@ export async function teardownProviderProcessTree(
       positiveDuration(input.forceExitMs, DEFAULT_FORCE_EXIT_MS),
     );
     if (forced.proven) {
-      return {
-        escalated: true,
-        signalErrors,
-        capturedBeforeRootExit,
-        ...(ownershipSnapshotUsed ? { ownershipSnapshotUsed: true } : {}),
-      };
+      return provenResult(true, forced.remainingDescendants);
     }
 
     throw new ProviderProcessExitUnprovenError({
