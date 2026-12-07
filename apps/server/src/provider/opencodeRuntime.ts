@@ -118,6 +118,8 @@ export interface OpenCodeServerConnection {
 
 interface PooledOpenCodeServer {
   readonly key: string;
+  /** State-directory identity, shared by every server that could mutate the same provider state. */
+  readonly stateIdentity: string;
   readonly server: OpenCodeServerProcess;
   readonly scope: Scope.Closeable;
   readonly closeOnRelease: boolean;
@@ -387,6 +389,25 @@ function pooledOpenCodeServerKey(input: {
     homeDir: input.homeDir ?? null,
     isolationRootDir: input.isolationRootDir ?? null,
     environment: environmentFingerprint(input.environment),
+  });
+}
+
+/**
+ * Identity of the provider state a server can mutate. A server whose teardown is
+ * unproven must block every later start that would share this state, even when a
+ * per-thread pool isolation key makes the pool key unique.
+ */
+function pooledServerStateIdentity(input: {
+  readonly binaryPath: string;
+  readonly cwd?: string | undefined;
+  readonly homeDir?: string | undefined;
+  readonly isolationRootDir?: string | undefined;
+}): string {
+  return JSON.stringify({
+    binaryPath: input.binaryPath,
+    cwd: input.cwd ?? null,
+    homeDir: input.homeDir ?? null,
+    isolationRootDir: input.isolationRootDir ?? null,
   });
 }
 
@@ -955,6 +976,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
     );
     const pooledServerMutex = yield* Semaphore.make(1);
     const pooledServers = new Map<string, PooledOpenCodeServer>();
+    // State identities whose server tree was detached without process-exit proof.
+    // A later start must not spawn a second server over the same provider state.
+    const unretiredServerIdentities = new Set<string>();
 
     const runOpenCodeCommand: OpenCodeRuntimeShape["runOpenCodeCommand"] = (input) =>
       Effect.gen(function* () {
@@ -1366,11 +1390,19 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       }
 
       // Detach whatever proof says: a tree that could not be proven gone must not
-      // stay registered, or the next acquire would reuse a half-closed scope and
-      // the thread could never start a server again.
-      yield* Scope.close(pooledServer.scope, Exit.void).pipe(
-        Effect.ensuring(detachPooledServer(pooledServer)),
-      );
+      // stay registered, or the next acquire would reuse a half-closed scope.
+      // The state identity stays unretired, so no replacement server may start
+      // over provider state the old tree might still hold.
+      const closeExit = yield* Effect.exit(Scope.close(pooledServer.scope, Exit.void));
+      yield* detachPooledServer(pooledServer);
+      if (Exit.isFailure(closeExit)) {
+        unretiredServerIdentities.add(pooledServer.stateIdentity);
+        yield* Effect.logError("OpenCode server pool entry closed without process-exit proof", {
+          poolKey: pooledServer.key,
+          cause: Cause.pretty(closeExit.cause),
+        });
+        return yield* Effect.failCause(closeExit.cause);
+      }
     });
 
     const schedulePooledServerIdleClose = Effect.fn("schedulePooledServerIdleClose")(function* (
@@ -1388,7 +1420,8 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 return;
               }
               pooledServer.idleCloseFiber = null;
-              yield* closePooledServer(pooledServer);
+              // closePooledServer reports an unproven teardown itself.
+              yield* closePooledServer(pooledServer).pipe(Effect.ignore);
             }),
           ),
         ),
@@ -1409,10 +1442,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               }
               pooledServer.exitWatchFiber = null;
               // Same invariant as closePooledServer: a process that exited but whose
-              // tree cannot be proven gone must not stay registered.
-              yield* Scope.close(pooledServer.scope, Exit.void).pipe(
-                Effect.ensuring(detachPooledServer(pooledServer)),
-              );
+              // tree cannot be proven gone must not stay registered. The helper
+              // reports the unproven teardown instead of dropping it silently.
+              yield* closePooledServer(pooledServer).pipe(Effect.ignore);
             }),
           ),
         ),
@@ -1456,11 +1488,19 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               : {}),
           };
           const key = pooledOpenCodeServerKey(pooledInput);
+          const stateIdentity = pooledServerStateIdentity(pooledInput);
           const existing = pooledServers.get(key);
           if (existing) {
             yield* cancelPooledServerIdleClose(existing);
             existing.refCount += 1;
             return existing;
+          }
+          if (unretiredServerIdentities.has(stateIdentity)) {
+            // Fail closed: the previous tree may still hold this provider state.
+            return yield* new OpenCodeRuntimeError({
+              operation: "stopOpenCodeServerProcess",
+              detail: `Refusing to start a replacement ${pooledInput.cliSpec?.displayName ?? "OpenCode"} server: the previous server process tree for this state directory was not proven stopped.`,
+            });
           }
 
           // Start lazily on first real use, then keep warm only while recent sessions need it.
@@ -1476,12 +1516,21 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               );
 
               if (Exit.isFailure(startedExit)) {
-                yield* Scope.close(serverScope, Exit.void).pipe(Effect.ignore);
+                // The failed start still owns its server scope. A close that cannot
+                // prove the process tree stopped must never look like a proven one:
+                // keep its cause, block this provider state, and let the caller
+                // classify the attempt as uncertain.
+                const closeExit = yield* Effect.exit(Scope.close(serverScope, Exit.void));
+                if (Exit.isFailure(closeExit)) {
+                  unretiredServerIdentities.add(stateIdentity);
+                  return yield* Effect.failCause(Cause.combine(startedExit.cause, closeExit.cause));
+                }
                 return yield* Effect.failCause(startedExit.cause);
               }
 
               const pooledServer: PooledOpenCodeServer = {
                 key,
+                stateIdentity,
                 server: startedExit.value,
                 scope: serverScope,
                 closeOnRelease: pooledInput.poolIsolationKey !== undefined,
@@ -1519,15 +1568,8 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         Effect.gen(function* () {
           for (const pooledServer of Array.from(pooledServers.values())) {
             // Shutdown must keep retiring the remaining entries even when one
-            // cannot prove its tree stopped.
-            yield* closePooledServer(pooledServer).pipe(
-              Effect.catchCause((cause) =>
-                Effect.logWarning("OpenCode server pool entry closed without process-exit proof", {
-                  poolKey: pooledServer.key,
-                  cause: Cause.pretty(cause),
-                }),
-              ),
-            );
+            // cannot prove its tree stopped; closePooledServer reports that.
+            yield* Effect.exit(closePooledServer(pooledServer));
           }
         }),
       ),

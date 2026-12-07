@@ -130,8 +130,10 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
       const cmd = command as unknown as {
         options?: { cwd?: string; env?: NodeJS.ProcessEnv };
       };
-      const url = `http://127.0.0.1:${59000 + state.spawnUrls.length}`;
-      const pid = 59_000 + state.spawnUrls.length;
+      const index = state.spawnUrls.length;
+      const url = `http://127.0.0.1:${59000 + index}`;
+      const pid = 59_000 + index;
+      const exitCode = state.serverExits?.[index];
       state.spawnUrls.push(url);
       state.spawnCwds?.push(cmd.options?.cwd);
       state.spawnEnvironments?.push(cmd.options?.env);
@@ -141,9 +143,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
           stdout: `${state.readyPrefix ?? OPENCODE_CLI_SPEC.serverReadyPrefix} on ${url}\n`,
           stderr: "",
           pid,
-          ...(state.serverExits?.[state.spawnUrls.length - 1] !== undefined
-            ? { exitCode: state.serverExits[state.spawnUrls.length - 1] }
-            : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
           kill: () =>
             Effect.sync(() => {
               state.killUrls.push(url);
@@ -172,6 +172,11 @@ function openCodeRuntimePoolTestLayer(state: {
   spawnEnvironments?: Array<NodeJS.ProcessEnv | undefined>;
   killUrls: Array<string>;
   readyPrefix?: string;
+  serverExits?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
+  /** Server URL whose teardown cannot prove process-tree exit. */
+  unprovenUrl?: string;
+  /** Runs when the unproven teardown starts, so a test can await it deterministically. */
+  onUnprovenTeardown?: () => void;
 }) {
   const processUrls = new Map<number, string>();
   return Layer.merge(
@@ -186,6 +191,16 @@ function openCodeRuntimePoolTestLayer(state: {
       teardownProcessTree: async ({ rootPid }) => {
         const url = processUrls.get(rootPid);
         if (url) state.killUrls.push(url);
+        if (url !== undefined && url === state.unprovenUrl) {
+          state.onUnprovenTeardown?.();
+          throw new ProviderProcessExitUnprovenError({
+            rootPid,
+            rootExited: true,
+            remainingDescendantPids: null,
+            captureComplete: false,
+            captureError: "ps failed: timed out",
+          });
+        }
         return { escalated: false, signalErrors: [] };
       },
     }).pipe(Layer.provide(mockPooledOpenCodeServerSpawnerLayer({ ...state, processUrls }))),
@@ -1569,36 +1584,12 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
-  it("detaches a pooled server whose exit proof fails so the next acquire starts fresh", async () => {
-    const state = { spawnUrls: [] as Array<string>, killUrls: [] as Array<string> };
-    const processUrls = new Map<number, string>();
-    const unprovenUrl = "http://127.0.0.1:59000";
-    const layer = Layer.merge(
-      makeOpenCodeRuntimeLive({
-        netService: {
-          canListenOnHost: () => Effect.succeed(true),
-          isPortAvailableOnLoopback: () => Effect.succeed(true),
-          reserveLoopbackPort: () => Effect.succeed(59_000),
-          findAvailablePort: () => Effect.succeed(59_000),
-        },
-        fetchImpl: legacyProbeResponse,
-        teardownProcessTree: async ({ rootPid }) => {
-          const url = processUrls.get(rootPid);
-          if (url) state.killUrls.push(url);
-          if (url === unprovenUrl) {
-            throw new ProviderProcessExitUnprovenError({
-              rootPid,
-              rootExited: true,
-              remainingDescendantPids: null,
-              captureComplete: false,
-              captureError: "ps failed: timed out",
-            });
-          }
-          return { escalated: false, signalErrors: [] };
-        },
-      }).pipe(Layer.provide(mockPooledOpenCodeServerSpawnerLayer({ ...state, processUrls }))),
-      TestClock.layer(),
-    );
+  it("refuses a replacement server while a pooled server tree is unretired", async () => {
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrl: "http://127.0.0.1:59000",
+    };
 
     await Effect.runPromise(
       Effect.scoped(
@@ -1617,63 +1608,36 @@ describe("OpenCodeRuntime local server pool", () => {
           const closeExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
           expect(Exit.isFailure(closeExit)).toBe(true);
 
-          // It must not stay registered: a closed, half-released entry would make
-          // every later session start fail on the same unprovable tree.
+          // The old tree may still hold the state directory, so no second server
+          // may start over it, even under a fresh per-thread isolation key.
           const secondScope = yield* Scope.make();
-          const second = yield* runtime
-            .connectToOpenCodeServer({
-              binaryPath: "opencode",
-              cwd: "/repo",
-              poolIsolationKey: "synara-thread-unproven",
-            })
-            .pipe(Effect.provideService(Scope.Scope, secondScope));
-          expect(second.url).toBe("http://127.0.0.1:59001");
-          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
+          const secondExit = yield* Effect.exit(
+            runtime
+              .connectToOpenCodeServer({
+                binaryPath: "opencode",
+                cwd: "/repo",
+                poolIsolationKey: "synara-thread-unproven-retry",
+              })
+              .pipe(Effect.provideService(Scope.Scope, secondScope)),
+          );
+          expect(Exit.isFailure(secondExit)).toBe(true);
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
           yield* Scope.close(secondScope, Exit.void);
         }),
-      ).pipe(Effect.provide(layer)),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
   });
 
-  it("detaches a pooled server from the exit watcher when its exit proof fails", async () => {
-    const state = { spawnUrls: [] as Array<string>, killUrls: [] as Array<string> };
-    const processUrls = new Map<number, string>();
-    const unprovenUrl = "http://127.0.0.1:59000";
+  it("reports and blocks a server whose exit-watcher teardown is unproven", async () => {
     const serverExit = Deferred.makeUnsafe<ChildProcessSpawner.ExitCode>();
-    const layer = Layer.merge(
-      makeOpenCodeRuntimeLive({
-        netService: {
-          canListenOnHost: () => Effect.succeed(true),
-          isPortAvailableOnLoopback: () => Effect.succeed(true),
-          reserveLoopbackPort: () => Effect.succeed(59_000),
-          findAvailablePort: () => Effect.succeed(59_000),
-        },
-        fetchImpl: legacyProbeResponse,
-        teardownProcessTree: async ({ rootPid }) => {
-          const url = processUrls.get(rootPid);
-          if (url) state.killUrls.push(url);
-          if (url === unprovenUrl) {
-            throw new ProviderProcessExitUnprovenError({
-              rootPid,
-              rootExited: true,
-              remainingDescendantPids: null,
-              captureComplete: false,
-              captureError: "ps failed: timed out",
-            });
-          }
-          return { escalated: false, signalErrors: [] };
-        },
-      }).pipe(
-        Layer.provide(
-          mockPooledOpenCodeServerSpawnerLayer({
-            ...state,
-            processUrls,
-            serverExits: [Deferred.await(serverExit)],
-          }),
-        ),
-      ),
-      TestClock.layer(),
-    );
+    const teardownStarted = Deferred.makeUnsafe<void>();
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrl: "http://127.0.0.1:59000",
+      serverExits: [Deferred.await(serverExit)],
+      onUnprovenTeardown: () => Deferred.doneUnsafe(teardownStarted, Effect.void),
+    };
 
     await Effect.runPromise(
       Effect.scoped(
@@ -1689,24 +1653,26 @@ describe("OpenCodeRuntime local server pool", () => {
             .pipe(Effect.provideService(Scope.Scope, firstScope));
 
           // The server process exits on its own. The watcher cannot prove the tree
-          // stopped, so it must still drop the entry instead of keeping a dead one.
+          // stopped; the teardown handshake orders the assertion without yields.
           yield* Deferred.succeed(serverExit, ChildProcessSpawner.ExitCode(0));
-          yield* Effect.forEach([1, 2, 3], () => Effect.yieldNow, { discard: true });
+          yield* Deferred.await(teardownStarted);
 
           const secondScope = yield* Scope.make();
-          const second = yield* runtime
-            .connectToOpenCodeServer({
-              binaryPath: "opencode",
-              cwd: "/repo",
-              poolIsolationKey: "synara-thread-watcher",
-            })
-            .pipe(Effect.provideService(Scope.Scope, secondScope));
-          expect(second.url).toBe("http://127.0.0.1:59001");
-          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
+          const secondExit = yield* Effect.exit(
+            runtime
+              .connectToOpenCodeServer({
+                binaryPath: "opencode",
+                cwd: "/repo",
+                poolIsolationKey: "synara-thread-watcher",
+              })
+              .pipe(Effect.provideService(Scope.Scope, secondScope)),
+          );
+          expect(Exit.isFailure(secondExit)).toBe(true);
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
           yield* Scope.close(firstScope, Exit.void);
           yield* Scope.close(secondScope, Exit.void);
         }),
-      ).pipe(Effect.provide(layer)),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
   });
 
