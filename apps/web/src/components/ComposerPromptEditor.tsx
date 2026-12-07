@@ -1020,6 +1020,14 @@ function ComposerPromptEditorInner({
     }
   }, [disabled, editor, isEditable]);
 
+  // A prediction longer than the field's cap scrolls: open at its end, where the Tab hint
+  // is, the way the editor follows its caret. The full suggestion stays one scroll away.
+  const predictionBoxRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const box = predictionBoxRef.current;
+    if (box) box.scrollTop = box.scrollHeight;
+  }, [prediction, singleLine]);
+
   useLayoutEffect(() => {
     const normalizedCursor = clampCollapsedComposerCursor(value, cursor);
     const previousSnapshot = snapshotRef.current;
@@ -1240,7 +1248,10 @@ function ComposerPromptEditorInner({
           as tall as whichever is taller: the ghost's rows grow the composer instead of
           spilling over the controls below. The field scrolls at the editor's own max height,
           so a long prediction cannot push the composer past it. */}
-      <div className={cn("relative", prediction && "grid max-h-[200px] overflow-y-auto")}>
+      <div
+        ref={predictionBoxRef}
+        className={cn("relative", prediction && "grid max-h-[200px] overflow-y-auto")}
+      >
         <PlainTextPlugin
           contentEditable={
             <ContentEditable

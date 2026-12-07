@@ -463,7 +463,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expect(box.getBoundingClientRect().height).toBeLessThanOrEqual(200.5);
       expect(overlay()?.textContent).toBe(`${longSuggestion}Tab`);
 
-      box.scrollTop = box.scrollHeight;
+      // The preview opens at its end, so the Tab hint is visible without scrolling.
       const chipRect = overlay()!.querySelector("kbd")!.getBoundingClientRect();
       const boxRect = box.getBoundingClientRect();
       expect(chipRect.top).toBeGreaterThanOrEqual(boxRect.top - 0.5);
@@ -474,6 +474,10 @@ describe("ComposerPromptEditor prediction overlay", () => {
         chipRect.top + chipRect.height / 2,
       );
       expect(hit === mounted.editor || mounted.editor.contains(hit)).toBe(true);
+      // The full suggestion stays reachable: the preview still scrolls back to its start.
+      expect(box.scrollHeight).toBeGreaterThan(box.clientHeight);
+      box.scrollTop = 0;
+      expect(box.scrollTop).toBe(0);
     });
 
     it("wraps an oversized final token and keeps the chip beside its last fragment", async () => {
@@ -486,10 +490,15 @@ describe("ComposerPromptEditor prediction overlay", () => {
       const { box, chip, lastTextRow } = ghostParts();
       const chipRect = chip.getBoundingClientRect();
       const boxRect = box.getBoundingClientRect();
-      // The tail wrapped instead of forcing a horizontal scroll, and the chip follows it.
+      const gap = chipRect.left - lastTextRow.right;
+      // The tail wrapped instead of forcing a horizontal scroll, and the chip follows it on
+      // the same row: a chip wrapped onto its own line would fail the overlap and the gap.
       expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth + 1);
       expect(chipRect.right).toBeLessThanOrEqual(boxRect.right + 0.5);
-      expect(chipRect.left - lastTextRow.right).toBeLessThanOrEqual(16);
+      expect(chipRect.top).toBeLessThan(lastTextRow.bottom);
+      expect(chipRect.bottom).toBeGreaterThan(lastTextRow.top);
+      expect(gap).toBeGreaterThanOrEqual(0);
+      expect(gap).toBeLessThanOrEqual(16);
     });
   });
 });
