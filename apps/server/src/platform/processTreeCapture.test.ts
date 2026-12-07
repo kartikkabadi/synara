@@ -27,7 +27,7 @@ describe("asynchronous POSIX process capture", () => {
           const failed = scan.mock.calls.length <= failures;
           callback(
             failed ? Object.assign(new Error("spawn ps"), { code: "ENOENT" }) : null,
-            "101 100 S Sun Dec 6 12:00:00 2026 worker",
+            "100 1 S Sun Dec 6 12:00:00 2026 root\n101 100 S Sun Dec 6 12:00:00 2026 worker",
             "",
           );
           return {} as ChildProcess;
@@ -109,7 +109,11 @@ describe("asynchronous POSIX process capture", () => {
         if (scan.mock.calls.length === 1) {
           callback(Object.assign(new Error("spawn ps"), { code: "ENOENT" }), "", "");
         } else {
-          callback(null, "101 100 S Sun Dec 6 12:00:00 2026 worker", "");
+          callback(
+            null,
+            "100 1 S Sun Dec 6 12:00:00 2026 root\n101 100 S Sun Dec 6 12:00:00 2026 worker",
+            "",
+          );
         }
         return { kill: vi.fn() } as unknown as ChildProcess;
       });
@@ -141,35 +145,35 @@ describe("asynchronous POSIX process capture", () => {
     },
   );
 
-  it.each(
-    [
-      { failedScans: 0, context: "first scan" },
-      { failedScans: 2, context: "after failed scans" },
-    ].flatMap(({ failedScans, context }) =>
-      [
-        {
-          case: "the root is gone",
-          stdout: "1 0 S Sun Dec 6 12:00:00 2026 launchd",
-          expected: { descendants: [], captureComplete: false },
+  describe.each([
+    { failedScans: 0, context: "first scan" },
+    { failedScans: 2, context: "after failed scans" },
+  ])("root evidence on $context", ({ failedScans }) => {
+    it.each([
+      {
+        case: "the root is gone",
+        stdout: "1 0 S Sun Dec 6 12:00:00 2026 launchd",
+        expected: { descendants: [], captureComplete: false },
+      },
+      {
+        case: "the root is a zombie",
+        stdout: "100 1 Z Sun Dec 6 12:00:00 2026 root",
+        expected: { descendants: [], captureComplete: false },
+      },
+      {
+        case: "the root has only a child row",
+        stdout: "101 100 S Sun Dec 6 12:00:00 2026 worker",
+        expected: { descendants: [], captureComplete: false },
+      },
+      {
+        case: "the root is alive",
+        stdout: "100 1 S Sun Dec 6 12:00:00 2026 root\n101 100 S Sun Dec 6 12:00:00 2026 worker",
+        expected: {
+          descendants: [{ pid: 101, command: "worker", startedAt: "Sun Dec 6 12:00:00 2026" }],
+          captureComplete: true,
         },
-        {
-          case: "the root is a zombie",
-          stdout: "100 1 Z Sun Dec 6 12:00:00 2026 root",
-          expected: { descendants: [], captureComplete: false },
-        },
-        {
-          case: "the root is alive",
-          stdout: "100 1 S Sun Dec 6 12:00:00 2026 root\n101 100 S Sun Dec 6 12:00:00 2026 worker",
-          expected: {
-            descendants: [{ pid: 101, command: "worker", startedAt: "Sun Dec 6 12:00:00 2026" }],
-            captureComplete: true,
-          },
-        },
-      ].map((rootCase) => ({ ...rootCase, failedScans, context })),
-    ),
-  )(
-    "requires a live root in a snapshot ($context, $case)",
-    async ({ failedScans, stdout, expected }) => {
+      },
+    ])("requires a live root when $case", async ({ stdout, expected }) => {
       vi.useFakeTimers();
       const scan = vi
         .spyOn(processRuntime, "execProcessFile")
@@ -185,14 +189,18 @@ describe("asynchronous POSIX process capture", () => {
       await vi.runAllTimersAsync();
       await expect(pending).resolves.toEqual(expected);
       expect(scan).toHaveBeenCalledTimes(failedScans + 1);
-    },
-  );
+    });
+  });
 
   it("requests untruncated command lines for identity checks", async () => {
     const scan = vi
       .spyOn(processRuntime, "execProcessFile")
       .mockImplementation((_command, _args, _options, callback) => {
-        callback(null, "101 100 S Sun Dec 6 12:00:00 2026 worker", "");
+        callback(
+          null,
+          "100 1 S Sun Dec 6 12:00:00 2026 root\n101 100 S Sun Dec 6 12:00:00 2026 worker",
+          "",
+        );
         return {} as ChildProcess;
       });
     const identityScan = vi

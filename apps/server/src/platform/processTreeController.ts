@@ -461,13 +461,11 @@ export async function captureProcessTree(
       return { descendants: [], captureComplete: false, captureError: snapshot };
     }
     // The root may have exited before or between scans and had its children
-    // reparented. Judge it from the same snapshot that captured the tree: an
-    // absent or zombie root is unproven, while an exit after the scan keeps
-    // the descendants it captured.
-    const rootPresent =
-      snapshot.childrenByParentPid.has(rootPid) ||
-      processesByPid(snapshot.childrenByParentPid).has(rootPid);
-    if (!rootPresent || snapshot.exitedPids.has(rootPid)) {
+    // reparented. Require the root's own row with a live state: a parent-map
+    // key alone can outlive a provider that ps never listed. An exit after the
+    // scan keeps the descendants it captured.
+    const rootRow = processesByPid(snapshot.childrenByParentPid).get(rootPid);
+    if (rootRow === undefined || snapshot.exitedPids.has(rootPid)) {
       return { descendants: [], captureComplete: false };
     }
     return capturedTreeFromChildrenMap(rootPid, snapshot.childrenByParentPid);

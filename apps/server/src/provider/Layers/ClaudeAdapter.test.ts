@@ -73,6 +73,8 @@ vi.mock("effect", async (importOriginal) => {
 function makeClaudeAdapterLive(options?: ClaudeAdapterLiveOptions) {
   return makeClaudeAdapterLiveBase({
     readClaudeCliVersion: async () => MINIMUM_CLAUDE_AUTO_MODE_CLI_VERSION,
+    // Test processes have fake PIDs; capture is exercised where it matters.
+    captureProcessTree: async () => ({ descendants: [], captureComplete: true }),
     ...options,
   });
 }
@@ -6440,6 +6442,8 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       proveExit = resolve;
     });
     let teardownCalls = 0;
+    const order: string[] = [];
+    let retainedTree: unknown;
     const ownedProcess = {
       pid: 73_311,
       exitCode: 0,
@@ -6447,8 +6451,14 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     } as unknown as ClaudeOwnedProcess;
     const layer = makeClaudeAdapterLive({
       spawnClaudeCodeProcess: () => ownedProcess,
-      teardownProcessTree: async () => {
+      captureProcessTree: async (pid) => {
+        order.push(`capture:${pid}:closeCalls=${query.closeCalls}`);
+        return { descendants: [], captureComplete: true };
+      },
+      teardownProcessTree: async (input, dependencies) => {
+        order.push("teardown");
         teardownCalls += 1;
+        retainedTree = await dependencies?.captureProcessTree?.(input.rootPid);
         await exitProof;
         return { escalated: false, signalErrors: [] };
       },
@@ -6502,6 +6512,10 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
       assert.equal(query.closeCalls, 1);
       assert.equal(teardownCalls, 1);
+      // The tree is captured while the query still owns the CLI, and teardown
+      // reuses that retained snapshot.
+      assert.deepEqual(order, ["capture:73311:closeCalls=0", "teardown"]);
+      assert.deepEqual(retainedTree, { descendants: [], captureComplete: true });
       assert.equal((yield* adapter.listSessions()).length, 1);
       assert.deepEqual(
         observed.filter((event) => event.type === "task.completed"),

@@ -224,6 +224,10 @@ import {
   teardownProviderProcessTree,
   type ProcessExitHandle,
 } from "../supervisedProcessTeardown.ts";
+import {
+  captureProcessTree,
+  type CapturedProcessTree,
+} from "../../platform/processTreeController.ts";
 
 export { claudeHomeEnvironment } from "../claudeEnvironment.ts";
 
@@ -797,6 +801,7 @@ export interface ClaudeAdapterLiveOptions {
   // Waits before each automatic retry of an edge-blocked turn. Tests shrink them.
   readonly edgeBlockRetryDelaysMs?: ReadonlyArray<number>;
   readonly spawnClaudeCodeProcess?: (options: ClaudeSpawnOptions) => ClaudeOwnedProcess;
+  readonly captureProcessTree?: typeof captureProcessTree;
   readonly teardownProcessTree?: typeof teardownProviderProcessTree;
   readonly readClaudeCliVersion?: (input: {
     readonly binaryPath: string;
@@ -2624,6 +2629,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
       return forkSession(sessionId, forkOptions);
     };
     const teardownProcessTree = options?.teardownProcessTree ?? teardownProviderProcessTree;
+    const captureClaudeProcessTree = options?.captureProcessTree ?? captureProcessTree;
     const readClaudeCliVersion = options?.readClaudeCliVersion ?? readInstalledClaudeCliVersion;
 
     const sessions = new Map<ThreadId, ClaudeSessionContext>();
@@ -2732,13 +2738,19 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
     const teardownClaudeProcess = (
       threadId: ThreadId,
       owner: ClaudeProcessOwner,
+      retainedTree?: CapturedProcessTree,
     ): Effect.Effect<void, ProviderAdapterProcessError> => {
       const process = owner.process;
       if (!process) {
         return Effect.void;
       }
+      // A tree captured before query.close() survives the CLI exit that close
+      // can cause; teardown then proves exit against the retained identities.
+      const teardownProcess: typeof teardownProviderProcessTree = retainedTree
+        ? (input) => teardownProcessTree(input, { captureProcessTree: async () => retainedTree })
+        : teardownProcessTree;
       return Effect.tryPromise({
-        try: () => teardownChildProcessTree(process, teardownProcessTree),
+        try: () => teardownChildProcessTree(process, teardownProcess),
         catch: (cause) =>
           new ProviderAdapterProcessError({
             provider: PROVIDER,
@@ -7044,6 +7056,17 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           yield* Fiber.interrupt(streamFiber);
         }
 
+        // Capture while the query still owns the CLI. close() can make the CLI
+        // exit and reparent its workers, and teardown cannot recover that tree.
+        const ownedPid = context.processOwner.process?.pid;
+        const retainedTree =
+          ownedPid === undefined
+            ? undefined
+            : yield* Effect.tryPromise(() => captureClaudeProcessTree(ownedPid)).pipe(
+                Effect.map((tree) => (tree.captureComplete === false ? undefined : tree)),
+                Effect.orElseSucceed(() => undefined),
+              );
+
         // @effect-diagnostics-next-line tryCatchInEffectGen:off
         try {
           context.query.close();
@@ -7053,7 +7076,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         // Do not release session ownership until teardown proves the old
         // process tree exited. The stopped context remains non-routable and
         // prevents a replacement process from being spawned concurrently.
-        yield* teardownClaudeProcess(context.session.threadId, context.processOwner);
+        yield* teardownClaudeProcess(context.session.threadId, context.processOwner, retainedTree);
 
         // Retired background tasks cannot report their own SDK notification.
         // Publish terminal evidence only after the owned process has exited so
