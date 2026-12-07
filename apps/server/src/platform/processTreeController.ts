@@ -125,9 +125,10 @@ export function collectDescendantProcesses(
 
 const PROCESS_TABLE_SCAN_ARGS = ["-eo", "pid=,ppid=,lstart=,command="] as const;
 
-// The scan and its retries share one budget. A slow but successful first scan
-// may use all of it, and a hung scan delays teardown by at most this long
-// before failing closed with no captured descendants.
+// The scan and its retries share one budget on a monotonic clock. The first
+// attempt leaves one standard scan timeout in reserve for retries, and a hung
+// scan delays teardown by at most this long before failing closed with no
+// captured descendants.
 const ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS = 5_000;
 
 function processTableScanOptions(timeout = PROCESS_TREE_SCAN_TIMEOUT_MS) {
@@ -394,14 +395,18 @@ export async function captureProcessTree(
   const platform = options.platform ?? process.platform;
   if (platform !== "win32") {
     if (options.processTreeKiller) return options.processTreeKiller.capture(rootPid);
-    const deadline = Date.now() + ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS;
-    let snapshot = await captureProcessChildrenMap(ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS);
+    const deadline = performance.now() + ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS;
+    let snapshot = await captureProcessChildrenMap(
+      ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS - PROCESS_TREE_SCAN_TIMEOUT_MS,
+    );
     for (const delay of [50, 100]) {
-      if (typeof snapshot !== "string" || Date.now() + delay >= deadline) break;
+      if (typeof snapshot !== "string" || performance.now() + delay >= deadline) break;
       await new Promise<void>((resolve) => setTimeout(resolve, delay));
-      const remainingMs = deadline - Date.now();
+      const remainingMs = deadline - performance.now();
       if (remainingMs <= 0) break;
-      snapshot = await captureProcessChildrenMap(remainingMs);
+      snapshot = await captureProcessChildrenMap(
+        Math.min(remainingMs, PROCESS_TREE_SCAN_TIMEOUT_MS),
+      );
     }
     return typeof snapshot === "string"
       ? { descendants: [], captureComplete: false, captureError: snapshot }

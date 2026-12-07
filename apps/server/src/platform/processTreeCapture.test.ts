@@ -31,7 +31,7 @@ describe("asynchronous POSIX process capture", () => {
       const tree = await pending;
       expect(scan).toHaveBeenCalledTimes(Math.min(failures + 1, 3));
       expect(scan.mock.calls.map((call) => call[2].timeout)).toEqual(
-        [5_000, 4_950, 4_850].slice(0, scan.mock.calls.length),
+        [4_000, 1_000, 1_000].slice(0, scan.mock.calls.length),
       );
       expect(tree).toEqual(
         failures === 3
@@ -57,7 +57,7 @@ describe("asynchronous POSIX process capture", () => {
     },
   );
 
-  it("does not retry after the shared scan budget is exhausted", async () => {
+  it("retries a timed-out scan only while the shared budget remains", async () => {
     vi.useFakeTimers();
     const scan = vi
       .spyOn(processRuntime, "execProcessFile")
@@ -75,11 +75,32 @@ describe("asynchronous POSIX process capture", () => {
       });
     const pending = captureProcessTree(100, { platform: "darwin" });
     await vi.runAllTimersAsync();
-    expect(scan).toHaveBeenCalledTimes(1);
+    expect(scan.mock.calls.map((call) => call[2].timeout)).toEqual([4_000, 950]);
     await expect(pending).resolves.toEqual({
       descendants: [],
       captureComplete: false,
       captureError: "SIGTERM: scan timed out",
     });
   });
+
+  it.each([60_000, -60_000])(
+    "ignores a %ims system clock jump during a failed scan",
+    async (shiftMs) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      const scan = vi
+        .spyOn(processRuntime, "execProcessFile")
+        .mockImplementation((_command, _args, _options, callback) => {
+          if (scan.mock.calls.length === 1) vi.setSystemTime(Date.now() + shiftMs);
+          callback(Object.assign(new Error("spawn ps"), { code: "ENOENT" }), "", "");
+          return {} as ChildProcess;
+        });
+      const pending = captureProcessTree(100, { platform: "darwin" });
+      await vi.runAllTimersAsync();
+      await expect(pending).resolves.toMatchObject({
+        captureComplete: false,
+        captureError: "ENOENT: spawn ps",
+      });
+      expect(scan.mock.calls.map((call) => call[2].timeout)).toEqual([4_000, 1_000, 1_000]);
+    },
+  );
 });
