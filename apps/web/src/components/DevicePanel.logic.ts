@@ -105,6 +105,14 @@ export function stepDeviceFrameGate(
   // Codec config re-arms the keyframe requirement: a new parameter set means the
   // decoder is reconfigured, and a decoder cannot resume mid-GOP after that.
   if (header.codecConfig) {
+    // The helper sends a config immediately before every keyframe, including
+    // its periodic ones, so an in-order config mid-stream means that keyframe
+    // is already on its way. Asking for another would make the server restart
+    // the whole helper stream every couple of seconds.
+    const announcesNextKeyframe =
+      state.phase === "streaming" &&
+      state.lastSequence !== null &&
+      forwardSequenceDistance(state.lastSequence, header.sequence) === 1;
     return {
       state: {
         phase: "awaiting-keyframe",
@@ -112,7 +120,7 @@ export function stepDeviceFrameGate(
         droppedSinceResync: 0,
       },
       action: { kind: "configure" },
-      requestKeyframe: state.phase !== "awaiting-keyframe",
+      requestKeyframe: state.phase !== "awaiting-keyframe" && !announcesNextKeyframe,
     };
   }
 
@@ -489,6 +497,12 @@ export type DeviceAvailabilityView =
       readonly retryable: boolean;
     };
 
+function listCapabilityLabels(entries: readonly DeviceCapabilityStatus[]): string {
+  const names = entries.map((entry) => DEVICE_CAPABILITY_LABELS[entry.id]);
+  if (names.length <= 1) return names[0] ?? "";
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]!.toLowerCase()}`;
+}
+
 /**
  * "Accessibility inspection unavailable with Xcode 26.3 — streaming and input
  * unaffected": names what broke, the toolchain that broke it, and what still
@@ -500,19 +514,14 @@ function describeDegradedCapabilities(
 ): string {
   const broken = capabilities.filter((capability) => !capability.ok);
   const working = capabilities.filter((capability) => capability.ok);
-  const list = (entries: readonly DeviceCapabilityStatus[]): string => {
-    const names = entries.map((entry) => DEVICE_CAPABILITY_LABELS[entry.id]);
-    if (names.length <= 1) return names[0] ?? "";
-    return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]!.toLowerCase()}`;
-  };
-
   const xcode = toolchain?.xcodeVersion
     ? ` with Xcode ${toolchain.xcodeVersion}`
     : toolchain?.xcodeBuild
       ? ` with Xcode build ${toolchain.xcodeBuild}`
       : "";
-  const unaffected = working.length > 0 ? ` — ${list(working).toLowerCase()} unaffected` : "";
-  return `${list(broken)} unavailable${xcode}${unaffected}.`;
+  const unaffected =
+    working.length > 0 ? ` — ${listCapabilityLabels(working).toLowerCase()} unaffected` : "";
+  return `${listCapabilityLabels(broken)} unavailable${xcode}${unaffected}.`;
 }
 
 /**

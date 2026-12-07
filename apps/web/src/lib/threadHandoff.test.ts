@@ -13,7 +13,8 @@ import type { Thread } from "../types";
 import {
   buildThreadHandoffImportedActivities,
   buildThreadHandoffImportedMessages,
-  canContinueThreadHandoff,
+  deriveBlockedProviderHandoff,
+  ProviderHandoffBackgroundTasksError,
   resolveAvailableHandoffTargets,
   resolveProviderHandoffOutcome,
   resolveThreadHandoffAvailability,
@@ -26,62 +27,201 @@ import {
   type BrowserAnnotationDraft,
 } from "./browserAnnotations";
 
+const message = (id: string, role: "user" | "assistant", text: string) => ({
+  id: MessageId.makeUnsafe(id),
+  role,
+  text,
+  createdAt: "2026-07-23T10:00:00.000Z",
+  streaming: false as const,
+  source: "native" as const,
+});
+
+const readyStatus = (
+  provider: ProviderKind,
+  overrides: Partial<ServerProviderStatus> = {},
+): ServerProviderStatus => ({
+  provider,
+  instanceId: provider,
+  driver: provider,
+  status: "ready",
+  available: true,
+  authStatus: "authenticated",
+  checkedAt: "2026-08-07T12:00:00.000Z",
+  ...overrides,
+});
+
+const latestTurn = (requestedAt: string) =>
+  ({
+    turnId: "turn-1",
+    state: "error",
+    requestedAt,
+    startedAt: requestedAt,
+    completedAt: requestedAt,
+    assistantMessageId: null,
+  }) as unknown as Thread["latestTurn"];
+
+const providerHandoffActivity = (id: string, payload: Record<string, unknown> = {}) =>
+  ({
+    id: EventId.makeUnsafe(id),
+    tone: "info",
+    kind: "provider.handoff",
+    summary: "Handoff summary",
+    payload,
+    turnId: null,
+    createdAt: "2026-10-03T10:00:00.000Z",
+  }) as Thread["activities"][number];
+
+const kindActivity = (
+  kind: string,
+  payload: OrchestrationThreadActivity["payload"] = {},
+): OrchestrationThreadActivity => ({
+  id: EventId.makeUnsafe(`activity-${kind}`),
+  createdAt: "2026-07-21T00:00:00.000Z",
+  tone: "info",
+  kind,
+  summary: kind,
+  payload,
+  turnId: null,
+});
+
 describe("threadHandoff", () => {
   it("reads a same-thread handoff outcome from the activity keyed by its command", () => {
-    const activity = (id: string, payload: Record<string, unknown> = {}) =>
-      ({
-        id: EventId.makeUnsafe(id),
-        tone: "info",
-        kind: "provider.handoff",
-        summary: "Handoff summary",
-        payload,
-        turnId: null,
-        createdAt: "2026-10-03T10:00:00.000Z",
-      }) as Thread["activities"][number];
-
     expect(resolveProviderHandoffOutcome({ activities: [] }, "cmd-1")).toEqual({
       status: "pending",
     });
     expect(
-      resolveProviderHandoffOutcome({ activities: [activity("provider-handoff:cmd-2")] }, "cmd-1"),
+      resolveProviderHandoffOutcome(
+        { activities: [providerHandoffActivity("provider-handoff:cmd-2")] },
+        "cmd-1",
+      ),
     ).toEqual({ status: "pending" });
     expect(
-      resolveProviderHandoffOutcome({ activities: [activity("provider-handoff:cmd-1")] }, "cmd-1"),
+      resolveProviderHandoffOutcome(
+        { activities: [providerHandoffActivity("provider-handoff:cmd-1")] },
+        "cmd-1",
+      ),
     ).toEqual({ status: "completed" });
     expect(
       resolveProviderHandoffOutcome(
         {
           activities: [
-            activity("provider-handoff-failed:cmd-1", { detail: "Claude could not start." }),
+            providerHandoffActivity("provider-handoff-failed:cmd-1", {
+              detail: "Claude could not start.",
+            }),
           ],
         },
         "cmd-1",
       ),
     ).toEqual({ status: "failed", detail: "Claude could not start." });
-  });
-
-  it("continues in the same thread only when the provider changes", () => {
     expect(
-      canContinueThreadHandoff({ sourceProvider: "codex", targetProvider: "claudeAgent" }),
-    ).toBe(true);
-    // Another account of the same provider still needs a new thread.
-    expect(canContinueThreadHandoff({ sourceProvider: "codex", targetProvider: "codex" })).toBe(
-      false,
-    );
+      resolveProviderHandoffOutcome(
+        {
+          activities: [
+            providerHandoffActivity("provider-handoff-failed:cmd-1", {
+              detail: "Claude still has background tasks running in this thread.",
+              reason: "background-tasks",
+            }),
+          ],
+        },
+        "cmd-1",
+      ),
+    ).toEqual({
+      status: "failed",
+      detail: "Claude still has background tasks running in this thread.",
+      blockedByBackgroundTasks: true,
+    });
   });
 
-  const readyStatus = (
-    provider: ProviderKind,
-    overrides: Partial<ServerProviderStatus> = {},
-  ): ServerProviderStatus => ({
-    provider,
-    instanceId: provider,
-    driver: provider,
-    status: "ready",
-    available: true,
-    authStatus: "authenticated",
-    checkedAt: "2026-08-07T12:00:00.000Z",
-    ...overrides,
+  describe("deriveBlockedProviderHandoff", () => {
+    const claude: ModelSelection = { provider: "claudeAgent", model: "claude-sonnet-4-6" };
+    const codex: ModelSelection = { provider: "codex", model: "gpt-5.5" };
+    const handoffActivity = (
+      id: string,
+      kind: "provider.handoff" | "provider.handoff.failed",
+      createdAt: string,
+      extra: Record<string, unknown> = {},
+    ) =>
+      ({
+        id: EventId.makeUnsafe(id),
+        tone: kind === "provider.handoff" ? "info" : "error",
+        kind,
+        summary: "Handoff summary",
+        payload: {
+          sourceProvider: "claudeAgent",
+          sourceModel: claude.model,
+          targetProvider: "codex",
+          targetModel: codex.model,
+          sourceModelSelection: claude,
+          targetModelSelection: codex,
+          ...extra,
+        },
+        turnId: null,
+        createdAt,
+      }) as Thread["activities"][number];
+    const blocked = handoffActivity(
+      "provider-handoff-failed:cmd-1",
+      "provider.handoff.failed",
+      "2026-10-14T10:00:00.000Z",
+      { reason: "background-tasks", detail: "Claude still has background tasks running." },
+    );
+
+    it("surfaces the latest handoff refused by background tasks", () => {
+      const result = deriveBlockedProviderHandoff({
+        activities: [blocked],
+        latestTurn: latestTurn("2026-10-14T09:59:00.000Z"),
+        modelSelection: claude,
+      });
+      expect(result?.activityId).toBe("provider-handoff-failed:cmd-1");
+      expect(result?.info.targetModelSelection).toEqual(codex);
+    });
+
+    it("ignores other failures, later handoffs, newer turns, and a moved thread", () => {
+      const otherFailure = handoffActivity(
+        "provider-handoff-failed:cmd-2",
+        "provider.handoff.failed",
+        "2026-10-14T10:00:00.000Z",
+        { detail: "Codex could not start." },
+      );
+      const completed = handoffActivity(
+        "provider-handoff:cmd-3",
+        "provider.handoff",
+        "2026-10-14T10:01:00.000Z",
+      );
+      expect(
+        deriveBlockedProviderHandoff({
+          activities: [otherFailure],
+          latestTurn: null,
+          modelSelection: claude,
+        }),
+      ).toBeNull();
+      expect(
+        deriveBlockedProviderHandoff({
+          activities: [blocked, completed],
+          latestTurn: null,
+          modelSelection: claude,
+        }),
+      ).toBeNull();
+      expect(
+        deriveBlockedProviderHandoff({
+          activities: [blocked],
+          latestTurn: latestTurn("2026-10-14T10:05:00.000Z"),
+          modelSelection: claude,
+        }),
+      ).toBeNull();
+      expect(
+        deriveBlockedProviderHandoff({
+          activities: [blocked],
+          latestTurn: null,
+          modelSelection: codex,
+        }),
+      ).toBeNull();
+    });
+
+    it("names both providers in the refusal error", () => {
+      expect(new ProviderHandoffBackgroundTasksError("claudeAgent", "codex").message).toBe(
+        "Claude still has background tasks running in this thread, so it cannot switch to Codex yet.",
+      );
+    });
   });
 
   it("strips source-thread browser annotations and selections from imported messages", () => {
@@ -131,14 +271,6 @@ describe("threadHandoff", () => {
   });
 
   it("imports only the transcript through the requested message", () => {
-    const message = (id: string, role: "user" | "assistant", text: string) => ({
-      id: MessageId.makeUnsafe(id),
-      role,
-      text,
-      createdAt: "2026-07-23T10:00:00.000Z",
-      streaming: false as const,
-      source: "native" as const,
-    });
     const thread = {
       messages: [
         message("m1", "user", "first ask"),
@@ -163,26 +295,13 @@ describe("threadHandoff", () => {
   });
 
   it("drops usage invalidated by the latest compaction before handoff appends", () => {
-    const activity = (
-      kind: string,
-      payload: OrchestrationThreadActivity["payload"] = {},
-    ): OrchestrationThreadActivity => ({
-      id: EventId.makeUnsafe(`activity-${kind}`),
-      createdAt: "2026-07-21T00:00:00.000Z",
-      tone: "info",
-      kind,
-      summary: kind,
-      payload,
-      turnId: null,
-    });
-
     const imported = buildThreadHandoffImportedActivities({
       activities: [
-        activity("context-window.configured"),
-        activity("context-window.updated"),
-        activity("context-compaction", { state: "compacted" }),
-        activity("context-window.updated", { usedTokens: 20_000 }),
-        activity("tool.started"),
+        kindActivity("context-window.configured"),
+        kindActivity("context-window.updated"),
+        kindActivity("context-compaction", { state: "compacted" }),
+        kindActivity("context-window.updated", { usedTokens: 20_000 }),
+        kindActivity("tool.started"),
       ],
     });
 

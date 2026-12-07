@@ -10,11 +10,6 @@ import { Schema } from "effect";
 import { useEffect, useRef, useState } from "react";
 
 import { useAppSettings } from "../appSettings";
-import {
-  EMPTY_FEATURE_TOUR_SEEN,
-  FEATURE_TOUR_STORAGE_KEY,
-  FeatureTourSeenSchema,
-} from "../featureTour/store";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import { serverConfigQueryOptions, serverSettingsQueryOptions } from "../lib/serverReactQuery";
 import { isOrdinarySpaceProject } from "../lib/spaces";
@@ -51,11 +46,6 @@ export function useOnboarding(): UseOnboardingResult {
     INITIAL_STORAGE,
     OnboardingStorageSchema,
   );
-  const [, setFeatureTourSeen] = useLocalStorage(
-    FEATURE_TOUR_STORAGE_KEY,
-    EMPTY_FEATURE_TOUR_SEEN,
-    FeatureTourSeenSchema,
-  );
   const [sessionCompletion, setSessionCompletion] =
     useState<LocalOnboardingCompletion>(INITIAL_STORAGE);
   const { updateSettingsAndWait } = useAppSettings();
@@ -69,15 +59,14 @@ export function useOnboarding(): UseOnboardingResult {
   const installationKey = installationKeyQuery.data ?? null;
   // A Settings replay can finish before config arrives. Keep that dismissal in memory,
   // then bind it to the first known identity so another installation can still open its tour.
-  useEffect(() => {
-    if (
-      installationKey !== null &&
-      sessionCompletion.completedAt !== null &&
-      sessionCompletion.installationKey === null
-    ) {
-      setSessionCompletion({ ...sessionCompletion, installationKey });
-    }
-  }, [installationKey, sessionCompletion]);
+  // Bound during render (not in an effect); converges once the key is set.
+  if (
+    installationKey !== null &&
+    sessionCompletion.completedAt !== null &&
+    sessionCompletion.installationKey === null
+  ) {
+    setSessionCompletion((current) => ({ ...current, installationKey }));
+  }
   const sessionCompletedAt =
     sessionCompletion.installationKey === null
       ? sessionCompletion.completedAt
@@ -174,14 +163,9 @@ export function useOnboarding(): UseOnboardingResult {
     // Keep the fallback scoped even when Settings manually opens the tour before config
     // arrives. Only a known installation can safely retain a failed server write.
     if (installationKey !== null) {
+      // The app tour is left unseen on purpose: it follows the welcome flow and shows
+      // where Activity, Tasks, Inbox and Code review live in the workspace just opened.
       setStorage({ completedAt, installationKey });
-      // A new installation has just seen its welcome flow. Record this here, before
-      // delayed startup probes mount announcements, so it is not greeted twice.
-      if (openReason === "first-run") {
-        setFeatureTourSeen((seen) =>
-          seen.includes(installationKey) ? seen : [...seen, installationKey],
-        );
-      }
     }
     closeStore();
     if (serverCompletedAt === null) {

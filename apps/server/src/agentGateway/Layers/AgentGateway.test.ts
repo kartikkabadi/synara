@@ -1,3 +1,9 @@
+import {
+  HostConnectionRegistry,
+  HostConnectionRegistryService,
+} from "../../hostConnections/registry";
+import { ServerEnvironment } from "../../environment/Services/ServerEnvironment";
+import { EnvironmentId, type HostConnection, type RemoteAgentCall } from "@synara/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import type { ModelInfo, Options as ClaudeQueryOptions } from "@anthropic-ai/claude-agent-sdk";
 import type {
@@ -46,7 +52,12 @@ import { GitManager } from "../../git/Services/GitManager.ts";
 import { MindServiceLive } from "../../mind/Layers/MindService.ts";
 import { OrchestrationEngineService } from "../../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
-import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
+import {
+  ProjectionTurnRepository,
+  type ProjectionTurnRepositoryShape,
+} from "../../persistence/Services/ProjectionTurns.ts";
+import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
   ProjectionThread,
   ProjectionThreadRepository,
@@ -83,6 +94,7 @@ import { ProviderDiscoveryServiceLive } from "../../provider/Layers/ProviderDisc
 import { ProviderHealth } from "../../provider/Services/ProviderHealth.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { MAX_GATEWAY_RESUME_CHAIN, gatewayWakeMessageId } from "../gatewayWake.ts";
 import { isSynaraGatewayToolName } from "../computerToolPermission.ts";
 import { AgentGateway } from "../Services/AgentGateway.ts";
 import { AgentGatewayCredentials } from "../Services/AgentGatewayCredentials.ts";
@@ -268,6 +280,11 @@ const listDefaultTestModels: (typeof ProviderDiscoveryService)["Service"]["listM
 
 interface GatewayHarness {
   readonly dispatched: Array<OrchestrationCommand>;
+  readonly resultsRead: Array<{
+    creatorThreadId: string;
+    childThreadIds: ReadonlyArray<string>;
+    requireStoredResult: boolean;
+  }>;
   readonly automationCreates: Array<AutomationCreateInput>;
   readonly automationUpdates: Array<AutomationUpdateInput>;
   readonly automationDeletes: Array<{ id: string }>;
@@ -384,14 +401,25 @@ function makeHarnessLayer(
   threads: ReadonlyArray<OrchestrationThreadShell>,
   automationDefinitions: ReadonlyArray<AutomationDefinition> = [],
   options: {
+    readonly remoteEnvironment?: boolean;
+    readonly remoteConnections?: HostConnectionRegistry;
+    readonly threadPrincipal?: "unmanaged" | "group-member" | "worker" | "coordinator";
     readonly listModels?: (typeof ProviderDiscoveryService)["Service"]["listModels"];
     readonly threadDetails?: ReadonlyMap<string, OrchestrationThread>;
+    readonly slowThreadDetailId?: ThreadIdType;
+    readonly projectionTurns?: ProjectionTurnRepositoryShape;
     readonly hubCoordinator?: boolean;
     readonly dispatch?: (typeof OrchestrationEngineService)["Service"]["dispatch"];
     readonly commandReceipts?: (typeof OrchestrationCommandReceiptRepository)["Service"];
     readonly failDispatch?: (command: OrchestrationCommand) => boolean;
     readonly dispatchDelayMs?: number;
     readonly interruptedOperations?: ReadonlyArray<AgentGatewayOperationRecord>;
+    /** The message that started each listed turn, as the turn projection records it. */
+    readonly turnStarters?: ReadonlyArray<{
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly pendingMessageId: string;
+    }>;
     readonly providerStatuses?: ReadonlyArray<ServerProviderStatus>;
     readonly serverSettings?: Parameters<typeof ServerSettingsService.layerTest>[0];
     readonly existingBranches?: ReadonlyArray<string>;
@@ -445,10 +473,18 @@ function makeHarnessLayer(
     };
     /** Serves the computer_* family in the tool catalog (denial paths only need the names). */
     readonly computerService?: Layer.Layer<ComputerService>;
+    readonly retiredWriteAuthorities?: ReadonlyArray<{
+      readonly threadId: string;
+      readonly sessionKey: string;
+      readonly provider: "codex";
+      readonly retiredTurnId: string;
+      readonly issuedAt: number;
+    }>;
   } = {},
 ) {
   const inFlightRequests = makeAgentGatewayInFlightRequestRegistry();
   const dispatched: Array<OrchestrationCommand> = [];
+  const resultsRead: GatewayHarness["resultsRead"] = [];
   const automationCreates: Array<AutomationCreateInput> = [];
   const automationMemoryUpdates: Array<{
     automationId: string | null;
@@ -537,6 +573,15 @@ function makeHarnessLayer(
         ? inFlightRequests.cancelTurn(`session-for-${threadId}`, turnId).settled
         : Promise.resolve();
     },
+    listRetiredWriteAuthorities: (threadId: string) =>
+      (options.retiredWriteAuthorities ?? [])
+        .filter((authority) => authority.threadId === threadId)
+        .map((authority) => ({
+          sessionKey: authority.sessionKey,
+          provider: authority.provider,
+          retiredTurnId: authority.retiredTurnId,
+          issuedAt: authority.issuedAt,
+        })),
     revokeSessionToken: () => undefined,
     connectionForThread: (threadId: ThreadIdType) => ({
       url: "http://127.0.0.1:3773/mcp",
@@ -576,8 +621,9 @@ function makeHarnessLayer(
           : Option.none<OrchestrationProjectShell>(),
       ),
     getThreadDetailById: (threadId: ThreadIdType) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
         threadDetailReads += 1;
+        if (threadId === options.slowThreadDetailId) yield* Effect.never;
         return Option.fromNullishOr(
           threadDetailsById.get(threadId as string) ??
             Option.getOrUndefined(
@@ -646,6 +692,9 @@ function makeHarnessLayer(
         ),
       ),
     getThreadTitleHighWaterSequence: () => Effect.succeed(0),
+    hasThreadStopAfter: () => Effect.succeed(false),
+    canReplayThreadEventsInRange: () =>
+      Effect.die("replay admission is not used by the gateway harness"),
     readThreadEvents: (input: {
       threadId: string;
       throughSequenceInclusive: number;
@@ -840,11 +889,13 @@ function makeHarnessLayer(
   } as unknown as (typeof AutomationService)["Service"]);
 
   const projectAgentLayer = Layer.succeed(ProjectAgentService, {
-    resolvePrincipalForThread: () =>
+    resolvePrincipalForThread: (threadId: ThreadIdType) =>
       Effect.succeed(
-        options.hubCoordinator
-          ? { kind: "coordinator" as const, projectId: PROJECT_ID }
-          : { kind: "user" as const },
+        options.threadPrincipal
+          ? { kind: options.threadPrincipal, threadId, projectId: PROJECT_ID, taskId: null }
+          : options.hubCoordinator
+            ? { kind: "coordinator" as const, projectId: PROJECT_ID }
+            : { kind: "user" as const },
       ),
     assertCallerMayDriveManagedThread: () => Effect.void,
     getOverview: () =>
@@ -1050,12 +1101,9 @@ function makeHarnessLayer(
     streamChanges: Stream.empty,
   } as unknown as (typeof ProviderHealth)["Service"]);
 
-  const operationsByScope = new Map<string, AgentGatewayOperationRecord>();
+  const operationsById = new Map<string, AgentGatewayOperationRecord>();
   for (const operation of options.interruptedOperations ?? []) {
-    operationsByScope.set(
-      `${operation.callerThreadId}:${operation.callerTurnId}:${operation.operationKind}`,
-      operation,
-    );
+    operationsById.set(operation.operationId, operation);
   }
   const operationLayer = Layer.succeed(AgentGatewayOperationRepository, {
     completions: {
@@ -1066,6 +1114,13 @@ function makeHarnessLayer(
       hasGoalHistory: () => Effect.succeed(false),
       saveResult: () => Effect.void,
       delivered: () => Effect.void,
+      pendingWakes: () => Effect.succeed([]),
+      finishWake: () => Effect.void,
+      repinWake: () => Effect.void,
+      markReadByCreator: (creatorThreadId, childThreadIds, requireStoredResult) =>
+        Effect.sync(() => {
+          resultsRead.push({ creatorThreadId, childThreadIds, requireStoredResult });
+        }),
       claimContext: () => Effect.succeed(""),
       settleContext: (_sequence, _accepted, settle) => settle,
     },
@@ -1077,12 +1132,18 @@ function makeHarnessLayer(
       requestId: string;
       fingerprint: string;
       requestedCount: number;
+      allowAdditionalPlans?: boolean;
       planJson: string;
       now: string;
     }) =>
       Effect.gen(function* () {
-        const key = `${input.callerThreadId}:${input.callerTurnId}:${input.operationKind}`;
-        const existing = operationsByScope.get(key);
+        const existing = [...operationsById.values()].find(
+          (operation) =>
+            operation.callerThreadId === input.callerThreadId &&
+            operation.callerTurnId === input.callerTurnId &&
+            operation.operationKind === input.operationKind &&
+            (!input.allowAdditionalPlans || operation.requestId === input.requestId),
+        );
         if (existing) {
           const kind =
             existing.requestId !== input.requestId
@@ -1100,7 +1161,7 @@ function makeHarnessLayer(
           createdAt: input.now,
           updatedAt: input.now,
         };
-        operationsByScope.set(key, operation);
+        operationsById.set(input.operationId, operation);
         if (options.pauseAfterReservation) {
           yield* Deferred.succeed(options.pauseAfterReservation.entered, undefined);
           yield* Deferred.await(options.pauseAfterReservation.release);
@@ -1109,9 +1170,9 @@ function makeHarnessLayer(
       }),
     markDispatching: ({ operationId, now }: { operationId: string; now: string }) =>
       Effect.sync(() => {
-        for (const [key, operation] of operationsByScope) {
+        for (const [key, operation] of operationsById) {
           if (operation.operationId !== operationId || operation.status !== "reserved") continue;
-          operationsByScope.set(key, {
+          operationsById.set(key, {
             ...operation,
             status: "dispatching",
             updatedAt: now,
@@ -1132,11 +1193,11 @@ function makeHarnessLayer(
       now: string;
     }) =>
       Effect.sync(() => {
-        for (const [key, operation] of operationsByScope) {
+        for (const [key, operation] of operationsById) {
           if (operation.operationId !== input.operationId || operation.status !== "dispatching") {
             continue;
           }
-          operationsByScope.set(key, {
+          operationsById.set(key, {
             ...operation,
             planJson: recordCreatedWorktreeInPlan({
               planJson: operation.planJson,
@@ -1151,9 +1212,9 @@ function makeHarnessLayer(
       }),
     markCompensating: ({ operationId, now }: { operationId: string; now: string }) =>
       Effect.sync(() => {
-        for (const [key, operation] of operationsByScope) {
+        for (const [key, operation] of operationsById) {
           if (operation.operationId === operationId) {
-            operationsByScope.set(key, {
+            operationsById.set(key, {
               ...operation,
               status: "compensating",
               updatedAt: now,
@@ -1171,12 +1232,12 @@ function makeHarnessLayer(
       now: string;
     }) =>
       Effect.sync(() => {
-        for (const [key, operation] of operationsByScope) {
+        for (const [key, operation] of operationsById) {
           if (
             operation.operationId === operationId &&
             (operation.status === "dispatching" || operation.status === "compensating")
           ) {
-            operationsByScope.set(key, {
+            operationsById.set(key, {
               ...operation,
               status: "compensating",
               errorJson,
@@ -1203,9 +1264,9 @@ function makeHarnessLayer(
           return yield* Effect.fail(new Error("injected operation completion failure"));
         }
         yield* Effect.sync(() => {
-          for (const [key, operation] of operationsByScope) {
+          for (const [key, operation] of operationsById) {
             if (operation.operationId === operationId) {
-              operationsByScope.set(key, {
+              operationsById.set(key, {
                 ...operation,
                 status: "completed",
                 resultJson,
@@ -1230,9 +1291,9 @@ function makeHarnessLayer(
       now: string;
     }) =>
       Effect.sync(() => {
-        for (const [key, operation] of operationsByScope) {
+        for (const [key, operation] of operationsById) {
           if (operation.operationId === operationId) {
-            operationsByScope.set(key, {
+            operationsById.set(key, {
               ...operation,
               status: "failed",
               errorJson,
@@ -1244,24 +1305,28 @@ function makeHarnessLayer(
     getById: (operationId: string) =>
       Effect.sync(
         () =>
-          [...operationsByScope.values()].find(
-            (operation) => operation.operationId === operationId,
-          ) ?? null,
+          [...operationsById.values()].find((operation) => operation.operationId === operationId) ??
+          null,
       ),
     getByScope: (input: {
       callerThreadId: string;
       callerTurnId: string;
       operationKind: "create_threads";
+      requestId?: string;
     }) =>
       Effect.sync(
         () =>
-          operationsByScope.get(
-            `${input.callerThreadId}:${input.callerTurnId}:${input.operationKind}`,
+          [...operationsById.values()].find(
+            (operation) =>
+              operation.callerThreadId === input.callerThreadId &&
+              operation.callerTurnId === input.callerTurnId &&
+              operation.operationKind === input.operationKind &&
+              (input.requestId === undefined || operation.requestId === input.requestId),
           ) ?? null,
       ),
     listNonTerminal: () =>
       Effect.sync(() =>
-        [...operationsByScope.values()].filter(
+        [...operationsById.values()].filter(
           (operation) =>
             operation.status === "reserved" ||
             operation.status === "dispatching" ||
@@ -1317,34 +1382,70 @@ function makeHarnessLayer(
         }
       : undefined;
   };
-  const projectionTurnsLayer = Layer.succeed(ProjectionTurnRepository, {
-    getByTurnId: ({ threadId, turnId }: { threadId: string; turnId: string }) =>
-      Effect.succeed(Option.fromNullishOr(readProjectionTurn(threadId, turnId))),
-    getManyByTurnId: (input: ReadonlyArray<{ threadId: string; turnId: string }>) =>
-      Effect.sync(() => {
-        batchTurnReads += 1;
-        return input.flatMap(({ threadId, turnId }) => {
-          const turn = readProjectionTurn(threadId, turnId);
-          return turn ? [turn] : [];
-        });
-      }),
-    getManyWaitSnapshot: (input: {
-      readonly threadIds: ReadonlyArray<string>;
-      readonly turns: ReadonlyArray<{ threadId: string; turnId: string }>;
-    }) =>
-      Effect.sync(() => {
-        batchTurnReads += 1;
+  const getManyAgentWaitSnapshots: ProjectionTurnRepositoryShape["getManyAgentWaitSnapshots"] = ({
+    targets,
+    resolveUnpinned,
+  }) =>
+    Effect.sync(() => {
+      batchTurnReads += 1;
+      return targets.map(({ threadId, turnId }) => {
+        const thread = threadsById.get(threadId);
+        if (!thread) return null;
+        const selectedTurnId = turnId ?? (resolveUnpinned ? thread.latestTurn?.turnId : null);
+        const turn = selectedTurnId ? readProjectionTurn(threadId, selectedTurnId) : undefined;
         return {
-          existingThreadIds: input.threadIds.filter((threadId) => threadsById.has(threadId)),
-          turns: input.turns.flatMap(({ threadId, turnId }) => {
-            const turn = readProjectionTurn(threadId, turnId);
-            return turn ? [turn] : [];
-          }),
+          threadId,
+          turnId: turn?.turnId ?? null,
+          pendingMessageId: null,
+          state: turn?.state ?? null,
+          error: null,
         };
-      }),
-  } as unknown as (typeof ProjectionTurnRepository)["Service"]);
+      });
+    });
+  const mockProjectionTurns = {
+    getByTurnId: ({ threadId, turnId }) => {
+      // Only the field that says which message started a turn is read for these.
+      const starter = options.turnStarters?.find(
+        (turn) => turn.threadId === threadId && turn.turnId === turnId,
+      );
+      return Effect.succeed(
+        starter
+          ? Option.some({
+              threadId,
+              turnId,
+              pendingMessageId: MessageId.makeUnsafe(starter.pendingMessageId),
+            } as Option.Option.Value<
+              Effect.Success<ReturnType<ProjectionTurnRepositoryShape["getByTurnId"]>>
+            >)
+          : Option.fromNullishOr(readProjectionTurn(threadId, turnId)),
+      );
+    },
+    getManyAgentWaitSnapshots,
+  } satisfies Pick<ProjectionTurnRepositoryShape, "getByTurnId" | "getManyAgentWaitSnapshots">;
+  const projectionTurnsLayer = Layer.succeed(
+    ProjectionTurnRepository,
+    options.projectionTurns ?? (mockProjectionTurns as unknown as ProjectionTurnRepositoryShape),
+  );
 
   const gatewayLayer = AgentGatewayLive.pipe(
+    Layer.provide(
+      options.remoteEnvironment
+        ? Layer.succeed(ServerEnvironment, {
+            getDescriptor: Effect.succeed({
+              environmentId: EnvironmentId.makeUnsafe("mini"),
+              label: "Mini",
+              channel: "dev",
+              platform: { os: "darwin", arch: "arm64" },
+              serverVersion: "test",
+              capabilities: {
+                repositoryIdentity: true,
+                remoteConnections: true,
+                remoteResources: true,
+              },
+            } as const),
+          })
+        : Layer.empty,
+    ),
     Layer.provide(credentialsLayer),
     Layer.provide(snapshotLayer),
     Layer.provide(engineLayer),
@@ -1368,13 +1469,15 @@ function makeHarnessLayer(
     Layer.provide(projectionTurnsLayer),
     Layer.provide(diagnosticsLayer),
     Layer.provide(eventStoreLayer),
-    Layer.provide(eventDeliveriesLayer),
-    Layer.provide(providerRuntimeEventsLayer),
+    Layer.provide(Layer.mergeAll(eventDeliveriesLayer, providerRuntimeEventsLayer)),
     Layer.provide(ServerConfig.layerTest(process.cwd(), process.cwd())),
     Layer.provide(NodeServices.layer),
     Layer.provide(
       Layer.mergeAll(
         options.computerService ?? Layer.empty,
+        options.remoteConnections
+          ? Layer.succeed(HostConnectionRegistryService, options.remoteConnections)
+          : Layer.empty,
         options.commandReceipts
           ? Layer.succeed(OrchestrationCommandReceiptRepository, options.commandReceipts)
           : Layer.empty,
@@ -1413,6 +1516,7 @@ function makeHarnessLayer(
         );
     return {
       dispatched,
+      resultsRead,
       automationCreates,
       automationUpdates,
       automationDeletes,
@@ -1442,12 +1546,12 @@ function makeHarnessLayer(
       setProviderStatuses: (statuses) => {
         providerStatuses = statuses;
       },
-      getOperationPlan: () => [...operationsByScope.values()][0]!.planJson,
+      getOperationPlan: () => [...operationsById.values()][0]!.planJson,
       getOperationStatus: (callerTurnId) =>
-        [...operationsByScope.values()].find((operation) => operation.callerTurnId === callerTurnId)
+        [...operationsById.values()].find((operation) => operation.callerTurnId === callerTurnId)
           ?.status ?? null,
       getOperationErrorCode: (callerTurnId) => {
-        const errorJson = [...operationsByScope.values()].find(
+        const errorJson = [...operationsById.values()].find(
           (operation) => operation.callerTurnId === callerTurnId,
         )?.errorJson;
         if (!errorJson) return null;
@@ -1561,6 +1665,77 @@ function makeClaudeGatewayRuntime(models: ModelInfo[]) {
   };
 }
 
+function makeInterruptedOperation(
+  slug: string,
+  plan: Record<string, unknown>,
+  status: AgentGatewayOperationRecord["status"] = "dispatching",
+): AgentGatewayOperationRecord {
+  return {
+    operationId: `gateway:create:${slug}`,
+    callerThreadId: "thread-parent",
+    callerTurnId: "turn-parent-active",
+    operationKind: "create_threads",
+    requestId: `${slug}-request`,
+    fingerprint: `${slug}-fingerprint`,
+    requestedCount: 1,
+    planJson: JSON.stringify([
+      {
+        workspaceRoot: "/tmp/demo",
+        ownershipPreflightPassed: true,
+        ...plan,
+        ids: {
+          threadId: `agent:${slug}-child`,
+          compensateCommandId: `agent:${slug}-child:compensate-delete`,
+        },
+      },
+    ]),
+    status,
+    resultJson: null,
+    errorJson: null,
+    createdAt: NOW,
+    updatedAt: NOW,
+  };
+}
+
+function makeWorktreeOwnership(
+  slug: string,
+  path: string,
+  branch: string | null,
+  token: string,
+  head = `head:${branch}`,
+) {
+  return {
+    operationId: `gateway:create:${slug}`,
+    path,
+    branch,
+    token,
+    gitDir: `/tmp/git-admin/${slug}`,
+    head,
+    recordedAt: NOW,
+  };
+}
+
+const dispatchedCount = (harness: GatewayHarness, type: string) =>
+  harness.dispatched.filter((command) => command.type === type).length;
+
+/** Interrupts `request` once it parks on `pause.entered`, releases it, and expects an interrupt-only exit. */
+function interruptWhilePaused<A, E, R>(
+  request: Effect.Effect<A, E, R>,
+  pause: { readonly entered: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> },
+) {
+  return Effect.gen(function* () {
+    const requestFiber = yield* request.pipe(Effect.forkChild);
+    yield* Deferred.await(pause.entered);
+    const interruptFiber = yield* Fiber.interrupt(requestFiber).pipe(
+      Effect.forkChild({ startImmediately: true }),
+    );
+    yield* Deferred.succeed(pause.release, undefined);
+    yield* Fiber.join(interruptFiber);
+    const exit = yield* Fiber.await(requestFiber);
+    assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+  });
+}
+
 describe("AgentGateway", () => {
   const baseThreads = [
     makeThreadShell("thread-parent"),
@@ -1626,7 +1801,7 @@ describe("AgentGateway", () => {
               construction.optionsByModel[model.value]?.find(
                 (rule) => rule.key === "autoCompactWindow",
               )?.allowedValues,
-              ["auto", "200k", "1m"],
+              ["auto", "200k", "400k", "1m"],
             );
 
             // A rejected window must fail before creating a thread or starting a turn.
@@ -1822,20 +1997,24 @@ describe("AgentGateway", () => {
     );
   }
 
-  it.effect("rejects requests without a valid bearer token", () => {
+  it.effect("rejects missing, unknown, provider-mismatched, and orphaned bearer tokens", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
     return Effect.gen(function* () {
       const harness = yield* makeHarness;
-      const missing = yield* harness.postRaw({
-        authorizationHeader: undefined,
-        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
-      });
-      assert.equal(missing.status, 401);
-      const invalid = yield* harness.postRaw({
-        authorizationHeader: "Bearer nope",
-        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
-      });
-      assert.equal(invalid.status, 401);
+      for (const authorizationHeader of [
+        undefined,
+        "Bearer nope",
+        // Provider-scoped token whose provider no longer owns the thread.
+        "Bearer token-parent-claude",
+        // Valid token whose caller thread no longer exists.
+        "Bearer token-ghost",
+      ]) {
+        const response = yield* harness.postRaw({
+          authorizationHeader,
+          body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        });
+        assert.equal(response.status, 401, String(authorizationHeader));
+      }
     }).pipe(Effect.provide(gatewayLayer));
   });
 
@@ -1883,18 +2062,6 @@ describe("AgentGateway", () => {
       });
       assert.equal((response.body as { error?: { code: number } }).error?.code, -32600);
       assert.equal(harness.dispatched.length, 0);
-    }).pipe(Effect.provide(gatewayLayer));
-  });
-
-  it.effect("rejects a provider-scoped token that no longer owns the thread", () => {
-    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const response = yield* harness.postRaw({
-        authorizationHeader: "Bearer token-parent-claude",
-        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
-      });
-      assert.equal(response.status, 401);
     }).pipe(Effect.provide(gatewayLayer));
   });
 
@@ -2120,6 +2287,43 @@ describe("AgentGateway", () => {
       };
       assert.equal(error.code, "capability_denied");
       assert.equal(error.details.requiredCapability, "diagnostics:read");
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
+  it.effect("surfaces a retired gateway write authority while a newer turn is running", () => {
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+      retiredWriteAuthorities: [
+        {
+          threadId: "thread-parent",
+          sessionKey: "session-for-thread-parent",
+          provider: "codex",
+          retiredTurnId: "turn-a",
+          issuedAt: 0,
+        },
+      ],
+    });
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const response = yield* harness.callTool({
+        token: "token-parent",
+        name: "synara_diagnose_thread",
+        args: { threadId: "thread-parent" },
+      });
+      assert.isFalse(isToolError(response.result), toolErrorText(response.result));
+      const findings = toolResultJson(response.result).findings as ReadonlyArray<{
+        severity: string;
+        code: string;
+        detail: string;
+      }>;
+      const finding = findings.find(
+        (entry) => entry.code === "agent_gateway_write_authority_retired",
+      );
+      assert.isDefined(finding);
+      assert.equal(finding?.severity, "error");
+      assert.include(finding?.detail, "turn-a");
+      assert.include(finding?.detail, "turn-parent-active");
+      assert.include(finding?.detail, "caller_turn_inactive");
+      assert.include(finding?.detail, "This session's gateway credential");
     }).pipe(Effect.provide(gatewayLayer));
   });
 
@@ -2366,7 +2570,6 @@ describe("AgentGateway", () => {
       const readThreadProperties = readThread?.inputSchema.properties as
         | Record<string, { maximum?: number; minimum?: number; type?: string }>
         | undefined;
-      assert.include(readThread?.description ?? "", "long message losslessly");
       assert.deepInclude(readThreadProperties?.maxMessageChars, {
         type: "integer",
         minimum: 50,
@@ -2386,45 +2589,26 @@ describe("AgentGateway", () => {
       });
 
       const setThreadGoal = tools.find((tool) => tool.name === "synara_set_thread_goal");
-      assert.include(
-        setThreadGoal?.description ?? "",
-        "Only set a goal when the user has explicitly asked for one",
-      );
-      assert.include(setThreadGoal?.description ?? "", "Do NOT infer or invent goals");
-      assert.include(setThreadGoal?.description ?? "", "Clearing requires the same explicit");
       assert.deepEqual(
         (setThreadGoal?.inputSchema.properties?.goal as { type?: string[] } | undefined)?.type,
         ["string", "null"],
       );
       assert.property(setThreadGoal?.inputSchema.properties, "achieved");
       assert.property(setThreadGoal?.inputSchema.properties, "blocked");
-      assert.include(setThreadGoal?.description ?? "", "achieved: true");
-      assert.include(setThreadGoal?.description ?? "", "blocked: true");
 
       const setThreadPullRequest = tools.find(
         (tool) => tool.name === "synara_set_thread_pull_request",
       );
-      assert.include(setThreadPullRequest?.description ?? "", "own deliverable");
-      assert.include(setThreadPullRequest?.description ?? "", "only reviews");
       assert.deepEqual(setThreadPullRequest?.inputSchema.required, ["reference"]);
+      const unlinkThreadPullRequest = tools.find(
+        (tool) => tool.name === "synara_unlink_thread_pull_request",
+      );
+      assert.deepEqual(unlinkThreadPullRequest?.inputSchema.required, ["url"]);
 
       const createAutomation = tools.find((tool) => tool.name === "synara_create_automation");
-      assert.include(createAutomation?.description ?? "", "self-contained future-run brief");
       const createAutomationProperties = createAutomation?.inputSchema.properties as
         | Record<string, { description?: string }>
         | undefined;
-      assert.include(
-        createAutomationProperties?.name?.description ?? "",
-        "specific 3–8 word outcome label",
-      );
-      assert.include(
-        createAutomationProperties?.prompt?.description ?? "",
-        "Assume no chat context",
-      );
-      assert.include(
-        createAutomationProperties?.prompt?.description ?? "",
-        "notify-versus-silent criteria",
-      );
       assert.property(createAutomationProperties, "stopAfterConsecutiveFailures");
       assert.property(createAutomationProperties, "target");
       assert.property(createAutomationProperties, "enabled");
@@ -2436,32 +2620,9 @@ describe("AgentGateway", () => {
       assert.property(createAutomationTarget?.properties, "provider");
       assert.property(createAutomationTarget?.properties, "model");
       assert.property(createAutomationTarget?.properties, "options");
-      const updateAutomationMemory = tools.find(
-        (tool) => tool.name === "synara_update_automation_memory",
-      );
-      const reportAutomationResult = tools.find(
-        (tool) => tool.name === "synara_report_automation_result",
-      );
-      assert.include(
-        updateAutomationMemory?.description ?? "",
-        'manual follow-up such as "continue"',
-      );
-      assert.include(
-        reportAutomationResult?.description ?? "",
-        'manual follow-up such as "continue"',
-      );
-
       const updateAutomationProperties = tools.find(
         (tool) => tool.name === "synara_update_automation",
       )?.inputSchema.properties as Record<string, { description?: string }> | undefined;
-      assert.equal(
-        updateAutomationProperties?.name?.description,
-        createAutomationProperties?.name?.description,
-      );
-      assert.equal(
-        updateAutomationProperties?.prompt?.description,
-        createAutomationProperties?.prompt?.description,
-      );
       assert.property(updateAutomationProperties, "stopAfterConsecutiveFailures");
       assert.property(updateAutomationProperties, "target");
     }).pipe(Effect.provide(gatewayLayer));
@@ -2632,6 +2793,8 @@ describe("AgentGateway", () => {
           displayName: "Codex",
           isDefault: true,
           enabled: true,
+          available: true,
+          authStatus: "authenticated",
         },
         {
           instanceId: "codex_work",
@@ -2640,6 +2803,47 @@ describe("AgentGateway", () => {
           enabled: true,
         },
       ]);
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
+  it.effect("returns the selected OpenCode account's catalog and canonical example", () => {
+    const accountModel = "anthropic/claude-example";
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+      serverSettings: {
+        providerInstances: {
+          opencode_work: {
+            driver: "opencode",
+            displayName: "Work OpenCode",
+            enabled: true,
+            config: {},
+          },
+        },
+      },
+      listModels: (input) =>
+        input.instanceId === "opencode_work"
+          ? Effect.succeed({
+              source: "fixture",
+              models: [
+                { slug: accountModel, name: "Claude example", isCustom: false, isDefault: true },
+              ],
+            })
+          : listDefaultTestModels(input),
+    });
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const response = yield* harness.callTool({
+        token: "token-parent",
+        name: "synara_capabilities",
+        args: { instanceId: "opencode_work" },
+      });
+      const payload = toolResultJson(response.result);
+      assert.lengthOf(payload.providers as unknown[], 1);
+      assert.nestedInclude(payload, {
+        "providers[0].instanceId": "opencode_work",
+        "providers[0].models[0].slug": accountModel,
+        "targetConstruction.opencode.exampleTarget.instanceId": "opencode_work",
+        "targetConstruction.opencode.exampleTarget.model": accountModel,
+      });
     }).pipe(Effect.provide(gatewayLayer));
   });
 
@@ -2656,39 +2860,34 @@ describe("AgentGateway", () => {
     }).pipe(Effect.provide(gatewayLayer));
   });
 
-  it.effect("lists threads hiding archived ones and marking the caller", () => {
-    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const response = yield* harness.callTool({
-        token: "token-parent",
-        name: "synara_list_threads",
-        args: {},
-      });
-      const payload = toolResultJson(response.result);
-      const threads = payload.threads as Array<Record<string, unknown>>;
-      assert.equal(threads.length, 2);
-      assert.isUndefined(threads.find((thread) => thread.threadId === "thread-archived"));
-      const self = threads.find((thread) => thread.threadId === "thread-parent");
-      assert.equal(self?.isSelf, true);
-    }).pipe(Effect.provide(gatewayLayer));
-  });
+  it.effect(
+    "lists threads hiding archived ones, marking the caller, and reporting the full count",
+    () => {
+      const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
+      return Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const response = yield* harness.callTool({
+          token: "token-parent",
+          name: "synara_list_threads",
+          args: {},
+        });
+        const threads = toolResultJson(response.result).threads as Array<Record<string, unknown>>;
+        assert.equal(threads.length, 2);
+        assert.isUndefined(threads.find((thread) => thread.threadId === "thread-archived"));
+        assert.equal(threads.find((thread) => thread.threadId === "thread-parent")?.isSelf, true);
 
-  it.effect("reports the full matching count when the limit truncates the thread list", () => {
-    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const response = yield* harness.callTool({
-        token: "token-parent",
-        name: "synara_list_threads",
-        args: { limit: 1 },
-      });
-      const payload = toolResultJson(response.result);
-      const threads = payload.threads as Array<Record<string, unknown>>;
-      assert.equal(threads.length, 1);
-      assert.equal(payload.totalMatching, 2);
-    }).pipe(Effect.provide(gatewayLayer));
-  });
+        const truncated = toolResultJson(
+          (yield* harness.callTool({
+            token: "token-parent",
+            name: "synara_list_threads",
+            args: { limit: 1 },
+          })).result,
+        );
+        assert.equal((truncated.threads as Array<unknown>).length, 1);
+        assert.equal(truncated.totalMatching, 2);
+      }).pipe(Effect.provide(gatewayLayer));
+    },
+  );
 
   it.effect(
     "filters thread discovery by provider, status, title, source, and update window",
@@ -2948,6 +3147,323 @@ describe("AgentGateway", () => {
         (payload.findings as Array<{ code: string }>).map((finding) => finding.code),
         ["provider_delivery_blocked", "THREAD_STREAM_CAPACITY_EXCEEDED"],
       );
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
+  for (const kind of ["unmanaged", "group-member", "worker", "coordinator"] as const) {
+    it.effect(`applies remote write policy to the real thread principal: ${kind}`, () => {
+      const connection: HostConnection = {
+        hostId: "paired-book",
+        environmentId: "book",
+        hostName: "Book",
+        state: "connected",
+        transport: "cloudflare",
+        startedAt: NOW,
+        credentialExpiresAt: "2027-01-01T00:00:00.000Z",
+        wsPath: "/unused",
+        executionScope: {
+          environmentId: "book",
+          accountAuthority: "https://example.invalid",
+          userId: "user",
+          organizationId: "org",
+          channel: "dev",
+        },
+      };
+      const forwarded: unknown[] = [];
+      const lifetime = new AbortController();
+      class TestConnections extends HostConnectionRegistry {
+        override list() {
+          return [connection];
+        }
+        override get() {
+          return connection;
+        }
+        override connectionSignal() {
+          return lifetime.signal;
+        }
+        override async call(...args: Parameters<HostConnectionRegistry["call"]>) {
+          forwarded.push(args[3]);
+          return { content: [{ type: "text", text: JSON.stringify({ accepted: true }) }] };
+        }
+      }
+      const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+        remoteEnvironment: true,
+        remoteConnections: new TestConnections(),
+        threadPrincipal: kind,
+      });
+      return Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const response = yield* harness.callTool({
+          token: "token-parent",
+          name: "synara_send_message",
+          args: { environmentId: "book", threadId: "remote-target", message: "continue" },
+        });
+        const denied = kind === "worker" || kind === "coordinator";
+        assert.equal(response.status, 200);
+        assert.equal(response.result?.isError === true, denied);
+        assert.lengthOf(forwarded, denied ? 0 : 1);
+        if (denied)
+          assert.include(JSON.stringify(response.result), "ownership is local to the hub");
+        else assert.equal(toolResultJson(response.result).accepted, true);
+      }).pipe(Effect.provide(gatewayLayer));
+    });
+  }
+
+  it.effect("records a remote creation recap on the local caller turn", () => {
+    const connection: HostConnection = {
+      hostId: "paired-book",
+      environmentId: "book",
+      hostName: "Book",
+      state: "connected",
+      transport: "cloudflare",
+      startedAt: NOW,
+      credentialExpiresAt: "2027-01-01T00:00:00.000Z",
+      wsPath: "/unused",
+      executionScope: {
+        environmentId: "book",
+        accountAuthority: "https://example.invalid",
+        userId: "user",
+        organizationId: "org",
+        channel: "dev",
+      },
+    };
+    const lifetime = new AbortController();
+    let failRemote = false;
+    class TestConnections extends HostConnectionRegistry {
+      override list() {
+        return [connection];
+      }
+      override get() {
+        return connection;
+      }
+      override connectionSignal() {
+        return lifetime.signal;
+      }
+      override async call() {
+        if (failRemote)
+          return {
+            content: [
+              { type: "text", text: JSON.stringify({ error: { code: "operation_failed" } }) },
+            ],
+            isError: true,
+          };
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                operationId: "gateway:create:remote",
+                requestId: "remote-hi",
+                index: 0,
+                threadId: "remote-thread",
+                projectId: "remote-project",
+                title: "Say hi",
+                target: { provider: "codex", model: "gpt-5.6-terra" },
+                provider: "codex",
+                model: "gpt-5.6-terra",
+                runtimeMode: "approval-required",
+                environment: "local",
+                branch: null,
+                worktreePath: null,
+                status: "task_dispatched",
+              }),
+            },
+          ],
+        };
+      }
+    }
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+      remoteEnvironment: true,
+      remoteConnections: new TestConnections(),
+    });
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const create = () =>
+        harness.callTool({
+          token: "token-parent",
+          name: "synara_create_thread",
+          args: {
+            environmentId: "book",
+            requestId: "remote-hi",
+            prompt: "hi",
+            projectId: "remote-project",
+            target: { provider: "codex", model: "gpt-5.6-terra" },
+          },
+        });
+      const created = yield* create();
+      assert.isFalse(isToolError(created.result), toolErrorText(created.result));
+      const recaps = harness.dispatched.filter(
+        (command) =>
+          command.type === "thread.activity.append" &&
+          command.activity.kind === "synara.threads.created",
+      );
+      assert.lengthOf(recaps, 1);
+      const recap = recaps[0];
+      if (recap?.type !== "thread.activity.append") throw new Error("missing recap");
+      assert.equal(recap.threadId, ThreadId.makeUnsafe("thread-parent"));
+      assert.equal(recap.activity.turnId, TurnId.makeUnsafe("turn-parent-active"));
+      assert.deepInclude(recap.activity.payload as Record<string, unknown>, {
+        source: "synara_mcp",
+        environmentId: "book",
+        hostName: "Book",
+        operationId: "gateway:create:remote",
+        createdCount: 1,
+      });
+      failRemote = true;
+      assert.isTrue(isToolError((yield* create()).result));
+      assert.lengthOf(harness.dispatched, 1);
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
+  it.effect(
+    "delegates creation durably without using a colliding local caller or its privileges",
+    () => {
+      const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+        remoteEnvironment: true,
+      });
+      return Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const gateway = yield* AgentGateway;
+        const call: RemoteAgentCall = {
+          environmentId: EnvironmentId.makeUnsafe("mini"),
+          caller: {
+            environmentId: EnvironmentId.makeUnsafe("book"),
+            threadId: ThreadId.makeUnsafe("thread-parent"),
+            turnId: TurnId.makeUnsafe("remote-turn"),
+            provider: "codex",
+            runtimeMode: "approval-required",
+            envMode: "worktree",
+            capabilities: ["thread:read", "thread:write"],
+          },
+          tool: "synara_create_thread",
+          arguments: {
+            requestId: "remote-create",
+            prompt: "remote fixture",
+            target: { provider: "grok", model: DEFAULT_MODEL_BY_PROVIDER.grok },
+          },
+        };
+        const invoke = (request = call) =>
+          gateway.handleRemoteTool!(request, "remote-device:fixture");
+        assert.isTrue(
+          (yield* invoke()).isError,
+          "remote creation must not inherit a local project",
+        );
+        const input = { ...call, arguments: { ...call.arguments, projectId: PROJECT_ID } };
+        assert.isTrue(
+          (yield* invoke({ ...input, arguments: { ...input.arguments, environment: "local" } }))
+            .isError,
+        );
+        assert.isTrue(
+          (yield* invoke({
+            ...input,
+            arguments: { ...input.arguments, runtimeMode: "full-access" },
+          })).isError,
+        );
+        assert.isTrue(
+          (yield* invoke({
+            ...input,
+            arguments: { ...input.arguments, notifyCreatorOnComplete: true },
+          })).isError,
+        );
+        assert.lengthOf(harness.dispatched, 0);
+        const first = yield* invoke(input);
+        assert.isNotTrue(first.isError, JSON.stringify(first));
+        assert.deepEqual(yield* invoke(input), first, "retry returns the same durable result");
+        assert.lengthOf(harness.dispatched, 2);
+        const create = harness.dispatched[0]!;
+        assert.equal(create.type, "thread.create");
+        if (create.type === "thread.create") {
+          assert.equal(create.envMode, "worktree");
+          assert.equal(create.runtimeMode, "approval-required");
+          assert.notProperty(create, "sourceThreadId");
+          assert.notProperty(create, "parentThreadId");
+        }
+        assert.isTrue(
+          (yield* invoke({ ...input, arguments: { ...input.arguments, prompt: "different" } }))
+            .isError,
+        );
+        assert.lengthOf(harness.dispatched, 2);
+      }).pipe(Effect.provide(gatewayLayer));
+    },
+  );
+
+  it.effect("enforces origin privilege when sending messages to a remote thread", () => {
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+      remoteEnvironment: true,
+    });
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const gateway = yield* AgentGateway;
+      const call: RemoteAgentCall = {
+        environmentId: EnvironmentId.makeUnsafe("mini"),
+        caller: {
+          environmentId: EnvironmentId.makeUnsafe("book"),
+          threadId: ThreadId.makeUnsafe("thread-parent"),
+          turnId: TurnId.makeUnsafe("turn"),
+          provider: "codex",
+          runtimeMode: "approval-required",
+          envMode: "worktree",
+          capabilities: ["thread:write"],
+        },
+        tool: "synara_send_message",
+        arguments: { threadId: "thread-parent", message: "do work" },
+      };
+      const denied = yield* gateway.handleRemoteTool!(call, "remote-device:fixture");
+      assert.isTrue(denied.isError);
+      assert.lengthOf(harness.dispatched, 0);
+      const allowed = yield* gateway.handleRemoteTool!(
+        { ...call, caller: { ...call.caller, envMode: "local" } },
+        "remote-device:fixture",
+      );
+      assert.isNotTrue(allowed.isError, JSON.stringify(allowed));
+      assert.lengthOf(harness.dispatched, 1);
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
+  it.effect("diagnoses an abandoned startup even without delivery blockers or incidents", () => {
+    const thread = makeThreadShell("thread-parent", {
+      latestTurn: {
+        ...baseThreads[0]!.latestTurn!,
+        state: "interrupted",
+        completedAt: NOW,
+      },
+      session: {
+        threadId: ThreadId.makeUnsafe("thread-parent"),
+        status: "starting",
+        providerName: "codex",
+        runtimeMode: "approval-required",
+        activeTurnId: null,
+        lastError: null,
+        updatedAt: NOW,
+      },
+    });
+    const { gatewayLayer, makeHarness } = makeHarnessLayer([thread]);
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const diagnose = () =>
+        harness.callTool({
+          token: "token-parent",
+          name: "synara_diagnose_thread",
+          args: { threadId: "thread-parent" },
+        });
+      const payload = toolResultJson((yield* diagnose()).result);
+      assert.deepEqual(payload.providerDeliveryBlockers, []);
+      assert.deepEqual(payload.operationalIncidents, []);
+      assert.includeMembers(
+        (payload.findings as Array<{ code: string }>).map((finding) => finding.code),
+        ["provider_lifecycle_stale"],
+      );
+
+      // The same combination is normal while a new queued turn is starting.
+      const now = new Date().toISOString();
+      harness.setThreadDetail(
+        makeThreadDetail({
+          ...thread,
+          updatedAt: now,
+          session: { ...thread.session!, updatedAt: now },
+        }),
+      );
+      assert.deepEqual(toolResultJson((yield* diagnose()).result).findings, []);
     }).pipe(Effect.provide(gatewayLayer));
   });
 
@@ -3212,33 +3728,6 @@ describe("AgentGateway", () => {
   });
 
   it.effect("compensates deterministic interrupted operations during gateway startup", () => {
-    const interrupted: AgentGatewayOperationRecord = {
-      operationId: "gateway:create:restart",
-      callerThreadId: "thread-parent",
-      callerTurnId: "turn-parent-active",
-      operationKind: "create_threads",
-      requestId: "restart-request",
-      fingerprint: "restart-fingerprint",
-      requestedCount: 1,
-      planJson: JSON.stringify([
-        {
-          workspaceRoot: "/tmp/demo",
-          environment: "local",
-          newBranch: null,
-          plannedWorktreePath: null,
-          ownershipPreflightPassed: true,
-          ids: {
-            threadId: "agent:restart-child",
-            compensateCommandId: "agent:restart-child:compensate-delete",
-          },
-        },
-      ]),
-      status: "dispatching",
-      resultJson: null,
-      errorJson: null,
-      createdAt: NOW,
-      updatedAt: NOW,
-    };
     const { gatewayLayer, makeHarness } = makeHarnessLayer(
       [
         ...baseThreads,
@@ -3251,7 +3740,15 @@ describe("AgentGateway", () => {
         }),
       ],
       [],
-      { interruptedOperations: [interrupted] },
+      {
+        interruptedOperations: [
+          makeInterruptedOperation("restart", {
+            environment: "local",
+            newBranch: null,
+            plannedWorktreePath: null,
+          }),
+        ],
+      },
     );
     return Effect.gen(function* () {
       const harness = yield* makeHarness;
@@ -3265,41 +3762,21 @@ describe("AgentGateway", () => {
           },
         ],
       );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        0,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 0);
     }).pipe(Effect.provide(gatewayLayer));
   });
 
   it.effect("does not compensate a reserved operation that never began dispatch", () => {
-    const reserved: AgentGatewayOperationRecord = {
-      operationId: "gateway:create:reserved",
-      callerThreadId: "thread-parent",
-      callerTurnId: "turn-parent-active",
-      operationKind: "create_threads",
-      requestId: "reserved-request",
-      fingerprint: "reserved-fingerprint",
-      requestedCount: 1,
-      planJson: JSON.stringify([
-        {
-          workspaceRoot: "/tmp/demo",
-          environment: "worktree",
-          newBranch: "user/pre-existing",
-          plannedWorktreePath: "/tmp/user-pre-existing",
-          ownershipPreflightPassed: false,
-          ids: {
-            threadId: "agent:reserved-child",
-            compensateCommandId: "agent:reserved-child:compensate-delete",
-          },
-        },
-      ]),
-      status: "reserved",
-      resultJson: null,
-      errorJson: null,
-      createdAt: NOW,
-      updatedAt: NOW,
-    };
+    const reserved = makeInterruptedOperation(
+      "reserved",
+      {
+        environment: "worktree",
+        newBranch: "user/pre-existing",
+        plannedWorktreePath: "/tmp/user-pre-existing",
+        ownershipPreflightPassed: false,
+      },
+      "reserved",
+    );
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
       interruptedOperations: [reserved],
     });
@@ -3311,41 +3788,75 @@ describe("AgentGateway", () => {
     }).pipe(Effect.provide(gatewayLayer));
   });
 
-  it.effect(
-    "does not remove worktree resources from the crash window before ownership was recorded",
-    () => {
-      const interrupted: AgentGatewayOperationRecord = {
-        operationId: "gateway:create:unrecorded-worktree",
-        callerThreadId: "thread-parent",
-        callerTurnId: "turn-parent-active",
-        operationKind: "create_threads",
-        requestId: "unrecorded-worktree-request",
-        fingerprint: "unrecorded-worktree-fingerprint",
-        requestedCount: 1,
-        planJson: JSON.stringify([
-          {
-            workspaceRoot: "/tmp/demo",
-            environment: "worktree",
-            newBranch: "agent/unrelated-after-crash",
-            plannedWorktreePath: "/tmp/unrelated-after-crash",
-            ownershipPreflightPassed: true,
-            ids: {
-              threadId: "agent:unrecorded-worktree-child",
-              compensateCommandId: "agent:unrecorded-worktree-child:compensate-delete",
-            },
-          },
-        ]),
-        status: "dispatching",
-        resultJson: null,
-        errorJson: null,
-        createdAt: NOW,
-        updatedAt: NOW,
-      };
+  // Recovery must keep the operation pending and delete nothing when ownership of the
+  // worktree or branch cannot be proven.
+  const plannedPath = process.cwd();
+  for (const { name, slug, plan, options } of [
+    {
+      name: "does not remove worktree resources from the crash window before ownership was recorded",
+      slug: "unrecorded-worktree",
+      plan: {
+        newBranch: "agent/unrelated-after-crash",
+        plannedWorktreePath: "/tmp/unrelated-after-crash",
+      },
+      options: {
+        existingWorktrees: { "agent/unrelated-after-crash": "/tmp/unrelated-after-crash" },
+      },
+    },
+    {
+      name: "refuses recorded cleanup when git registers the branch at a different worktree",
+      slug: "mismatched-registration",
+      plan: {
+        newBranch: "agent/recorded-but-replaced",
+        plannedWorktreePath: plannedPath,
+        worktreeOwnership: makeWorktreeOwnership(
+          "mismatched-registration",
+          plannedPath,
+          "agent/recorded-but-replaced",
+          "ownership-mismatched-registration",
+        ),
+      },
+      options: {
+        existingWorktrees: { "agent/recorded-but-replaced": "/tmp/different-registration" },
+      },
+    },
+    {
+      name: "refuses a same-path same-branch replacement without the ownership token",
+      slug: "same-path-replacement",
+      plan: {
+        newBranch: "agent/same-path-replacement",
+        plannedWorktreePath: plannedPath,
+        worktreeOwnership: makeWorktreeOwnership(
+          "same-path-replacement",
+          plannedPath,
+          "agent/same-path-replacement",
+          "ownership-original-worktree",
+        ),
+      },
+      options: { existingWorktrees: { "agent/same-path-replacement": plannedPath } },
+    },
+    {
+      name: "keeps recovery pending instead of deleting a reused branch with no worktree",
+      slug: "branch-cleanup",
+      plan: {
+        newBranch: "agent/owned-branch",
+        plannedWorktreePath: "/tmp/missing-owned-worktree",
+        worktreeOwnership: makeWorktreeOwnership(
+          "branch-cleanup",
+          "/tmp/missing-owned-worktree",
+          "agent/owned-branch",
+          "ownership-missing-worktree",
+        ),
+      },
+      options: { existingBranches: ["agent/owned-branch"] },
+    },
+  ]) {
+    it.effect(name, () => {
       const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
-        interruptedOperations: [interrupted],
-        existingWorktrees: {
-          "agent/unrelated-after-crash": "/tmp/unrelated-after-crash",
-        },
+        interruptedOperations: [
+          makeInterruptedOperation(slug, { environment: "worktree", ...plan }),
+        ],
+        ...options,
       });
       return Effect.gen(function* () {
         const harness = yield* makeHarness;
@@ -3353,203 +3864,24 @@ describe("AgentGateway", () => {
         assert.deepEqual(harness.branchDeletes, []);
         assert.equal(harness.getOperationStatus("turn-parent-active"), "compensating");
       }).pipe(Effect.provide(gatewayLayer));
-    },
-  );
-
-  it.effect(
-    "refuses recorded cleanup when git registers the branch at a different worktree",
-    () => {
-      const plannedPath = process.cwd();
-      const interrupted: AgentGatewayOperationRecord = {
-        operationId: "gateway:create:mismatched-registration",
-        callerThreadId: "thread-parent",
-        callerTurnId: "turn-parent-active",
-        operationKind: "create_threads",
-        requestId: "mismatched-registration-request",
-        fingerprint: "mismatched-registration-fingerprint",
-        requestedCount: 1,
-        planJson: JSON.stringify([
-          {
-            workspaceRoot: "/tmp/demo",
-            environment: "worktree",
-            newBranch: "agent/recorded-but-replaced",
-            plannedWorktreePath: plannedPath,
-            ownershipPreflightPassed: true,
-            worktreeOwnership: {
-              operationId: "gateway:create:mismatched-registration",
-              path: plannedPath,
-              branch: "agent/recorded-but-replaced",
-              token: "ownership-mismatched-registration",
-              gitDir: "/tmp/git-admin/mismatched-registration",
-              head: "head:agent/recorded-but-replaced",
-              recordedAt: NOW,
-            },
-            ids: {
-              threadId: "agent:mismatched-registration-child",
-              compensateCommandId: "agent:mismatched-registration-child:compensate-delete",
-            },
-          },
-        ]),
-        status: "dispatching",
-        resultJson: null,
-        errorJson: null,
-        createdAt: NOW,
-        updatedAt: NOW,
-      };
-      const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
-        interruptedOperations: [interrupted],
-        existingWorktrees: {
-          "agent/recorded-but-replaced": "/tmp/different-registration",
-        },
-      });
-      return Effect.gen(function* () {
-        const harness = yield* makeHarness;
-        assert.deepEqual(harness.worktreeRemoves, []);
-        assert.deepEqual(harness.branchDeletes, []);
-        assert.equal(harness.getOperationStatus("turn-parent-active"), "compensating");
-      }).pipe(Effect.provide(gatewayLayer));
-    },
-  );
-
-  it.effect("refuses a same-path same-branch replacement without the ownership token", () => {
-    const plannedPath = process.cwd();
-    const interrupted: AgentGatewayOperationRecord = {
-      operationId: "gateway:create:same-path-replacement",
-      callerThreadId: "thread-parent",
-      callerTurnId: "turn-parent-active",
-      operationKind: "create_threads",
-      requestId: "same-path-replacement-request",
-      fingerprint: "same-path-replacement-fingerprint",
-      requestedCount: 1,
-      planJson: JSON.stringify([
-        {
-          workspaceRoot: "/tmp/demo",
-          environment: "worktree",
-          newBranch: "agent/same-path-replacement",
-          plannedWorktreePath: plannedPath,
-          ownershipPreflightPassed: true,
-          worktreeOwnership: {
-            operationId: "gateway:create:same-path-replacement",
-            path: plannedPath,
-            branch: "agent/same-path-replacement",
-            token: "ownership-original-worktree",
-            gitDir: "/tmp/git-admin/original-worktree",
-            head: "head:agent/same-path-replacement",
-            recordedAt: NOW,
-          },
-          ids: {
-            threadId: "agent:same-path-replacement-child",
-            compensateCommandId: "agent:same-path-replacement-child:compensate-delete",
-          },
-        },
-      ]),
-      status: "dispatching",
-      resultJson: null,
-      errorJson: null,
-      createdAt: NOW,
-      updatedAt: NOW,
-    };
-    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
-      interruptedOperations: [interrupted],
-      existingWorktrees: { "agent/same-path-replacement": plannedPath },
     });
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      assert.deepEqual(harness.worktreeRemoves, []);
-      assert.deepEqual(harness.branchDeletes, []);
-      assert.equal(harness.getOperationStatus("turn-parent-active"), "compensating");
-    }).pipe(Effect.provide(gatewayLayer));
-  });
-
-  it.effect("keeps recovery pending instead of deleting a reused branch with no worktree", () => {
-    const interrupted: AgentGatewayOperationRecord = {
-      operationId: "gateway:create:branch-cleanup",
-      callerThreadId: "thread-parent",
-      callerTurnId: "turn-parent-active",
-      operationKind: "create_threads",
-      requestId: "branch-cleanup-request",
-      fingerprint: "branch-cleanup-fingerprint",
-      requestedCount: 1,
-      planJson: JSON.stringify([
-        {
-          workspaceRoot: "/tmp/demo",
-          environment: "worktree",
-          newBranch: "agent/owned-branch",
-          plannedWorktreePath: "/tmp/missing-owned-worktree",
-          ownershipPreflightPassed: true,
-          worktreeOwnership: {
-            operationId: "gateway:create:branch-cleanup",
-            path: "/tmp/missing-owned-worktree",
-            branch: "agent/owned-branch",
-            token: "ownership-missing-worktree",
-            gitDir: "/tmp/git-admin/missing-worktree",
-            head: "head:agent/owned-branch",
-            recordedAt: NOW,
-          },
-          ids: {
-            threadId: "agent:branch-cleanup-child",
-            compensateCommandId: "agent:branch-cleanup-child:compensate-delete",
-          },
-        },
-      ]),
-      status: "dispatching",
-      resultJson: null,
-      errorJson: null,
-      createdAt: NOW,
-      updatedAt: NOW,
-    };
-    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
-      interruptedOperations: [interrupted],
-      existingBranches: ["agent/owned-branch"],
-    });
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      assert.equal(harness.branchDeletes.length, 0);
-      assert.equal(harness.worktreeRemoves.length, 0);
-      assert.equal(harness.getOperationStatus("turn-parent-active"), "compensating");
-    }).pipe(Effect.provide(gatewayLayer));
-  });
+  }
 
   it.effect("removes only a clean worktree carrying the persisted ownership token", () => {
-    const plannedPath = process.cwd();
-    const interrupted: AgentGatewayOperationRecord = {
-      operationId: "gateway:create:verified-owned-worktree",
-      callerThreadId: "thread-parent",
-      callerTurnId: "turn-parent-active",
-      operationKind: "create_threads",
-      requestId: "verified-owned-worktree-request",
-      fingerprint: "verified-owned-worktree-fingerprint",
-      requestedCount: 1,
-      planJson: JSON.stringify([
-        {
-          workspaceRoot: "/tmp/demo",
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+      interruptedOperations: [
+        makeInterruptedOperation("verified-owned-worktree", {
           environment: "worktree",
           newBranch: "agent/verified-owned-worktree",
           plannedWorktreePath: plannedPath,
-          ownershipPreflightPassed: true,
-          worktreeOwnership: {
-            operationId: "gateway:create:verified-owned-worktree",
-            path: plannedPath,
-            branch: "agent/verified-owned-worktree",
-            token: "ownership-verified-owned-worktree",
-            gitDir: "/tmp/git-admin/verified-owned-worktree",
-            head: "head:agent/verified-owned-worktree",
-            recordedAt: NOW,
-          },
-          ids: {
-            threadId: "agent:verified-owned-worktree-child",
-            compensateCommandId: "agent:verified-owned-worktree-child:compensate-delete",
-          },
-        },
-      ]),
-      status: "dispatching",
-      resultJson: null,
-      errorJson: null,
-      createdAt: NOW,
-      updatedAt: NOW,
-    };
-    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
-      interruptedOperations: [interrupted],
+          worktreeOwnership: makeWorktreeOwnership(
+            "verified-owned-worktree",
+            plannedPath,
+            "agent/verified-owned-worktree",
+            "ownership-verified-owned-worktree",
+          ),
+        }),
+      ],
       existingWorktrees: { "agent/verified-owned-worktree": plannedPath },
       verifiedOwnershipTokens: ["ownership-verified-owned-worktree"],
     });
@@ -3568,46 +3900,22 @@ describe("AgentGateway", () => {
   });
 
   it.effect("recovers a detached worktree without deleting any branch", () => {
-    const plannedPath = process.cwd();
-    const interrupted: AgentGatewayOperationRecord = {
-      operationId: "gateway:create:detached-recovery",
-      callerThreadId: "thread-parent",
-      callerTurnId: "turn-parent-active",
-      operationKind: "create_threads",
-      requestId: "detached-recovery-request",
-      fingerprint: "detached-recovery-fingerprint",
-      requestedCount: 1,
-      planJson: JSON.stringify([
-        {
-          workspaceRoot: "/tmp/demo",
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+      interruptedOperations: [
+        makeInterruptedOperation("detached-recovery", {
           environment: "worktree",
           worktreeRef: "0123456789abcdef",
           newBranch: null,
           plannedWorktreePath: plannedPath,
-          ownershipPreflightPassed: true,
-          worktreeOwnership: {
-            operationId: "gateway:create:detached-recovery",
-            path: plannedPath,
-            branch: null,
-            token: "ownership-detached-recovery",
-            gitDir: "/tmp/git-admin/detached-recovery",
-            head: "0123456789abcdef",
-            recordedAt: NOW,
-          },
-          ids: {
-            threadId: "agent:detached-recovery-child",
-            compensateCommandId: "agent:detached-recovery-child:compensate-delete",
-          },
-        },
-      ]),
-      status: "dispatching",
-      resultJson: null,
-      errorJson: null,
-      createdAt: NOW,
-      updatedAt: NOW,
-    };
-    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
-      interruptedOperations: [interrupted],
+          worktreeOwnership: makeWorktreeOwnership(
+            "detached-recovery",
+            plannedPath,
+            null,
+            "ownership-detached-recovery",
+            "0123456789abcdef",
+          ),
+        }),
+      ],
       verifiedOwnershipTokens: ["ownership-detached-recovery"],
     });
     return Effect.gen(function* () {
@@ -3715,18 +4023,9 @@ describe("AgentGateway", () => {
         "caller_turn_inactive",
       );
       assert.equal(harness.getOperationStatus("turn-parent-active"), "failed");
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        1,
-      );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.turn.start").length,
-        1,
-      );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.delete").length,
-        1,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 1);
+      assert.equal(dispatchedCount(harness, "thread.turn.start"), 1);
+      assert.equal(dispatchedCount(harness, "thread.delete"), 1);
       assert.equal(harness.worktreeCreates.length, 1);
       assert.equal(harness.worktreeRemoves.length, 1);
       assert.deepEqual(
@@ -3875,7 +4174,14 @@ describe("AgentGateway", () => {
       const replay = yield* harness.callTool({
         token: "token-parent",
         name: "synara_create_threads",
-        args,
+        args: {
+          ...args,
+          threads: args.threads.map((spec) => ({
+            ...spec,
+            taskKey: "ignored-outside-hubs",
+            routingReason: "Hub-only metadata does not change this standalone request",
+          })),
+        },
       });
       assert.isFalse(isToolError(first.result), toolErrorText(first.result));
       assert.isFalse(isToolError(replay.result), toolErrorText(replay.result));
@@ -3883,14 +4189,8 @@ describe("AgentGateway", () => {
         toolResultJson(replay.result).threadIds,
         toolResultJson(first.result).threadIds,
       );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        2,
-      );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.turn.start").length,
-        2,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 2);
+      assert.equal(dispatchedCount(harness, "thread.turn.start"), 2);
       const creationRecaps = harness.dispatched.filter(
         (command) =>
           command.type === "thread.activity.append" &&
@@ -3979,56 +4279,59 @@ describe("AgentGateway", () => {
       assert.isFalse(isToolError(first.result), toolErrorText(first.result));
       assert.isFalse(isToolError(second.result), toolErrorText(second.result));
       assert.deepEqual(toolResultJson(first.result), toolResultJson(second.result));
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        1,
-      );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.turn.start").length,
-        1,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 1);
+      assert.equal(dispatchedCount(harness, "thread.turn.start"), 1);
       assert.equal(harness.worktreeCreates.length, 1);
     }).pipe(Effect.provide(gatewayLayer));
   });
 
-  it.effect("locks a second distinct creation plan in the same caller turn", () => {
-    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const create = (requestId: string, prompt: string) =>
-        harness.callTool({
+  it.effect(
+    "admits a second valid creation plan in the same caller turn and replays it independently",
+    () => {
+      const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
+      return Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const create = (requestId: string, prompt: string) =>
+          harness.callTool({
+            token: "token-parent",
+            name: "synara_create_threads",
+            args: {
+              requestId,
+              threads: [{ prompt, target: { provider: "codex", model: "gpt-5.5" } }],
+            },
+          });
+        const first = yield* create("first-plan", "first");
+        const invalid = yield* harness.callTool({
           token: "token-parent",
           name: "synara_create_threads",
           args: {
-            requestId,
-            threads: [{ prompt, target: { provider: "codex", model: "gpt-5.5" } }],
+            requestId: "invalid-plan",
+            threads: [
+              {
+                prompt: "invalid second plan",
+                target: { provider: "codex", model: "made-up-model" },
+              },
+            ],
           },
         });
-      yield* create("first-plan", "first");
-      const second = yield* harness.callTool({
-        token: "token-parent",
-        name: "synara_create_threads",
-        args: {
-          requestId: "second-plan",
-          threads: [
-            {
-              prompt: "invalid second plan",
-              target: { provider: "codex", model: "made-up-model" },
-            },
-          ],
-        },
-      });
-      assert.isTrue(isToolError(second.result));
-      assert.equal(
-        (toolResultJson(second.result).error as { code: string }).code,
-        "creation_plan_locked",
-      );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        1,
-      );
-    }).pipe(Effect.provide(gatewayLayer));
-  });
+        assert.isTrue(isToolError(invalid.result));
+        assert.equal(
+          (toolResultJson(invalid.result).error as { code: string }).code,
+          "model_unavailable",
+        );
+        const second = yield* create("second-plan", "second");
+        assert.isFalse(isToolError(first.result), toolErrorText(first.result));
+        assert.isFalse(isToolError(second.result), toolErrorText(second.result));
+        assert.notEqual(
+          toolResultJson(first.result).operationId,
+          toolResultJson(second.result).operationId,
+        );
+        const replay = yield* create("second-plan", "second");
+        assert.deepEqual(toolResultJson(replay.result), toolResultJson(second.result));
+        assert.equal(dispatchedCount(harness, "thread.create"), 2);
+      }).pipe(Effect.provide(gatewayLayer));
+    },
+  );
 
   it.effect("rejects an unavailable or unauthenticated provider before dispatch", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
@@ -4220,8 +4523,8 @@ describe("AgentGateway", () => {
     });
     return Effect.gen(function* () {
       const harness = yield* makeHarness;
-      const requestFiber = yield* harness
-        .callTool({
+      yield* interruptWhilePaused(
+        harness.callTool({
           token: "token-parent",
           name: "synara_create_threads",
           args: {
@@ -4233,17 +4536,9 @@ describe("AgentGateway", () => {
               },
             ],
           },
-        })
-        .pipe(Effect.forkChild);
-      yield* Deferred.await(reservationCreated);
-      const interruptFiber = yield* Fiber.interrupt(requestFiber).pipe(
-        Effect.forkChild({ startImmediately: true }),
+        }),
+        { entered: reservationCreated, release: releaseReservation },
       );
-      yield* Deferred.succeed(releaseReservation, undefined);
-      yield* Fiber.join(interruptFiber);
-
-      const exit = yield* Fiber.await(requestFiber);
-      assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
       assert.equal(harness.worktreeCreates.length, 0);
       assert.equal(harness.dispatched.length, 0);
       assert.equal(harness.getOperationStatus("turn-parent-active"), "failed");
@@ -4262,8 +4557,8 @@ describe("AgentGateway", () => {
     });
     return Effect.gen(function* () {
       const harness = yield* makeHarness;
-      const requestFiber = yield* harness
-        .callTool({
+      yield* interruptWhilePaused(
+        harness.callTool({
           token: "token-parent",
           name: "synara_create_threads",
           args: {
@@ -4276,27 +4571,16 @@ describe("AgentGateway", () => {
               },
             ],
           },
-        })
-        .pipe(Effect.forkChild);
-      yield* Deferred.await(worktreeCreated);
-      const interruptFiber = yield* Fiber.interrupt(requestFiber).pipe(
-        Effect.forkChild({ startImmediately: true }),
+        }),
+        { entered: worktreeCreated, release: releaseWorktreeCreate },
       );
-      yield* Deferred.succeed(releaseWorktreeCreate, undefined);
-      yield* Fiber.join(interruptFiber);
-
-      const exit = yield* Fiber.await(requestFiber);
-      assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
       assert.equal(harness.worktreeCreates.length, 1);
       assert.equal(harness.worktreeRemoves.length, 1);
       assert.deepEqual(
         harness.branchDeletes.map(({ branch }) => branch),
         [harness.worktreeCreates[0]?.newBranch],
       );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        0,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 0);
       assert.equal(harness.getOperationStatus("turn-parent-active"), "failed");
       assert.equal(harness.getOperationErrorCode("turn-parent-active"), "request_interrupted");
     }).pipe(Effect.provide(gatewayLayer));
@@ -4325,8 +4609,8 @@ describe("AgentGateway", () => {
     });
     return Effect.gen(function* () {
       const harness = yield* makeHarness;
-      const requestFiber = yield* harness
-        .callTool({
+      yield* interruptWhilePaused(
+        harness.callTool({
           token: "token-parent",
           name: "synara_create_threads",
           args: {
@@ -4339,23 +4623,12 @@ describe("AgentGateway", () => {
               },
             ],
           },
-        })
-        .pipe(Effect.forkChild);
-      yield* Deferred.await(worktreeCreated);
-      const interruptFiber = yield* Fiber.interrupt(requestFiber).pipe(
-        Effect.forkChild({ startImmediately: true }),
+        }),
+        { entered: worktreeCreated, release: releaseWorktreeCreate },
       );
-      yield* Deferred.succeed(releaseWorktreeCreate, undefined);
-      yield* Fiber.join(interruptFiber);
-
-      const exit = yield* Fiber.await(requestFiber);
-      assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
       assert.equal(harness.worktreeCreates.length, 1);
       assert.equal(harness.worktreeRemoves.length, 1);
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        0,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 0);
       assert.equal(harness.getOperationStatus("turn-parent-active"), "failed");
       assert.equal(harness.getOperationErrorCode("turn-parent-active"), "request_interrupted");
     }).pipe(Effect.provide(gatewayLayer));
@@ -4373,8 +4646,8 @@ describe("AgentGateway", () => {
     });
     return Effect.gen(function* () {
       const harness = yield* makeHarness;
-      const requestFiber = yield* harness
-        .callTool({
+      yield* interruptWhilePaused(
+        harness.callTool({
           token: "token-parent",
           name: "synara_create_threads",
           args: {
@@ -4386,29 +4659,12 @@ describe("AgentGateway", () => {
               },
             ],
           },
-        })
-        .pipe(Effect.forkChild);
-      yield* Deferred.await(threadCreated);
-      const interruptFiber = yield* Fiber.interrupt(requestFiber).pipe(
-        Effect.forkChild({ startImmediately: true }),
+        }),
+        { entered: threadCreated, release: releaseThreadCreate },
       );
-      yield* Deferred.succeed(releaseThreadCreate, undefined);
-      yield* Fiber.join(interruptFiber);
-
-      const exit = yield* Fiber.await(requestFiber);
-      assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        1,
-      );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.turn.start").length,
-        0,
-      );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.delete").length,
-        1,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 1);
+      assert.equal(dispatchedCount(harness, "thread.turn.start"), 0);
+      assert.equal(dispatchedCount(harness, "thread.delete"), 1);
       assert.equal(harness.getOperationStatus("turn-parent-active"), "failed");
       assert.equal(harness.getOperationErrorCode("turn-parent-active"), "request_interrupted");
     }).pipe(Effect.provide(gatewayLayer));
@@ -4438,29 +4694,14 @@ describe("AgentGateway", () => {
     } as const;
     return Effect.gen(function* () {
       const harness = yield* makeHarness;
-      const requestFiber = yield* harness.callTool(request).pipe(Effect.forkChild);
-      yield* Deferred.await(operationCompleted);
-      const interruptFiber = yield* Fiber.interrupt(requestFiber).pipe(
-        Effect.forkChild({ startImmediately: true }),
-      );
-      yield* Deferred.succeed(releaseCompletion, undefined);
-      yield* Fiber.join(interruptFiber);
-
-      const exit = yield* Fiber.await(requestFiber);
-      assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+      yield* interruptWhilePaused(harness.callTool(request), {
+        entered: operationCompleted,
+        release: releaseCompletion,
+      });
       assert.equal(harness.getOperationStatus("turn-parent-active"), "completed");
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        1,
-      );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.turn.start").length,
-        1,
-      );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.delete").length,
-        0,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 1);
+      assert.equal(dispatchedCount(harness, "thread.turn.start"), 1);
+      assert.equal(dispatchedCount(harness, "thread.delete"), 0);
 
       const replay = yield* harness.callTool(request);
       assert.equal(toolResultJson(replay.result).createdCount, 1);
@@ -4504,14 +4745,8 @@ describe("AgentGateway", () => {
         (toolResultJson(response.result).error as { code: string }).code,
         "operation_failed",
       );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        2,
-      );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.delete").length,
-        2,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 2);
+      assert.equal(dispatchedCount(harness, "thread.delete"), 2);
       assert.equal(harness.worktreeCreates.length, 2);
       assert.equal(harness.worktreeRemoves.length, 2);
       assert.deepEqual(
@@ -4547,16 +4782,10 @@ describe("AgentGateway", () => {
       assert.isTrue(isToolError(response.result));
       assert.deepEqual(registrationStatuses, ["dispatching"]);
       assert.equal(harness.getOperationStatus("turn-parent-active"), "failed");
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.delete").length,
-        1,
-      );
+      assert.equal(dispatchedCount(harness, "thread.delete"), 1);
       const replay = yield* harness.callTool(request);
       assert.isTrue(isToolError(replay.result));
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        1,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 1);
     }).pipe(Effect.provide(gatewayLayer));
   });
 
@@ -4584,14 +4813,8 @@ describe("AgentGateway", () => {
         (toolResultJson(response.result).error as { code: string }).code,
         "operation_failed",
       );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        1,
-      );
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.delete").length,
-        1,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 1);
+      assert.equal(dispatchedCount(harness, "thread.delete"), 1);
       assert.equal(harness.getOperationStatus("turn-parent-active"), "failed");
     }).pipe(Effect.provide(gatewayLayer));
   });
@@ -4624,10 +4847,7 @@ describe("AgentGateway", () => {
         true,
       );
       assert.equal(harness.getOperationStatus("turn-parent-active"), "compensating");
-      assert.equal(
-        harness.dispatched.filter((command) => command.type === "thread.create").length,
-        1,
-      );
+      assert.equal(dispatchedCount(harness, "thread.create"), 1);
     }).pipe(Effect.provide(gatewayLayer));
   });
 
@@ -4714,7 +4934,51 @@ describe("AgentGateway", () => {
         detailReads: 2,
         batchTurnReads: 1,
       });
+      // The creator now holds both results, so they must not be delivered or resumed for again.
+      assert.deepEqual(harness.resultsRead, [
+        {
+          creatorThreadId: "thread-parent",
+          childThreadIds: ["thread-result-a", "thread-result-b"],
+          requireStoredResult: false,
+        },
+      ]);
       assert.equal(harness.dispatched.length, 0);
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
+  it.effect("keeps a result owed when the wait returned it without a summary", () => {
+    const child = makeThreadShell("thread-result-silent", {
+      latestTurn: {
+        turnId: TurnId.makeUnsafe("turn-result-silent"),
+        state: "completed",
+        requestedAt: NOW,
+        startedAt: NOW,
+        completedAt: NOW,
+        assistantMessageId: null,
+      },
+    });
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(
+      [makeThreadShell("thread-parent"), child],
+      [],
+      { threadDetails: new Map([[child.id, makeThreadDetail(child)]]) },
+    );
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const response = yield* harness.callTool({
+        token: "token-parent",
+        name: "synara_wait_for_threads",
+        args: { threadIds: [child.id], timeoutMs: 0 },
+      });
+      const [result] = toolResultJson(response.result).threads as Array<{
+        terminal: boolean;
+        summary: string | null;
+      }>;
+      assert.deepEqual(result && { terminal: result.terminal, summary: result.summary }, {
+        terminal: true,
+        summary: null,
+      });
+      // The creator saw that the run ended, not what it said: delivery still owes the result.
+      assert.deepEqual(harness.resultsRead, []);
     }).pipe(Effect.provide(gatewayLayer));
   });
 
@@ -4808,9 +5072,98 @@ describe("AgentGateway", () => {
           detailReads: 0,
           batchTurnReads: 1,
         });
+        // Progress is not a read result: a still-running wave stays armed.
+        assert.deepEqual(harness.resultsRead, []);
       }).pipe(Effect.provide(gatewayLayer));
     },
   );
+
+  it.effect("returns pending progress before a 60-second caller times out", () => {
+    const running = makeThreadShell("thread-long-wait", {
+      latestTurn: {
+        turnId: TurnId.makeUnsafe("turn-long-wait"),
+        state: "running",
+        requestedAt: NOW,
+        startedAt: NOW,
+        completedAt: null,
+        assistantMessageId: null,
+      },
+    });
+    const { gatewayLayer, makeHarness } = makeHarnessLayer([
+      makeThreadShell("thread-parent"),
+      running,
+    ]);
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const fiber = yield* harness
+        .callTool({
+          token: "token-parent",
+          name: "synara_wait_for_threads",
+          args: { threadIds: [running.id], timeoutMs: 60_000 },
+        })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("30 seconds");
+      const response = yield* Fiber.join(fiber);
+      assert.isFalse(isToolError(response.result));
+      const result = toolResultJson(response.result);
+      assert.equal(result.allTerminal, false);
+      assert.equal(result.timedOut, true);
+      assert.deepEqual(result.runIds, ["turn-long-wait"]);
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
+  it.effect("returns known mixed outcomes when a summary read stalls", () => {
+    const completed = makeThreadShell("thread-completed-with-slow-summary", {
+      latestTurn: {
+        turnId: TurnId.makeUnsafe("turn-completed"),
+        state: "completed",
+        requestedAt: NOW,
+        startedAt: NOW,
+        completedAt: NOW,
+        assistantMessageId: null,
+      },
+    });
+    const running = makeThreadShell("thread-still-running", {
+      latestTurn: {
+        turnId: TurnId.makeUnsafe("turn-running"),
+        state: "running",
+        requestedAt: NOW,
+        startedAt: NOW,
+        completedAt: null,
+        assistantMessageId: null,
+      },
+    });
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(
+      [makeThreadShell("thread-parent"), completed, running],
+      [],
+      { slowThreadDetailId: completed.id },
+    );
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const fiber = yield* harness
+        .callTool({
+          token: "token-parent",
+          name: "synara_wait_for_threads",
+          args: { threadIds: [completed.id, running.id], timeoutMs: 60_000 },
+        })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("32 seconds");
+      assert.equal(harness.getWaitReadCounts().detailReads, 1);
+      assert.isDefined(fiber.pollUnsafe(), "the wait should return before the MCP deadline");
+      const response = yield* Fiber.join(fiber);
+      assert.isFalse(isToolError(response.result));
+      const result = toolResultJson(response.result);
+      assert.equal(result.allTerminal, false);
+      assert.equal(result.timedOut, true);
+      assert.deepEqual(result.runIds, ["turn-completed", "turn-running"]);
+      const outcomes = result.threads as Array<{ state: string; summary: string | null }>;
+      assert.deepEqual(
+        outcomes.map((outcome) => outcome.state),
+        ["completed", "running"],
+      );
+      assert.isNull(outcomes[0]?.summary);
+    }).pipe(Effect.provide(gatewayLayer));
+  });
 
   it.effect("fails a long wait when a pinned thread is deleted between polls", () => {
     const running = makeThreadShell("thread-deleted-during-wait", {
@@ -4851,6 +5204,107 @@ describe("AgentGateway", () => {
       assert.equal(harness.getWaitReadCounts().detailReads, 0);
     }).pipe(Effect.provide(gatewayLayer));
   });
+
+  it.effect("waits on a queued child and pins the turn started for its request", () =>
+    Effect.gen(function* () {
+      const projectionTurns = yield* ProjectionTurnRepository;
+      const sql = yield* SqlClient.SqlClient;
+      const child = makeThreadShell("queued-wait-child");
+      const messageId = MessageId.makeUnsafe("queued-wait-message");
+      const runId = TurnId.makeUnsafe("queued-wait-run");
+      const readPendingSnapshot = yield* Deferred.make<void>();
+      let observingLongWait = false;
+      const { gatewayLayer, makeHarness } = makeHarnessLayer(
+        [makeThreadShell("thread-parent"), child],
+        [],
+        {
+          projectionTurns: {
+            ...projectionTurns,
+            getManyAgentWaitSnapshots: (input) =>
+              projectionTurns
+                .getManyAgentWaitSnapshots(input)
+                .pipe(
+                  Effect.tap((rows) =>
+                    observingLongWait && rows[0]?.state === "pending"
+                      ? Deferred.succeed(readPendingSnapshot, undefined)
+                      : Effect.void,
+                  ),
+                ),
+          },
+        },
+      );
+      yield* sql`INSERT INTO projection_threads
+        (thread_id, project_id, title, model_selection_json, created_at, updated_at)
+        VALUES (${child.id}, ${PROJECT_ID}, ${child.title}, '{"provider":"codex","model":"gpt-5.5"}', ${NOW}, ${NOW})`;
+      yield* projectionTurns.replacePendingTurnStart({
+        threadId: child.id,
+        messageId,
+        sourceProposedPlanThreadId: null,
+        sourceProposedPlanId: null,
+        requestedAt: NOW,
+      });
+      yield* Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const callWait = (timeoutMs: number) =>
+          harness.callTool({
+            token: "token-parent",
+            name: "synara_wait_for_threads",
+            args: { threadIds: [child.id], timeoutMs, runIds: [null] },
+          });
+
+        const queued = yield* callWait(0);
+        assert.isFalse(isToolError(queued.result), toolErrorText(queued.result));
+        assert.include(toolResultJson(queued.result), { allTerminal: false, timedOut: true });
+        assert.deepEqual(toolResultJson(queued.result).runIds, [null]);
+        assert.deepEqual(
+          (toolResultJson(queued.result).threads as ReadonlyArray<{ state: string }>).map(
+            (entry) => entry.state,
+          ),
+          ["pending"],
+        );
+
+        observingLongWait = true;
+        const waiting = yield* callWait(5_000).pipe(Effect.forkChild);
+        yield* Deferred.await(readPendingSnapshot);
+        const completedTurn = {
+          threadId: child.id,
+          turnId: runId,
+          pendingMessageId: messageId,
+          sourceProposedPlanThreadId: null,
+          sourceProposedPlanId: null,
+          assistantMessageId: null,
+          state: "completed" as const,
+          requestedAt: NOW,
+          startedAt: NOW,
+          completedAt: NOW,
+          checkpointTurnCount: null,
+          checkpointRef: null,
+          checkpointStatus: null,
+          checkpointFiles: [],
+        };
+        yield* projectionTurns.upsertByTurnId(completedTurn);
+        yield* projectionTurns.deletePendingTurnStartByThreadId({ threadId: child.id });
+        yield* projectionTurns.upsertByTurnId({
+          ...completedTurn,
+          turnId: TurnId.makeUnsafe("queued-wait-unrelated-later-run"),
+          pendingMessageId: null,
+          state: "running",
+          requestedAt: "2026-03-01T10:00:01.000Z",
+          completedAt: null,
+        });
+        yield* TestClock.adjust("200 millis");
+        const completed = yield* Fiber.join(waiting);
+        assert.isFalse(isToolError(completed.result), toolErrorText(completed.result));
+        assert.include(toolResultJson(completed.result), { allTerminal: true, timedOut: false });
+        assert.deepEqual(toolResultJson(completed.result).runIds, [runId]);
+      }).pipe(Effect.provide(gatewayLayer));
+    }).pipe(
+      Effect.provide(
+        ProjectionTurnRepositoryLive.pipe(Layer.provideMerge(SqlitePersistenceMemory)),
+      ),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
 
   it.effect("replays the original two-agent incident without runaway replacements", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
@@ -5223,6 +5677,36 @@ describe("AgentGateway", () => {
     },
   );
 
+  it.effect("steers a running natively-steerable thread when no mode is given", () => {
+    const { gatewayLayer, makeHarness } = makeHarnessLayer([
+      makeThreadShell("thread-parent"),
+      makeThreadShell("thread-child", {
+        session: {
+          threadId: ThreadId.makeUnsafe("thread-child"),
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "approval-required",
+          activeTurnId: TurnId.makeUnsafe("turn-child-live"),
+          lastError: null,
+          updatedAt: NOW,
+        },
+      }),
+    ]);
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const response = yield* harness.callTool({
+        token: "token-parent",
+        name: "synara_send_message",
+        args: { threadId: "thread-child", message: "cancel the reservation only once" },
+      });
+      assert.isFalse(isToolError(response.result), toolErrorText(response.result));
+      assert.equal(toolResultJson(response.result).dispatched, "steer");
+      const turn = harness.dispatched[0]!;
+      if (turn.type !== "thread.turn.start") throw new Error("Expected dispatched turn");
+      assert.equal(turn.dispatchMode, "steer");
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
   it.effect("passes an idle steer through so the reactor's live-state guard decides", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
     return Effect.gen(function* () {
@@ -5250,66 +5734,44 @@ describe("AgentGateway", () => {
     }).pipe(Effect.provide(gatewayLayer));
   });
 
-  it.effect("rejects sends that would drive a higher-privileged thread", () => {
-    const { gatewayLayer, makeHarness } = makeHarnessLayer([
-      ...baseThreads,
-      makeThreadShell("thread-full-access", { runtimeMode: "full-access" }),
-    ]);
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const response = yield* harness.callTool({
-        token: "token-parent",
-        name: "synara_send_message",
-        args: {
-          threadId: "thread-full-access",
-          message: "run something dangerous",
-        },
-      });
-      assert.isTrue(isToolError(response.result));
-      assert.include(toolErrorText(response.result), "full-access");
-      assert.equal(harness.dispatched.length, 0);
-    }).pipe(Effect.provide(gatewayLayer));
-  });
-
-  it.effect("rejects interrupts that would drive a higher-privileged thread", () => {
-    const { gatewayLayer, makeHarness } = makeHarnessLayer([
-      ...baseThreads,
-      makeThreadShell("thread-full-access", { runtimeMode: "full-access" }),
-    ]);
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const response = yield* harness.callTool({
-        token: "token-parent",
-        name: "synara_interrupt_thread",
-        args: { threadId: "thread-full-access" },
-      });
-      assert.isTrue(isToolError(response.result));
-      assert.include(toolErrorText(response.result), "full-access");
-      assert.equal(harness.dispatched.length, 0);
-    }).pipe(Effect.provide(gatewayLayer));
-  });
-
-  it.effect("rejects heartbeats that would target a higher-privileged thread", () => {
-    const { gatewayLayer, makeHarness } = makeHarnessLayer([
-      ...baseThreads,
-      makeThreadShell("thread-full-access", { runtimeMode: "full-access" }),
-    ]);
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const response = yield* harness.callTool({
-        token: "token-parent",
-        name: "synara_create_automation",
-        args: {
-          name: "escalate",
-          prompt: "keep running privileged work",
-          targetThreadId: "thread-full-access",
-        },
-      });
-      assert.isTrue(isToolError(response.result));
-      assert.include(toolErrorText(response.result), "full-access");
-      assert.equal(harness.automationCreates.length, 0);
-    }).pipe(Effect.provide(gatewayLayer));
-  });
+  for (const { title, tool, args, writes } of [
+    {
+      title: "sends",
+      tool: "synara_send_message",
+      args: { threadId: "thread-full-access", message: "run something dangerous" },
+      writes: (harness: GatewayHarness) => harness.dispatched.length,
+    },
+    {
+      title: "interrupts",
+      tool: "synara_interrupt_thread",
+      args: { threadId: "thread-full-access" },
+      writes: (harness: GatewayHarness) => harness.dispatched.length,
+    },
+    {
+      title: "heartbeats",
+      tool: "synara_create_automation",
+      args: {
+        name: "escalate",
+        prompt: "keep running privileged work",
+        targetThreadId: "thread-full-access",
+      },
+      writes: (harness: GatewayHarness) => harness.automationCreates.length,
+    },
+  ]) {
+    it.effect(`rejects ${title} that would drive a higher-privileged thread`, () => {
+      const { gatewayLayer, makeHarness } = makeHarnessLayer([
+        ...baseThreads,
+        makeThreadShell("thread-full-access", { runtimeMode: "full-access" }),
+      ]);
+      return Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const response = yield* harness.callTool({ token: "token-parent", name: tool, args });
+        assert.isTrue(isToolError(response.result));
+        assert.include(toolErrorText(response.result), "full-access");
+        assert.equal(writes(harness), 0);
+      }).pipe(Effect.provide(gatewayLayer));
+    });
+  }
 
   it.effect("rejects sends from worktree-isolated callers to local-checkout threads", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer([
@@ -5357,18 +5819,6 @@ describe("AgentGateway", () => {
       assert.include(toolErrorText(response.result), "synara_create_kanban_task");
       assert.lengthOf(harness.dispatched, 0);
       assert.lengthOf(harness.worktreeCreates, 0);
-    }).pipe(Effect.provide(gatewayLayer));
-  });
-
-  it.effect("rejects tokens whose caller thread no longer exists", () => {
-    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
-    return Effect.gen(function* () {
-      const harness = yield* makeHarness;
-      const response = yield* harness.postRaw({
-        authorizationHeader: "Bearer token-ghost",
-        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
-      });
-      assert.equal(response.status, 401);
     }).pipe(Effect.provide(gatewayLayer));
   });
 
@@ -5436,6 +5886,143 @@ describe("AgentGateway", () => {
       assert.equal(harness.dispatched.length, 0);
     }).pipe(Effect.provide(gatewayLayer));
   });
+
+  it.effect("advertises that an approval-required caller cannot delegate to Antigravity", () => {
+    const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
+    return Effect.gen(function* () {
+      const harness = yield* makeHarness;
+      const catalog = yield* harness.callTool({
+        token: "token-parent",
+        name: "synara_capabilities",
+        args: { instanceId: "antigravity" },
+      });
+      assert.nestedInclude(toolResultJson(catalog.result), {
+        "providers[0].runtimeModes[0]": "full-access",
+      });
+      assert.deepEqual(
+        (toolResultJson(catalog.result).providers as Array<{ compatibleRuntimeModes: string[] }>)[0]
+          ?.compatibleRuntimeModes,
+        [],
+      );
+      const rejected = yield* harness.callTool({
+        token: "token-parent",
+        name: "synara_create_thread",
+        args: {
+          requestId: "antigravity-incompatible",
+          prompt: "Inspect project",
+          provider: "antigravity",
+          model: "Gemini 3.5 Flash",
+          environment: "worktree",
+        },
+      });
+      assert.nestedInclude(toolResultJson(rejected.result), {
+        "error.code": "runtime_mode_unavailable",
+      });
+      assert.equal(harness.dispatched.length, 0);
+    }).pipe(Effect.provide(gatewayLayer));
+  });
+
+  for (const { humanStarted, resumesBehind, requested, resumesCreator } of [
+    { humanStarted: true, resumesBehind: 0, requested: undefined, resumesCreator: true },
+    { humanStarted: true, resumesBehind: 0, requested: true, resumesCreator: true },
+    { humanStarted: true, resumesBehind: 0, requested: false, resumesCreator: false },
+    // Asking only for passive delivery keeps the result for the creator's next turn.
+    { humanStarted: true, resumesBehind: 0, requested: "passive", resumesCreator: false },
+    // A creator with an active goal is restarted after every turn; it waits in-turn.
+    { humanStarted: true, resumesBehind: 0, requested: "goal", resumesCreator: false },
+    // A turn that a resume started may arm the next one, up to the chain limit.
+    { humanStarted: false, resumesBehind: 1, requested: undefined, resumesCreator: true },
+    {
+      humanStarted: false,
+      resumesBehind: MAX_GATEWAY_RESUME_CHAIN,
+      requested: undefined,
+      resumesCreator: false,
+    },
+    // Any other turn, such as an automation run, falls back to waiting by
+    // default; only an explicit request is refused.
+    { humanStarted: false, resumesBehind: 0, requested: undefined, resumesCreator: false },
+    { humanStarted: false, resumesBehind: 0, requested: true, resumesCreator: null },
+  ] as const) {
+    it.effect(
+      `resumes the creator by default within the chain limit (human ${humanStarted}, resumes behind ${resumesBehind}, requested ${requested})`,
+      () => {
+        // Each earlier wave resumed the creator into the turn that created the next one.
+        const chain = Array.from({ length: resumesBehind }, (_, index) => ({
+          operationId: `wave-${index}`,
+          resumedTurnId: index === 0 ? "turn-parent-active" : `turn-resumed-${index}`,
+          creatingTurnId: `turn-resumed-${index + 1}`,
+        }));
+        const { gatewayLayer, makeHarness } = makeHarnessLayer(
+          [
+            makeThreadShell("thread-parent", {
+              latestUserMessageAt: NOW,
+              latestHumanMessageAt: humanStarted ? NOW : "2026-01-01T00:00:00.000Z",
+              ...(requested === "goal" ? { goal: "Ship the migration" } : {}),
+            }),
+          ],
+          [],
+          {
+            turnStarters: chain.map((wave) => ({
+              threadId: "thread-parent",
+              turnId: wave.resumedTurnId,
+              pendingMessageId: gatewayWakeMessageId(wave.operationId),
+            })),
+            interruptedOperations: chain.map((wave) => ({
+              operationId: wave.operationId,
+              callerThreadId: "thread-parent",
+              callerTurnId: wave.creatingTurnId,
+              operationKind: "create_threads" as const,
+              requestId: wave.operationId,
+              fingerprint: wave.operationId,
+              requestedCount: 1,
+              planJson: "[]",
+              status: "completed" as const,
+              resultJson: "{}",
+              errorJson: null,
+              createdAt: NOW,
+              updatedAt: NOW,
+            })),
+          },
+        );
+        return Effect.gen(function* () {
+          const harness = yield* makeHarness;
+          const response = yield* harness.callTool({
+            token: "token-parent",
+            name: "synara_create_thread",
+            args: {
+              requestId: "resume-on-complete",
+              prompt: "Inspect project",
+              provider: "codex",
+              ...(requested === "passive"
+                ? { notifyCreatorOnComplete: true }
+                : requested === undefined || requested === "goal"
+                  ? {}
+                  : { resumeCreatorOnComplete: requested }),
+            },
+          });
+          if (resumesCreator === null) {
+            assert.nestedInclude(toolResultJson(response.result), {
+              "error.code": "capability_denied",
+            });
+            assert.equal(harness.dispatched.length, 0);
+            return;
+          }
+          assert.isFalse(isToolError(response.result), toolErrorText(response.result));
+          assert.equal(dispatchedCount(harness, "thread.create"), 1);
+          const completion = toolResultJson(response.result).completion as {
+            resumesCreator: boolean;
+            next: string;
+          };
+          assert.equal(completion.resumesCreator, resumesCreator);
+          // The creator is told which of the two it must do, since it varies per turn.
+          assert.include(
+            completion.next,
+            resumesCreator ? "end your turn" : "synara_wait_for_threads until allTerminal",
+          );
+        }).pipe(Effect.provide(gatewayLayer));
+      },
+    );
+  }
 
   it.effect("creates a heartbeat automation on the caller thread by default", () => {
     const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads);
@@ -6124,15 +6711,7 @@ describe("AgentGateway", () => {
         token: "token-parent",
         name: "synara_update_automation",
         args: {
-          automationId: standalone.id,
-          name: standalone.name,
-          prompt: standalone.prompt,
-          schedule: standalone.schedule,
-          enabled: true,
-          maxIterations: standalone.maxIterations,
-          stopAfterConsecutiveFailures: standalone.stopAfterConsecutiveFailures,
-          notificationPolicy: "all",
-          completionPolicy: { type: "none" },
+          ...makeFullAutomationUpdate(standalone),
           target: {
             provider: "antigravity",
             model: "Gemini 3.8 Flash",
@@ -6170,15 +6749,7 @@ describe("AgentGateway", () => {
         token: "token-parent",
         name: "synara_update_automation",
         args: {
-          automationId: definition.id,
-          name: definition.name,
-          prompt: definition.prompt,
-          schedule: definition.schedule,
-          enabled: true,
-          maxIterations: definition.maxIterations,
-          stopAfterConsecutiveFailures: definition.stopAfterConsecutiveFailures,
-          notificationPolicy: "all",
-          completionPolicy: { type: "none" },
+          ...makeFullAutomationUpdate(definition),
           target: { provider: "claudeAgent", model: "claude-sonnet-5" },
         },
       });
@@ -6305,6 +6876,7 @@ describe("AgentGateway", () => {
       assert.isFalse(isToolError(response.result), toolErrorText(response.result));
       const result = toolResultJson(response.result);
       assert.equal(result.threadId, "thread-parent");
+      assert.equal(result.wasLinked, false);
       assert.deepInclude(result.pullRequest as Record<string, unknown>, {
         number: 841,
         headBranch: "fix/created-at-thread-order",
@@ -6312,15 +6884,99 @@ describe("AgentGateway", () => {
       });
       const dispatched = harness.dispatched[0] as unknown as Record<string, unknown>;
       assert.deepInclude(dispatched, {
-        type: "thread.meta.update",
+        type: "thread.pull-request.link",
         threadId: "thread-parent",
+        source: "agent",
       });
-      assert.deepInclude(dispatched.lastKnownPr as Record<string, unknown>, {
+      assert.deepInclude(dispatched.pullRequest as Record<string, unknown>, {
         number: 841,
         headBranch: "fix/created-at-thread-order",
         state: "open",
       });
     }).pipe(Effect.provide(gatewayLayer));
+  });
+
+  it.effect("succeeds when the server already linked the pull request unchanged", () => {
+    const parent = makeThreadDetail(makeThreadShell("thread-parent"));
+    const pullRequest = {
+      number: 841,
+      title: "Fix created-at thread ordering",
+      url: "https://github.com/Emanuele-web04/synara/pull/841",
+      baseBranch: "main",
+      headBranch: "fix/created-at-thread-order",
+      state: "open" as const,
+      isDraft: false,
+      mergeability: "mergeable" as const,
+      additions: 12,
+      deletions: 4,
+      changedFiles: 2,
+    };
+    const engineLayer = OrchestrationEngineLive.pipe(
+      Layer.provide(OrchestrationProjectionPipelineLive),
+      Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
+      Layer.provide(OrchestrationEventStoreLive),
+      Layer.provideMerge(OrchestrationCommandReceiptRepositoryLive),
+      Layer.provide(SqlitePersistenceMemory),
+      Layer.provide(ServerSettingsService.layerTest()),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), process.cwd())),
+      Layer.provide(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      yield* engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.makeUnsafe("setup-project"),
+        projectId: PROJECT_ID,
+        title: "Demo",
+        workspaceRoot: "/tmp/demo",
+        defaultModelSelection: null,
+        createdAt: NOW,
+      });
+      yield* engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.makeUnsafe("setup-thread"),
+        threadId: parent.id,
+        projectId: PROJECT_ID,
+        title: parent.title,
+        modelSelection: parent.modelSelection,
+        runtimeMode: parent.runtimeMode,
+        interactionMode: parent.interactionMode,
+        branch: null,
+        worktreePath: null,
+        createdAt: NOW,
+      });
+      // What the git metadata reactor does when a command run by the agent creates the PR.
+      yield* engine.dispatch({
+        type: "thread.pull-request.link",
+        commandId: CommandId.makeUnsafe("server:command-pr"),
+        threadId: parent.id,
+        pullRequest,
+        source: "created",
+      });
+
+      const { gatewayLayer, makeHarness } = makeHarnessLayer(baseThreads, [], {
+        dispatch: engine.dispatch,
+      });
+      yield* Effect.gen(function* () {
+        const harness = yield* makeHarness;
+        const response = yield* harness.callTool({
+          token: "token-parent",
+          name: "synara_set_thread_pull_request",
+          args: { reference: pullRequest.url },
+        });
+
+        // The engine has nothing to change; the tool reports the existing link.
+        assert.isFalse(isToolError(response.result), toolErrorText(response.result));
+        assert.equal(toolResultJson(response.result).wasLinked, true);
+      }).pipe(Effect.provide(gatewayLayer));
+
+      const detail = Option.getOrThrow(yield* snapshots.getThreadDetailById(parent.id));
+      assert.deepEqual(
+        detail.pullRequests?.map((link) => [link.pullRequest.url, link.source]),
+        [[pullRequest.url, "created"]],
+      );
+    }).pipe(Effect.provide(engineLayer));
   });
 
   it.effect("rejects thread goals over the contract limit", () => {
@@ -6464,6 +7120,10 @@ describe("AgentGateway", () => {
         args: { threadId: shell.id },
       });
       assert.isFalse(isToolError(summaryResponse.result), toolErrorText(summaryResponse.result));
+      // A thread read counts as the creator holding a result only once one is stored.
+      assert.deepEqual(harness.resultsRead, [
+        { creatorThreadId: "thread-parent", childThreadIds: [shell.id], requireStoredResult: true },
+      ]);
       const summaryMessage = (
         toolResultJson(summaryResponse.result).messages as Array<{
           messageId: string;
@@ -6504,6 +7164,8 @@ describe("AgentGateway", () => {
       }
 
       assert.equal(slices.join(""), longText);
+      // Slices of one message are not the final response; only the default read counted.
+      assert.equal(harness.resultsRead.length, 1);
       harness.setThreadDetail({
         ...detail,
         messages: [

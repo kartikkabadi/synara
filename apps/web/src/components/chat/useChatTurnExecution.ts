@@ -1,3 +1,9 @@
+import {
+  composerTurnMayHaveBeenSent,
+  dispatchOwnedComposerTurn,
+  rememberRestoredComposerTurn,
+} from "~/lib/composerTurnSettlement";
+
 import type {
   ProjectId,
   ProjectKind,
@@ -21,6 +27,7 @@ import { useCallback } from "react";
 import { promoteThreadCreate } from "~/lib/threadCreatePromotion";
 import { waitForDraftThreadDispatchToSettle } from "~/lib/draftThreadDispatch";
 import { runComposerSendOnce } from "~/lib/composerSendOwnership";
+import { ProviderHandoffBackgroundTasksError } from "~/lib/threadHandoff";
 import { newCommandId, randomUUID } from "~/lib/utils";
 import { readNativeApi } from "~/nativeApi";
 import { dispatchThreadNotes } from "~/pinnedMessages";
@@ -39,7 +46,10 @@ import {
   cloneComposerImageAttachment,
   stageUploadComposerAttachments,
 } from "../../lib/composerSend";
-import { armQueuedComposerSteerGate } from "../../lib/queuedComposerDrain";
+import {
+  armQueuedComposerSteerGate,
+  cancelQueuedComposerWorktreeHandoff,
+} from "../../lib/queuedComposerDrain";
 import { clearPendingTurnDispatch } from "../../pendingTurnDispatch";
 import { useStore } from "../../store";
 import { getThreadFromState } from "../../threadDerivation";
@@ -47,13 +57,14 @@ import { buildModelSelection } from "../../providerModelOptions";
 import { type Thread } from "../../types";
 import {
   WorktreeSetupCancelledError,
+  createdAtAfterProviderHandoff,
   createWorktreeSetupResolution,
   hasServerReceivedSentMessage,
   resolveQueuedTurnDispatchSettings,
   revokeUserMessagePreviewUrls,
   runWorktreeCreationFlow,
   threadSettingsDispatchFields,
-  threadHasProviderLockingActivity,
+  turnNeedsProviderHandoff,
   turnStartDispatchFields,
   type TurnDispatchSettings,
 } from "../ChatView.logic";
@@ -168,8 +179,6 @@ export function useChatTurnExecution({
   runProjectScript,
   persistThreadSettingsForNextTurn,
   rememberCustomBinaryPathForDispatch,
-  computerControlChangeSequence,
-  setComposerDraftComputerControlMode,
   setSettledThreadBranchWarningDismissedThreadId,
   armLocalDispatchAckFallback,
   setQueuedSteerGate,
@@ -230,7 +239,6 @@ export function useChatTurnExecution({
         messageCreatedAt,
         turnAttachmentsPromise,
         messageIdForSend,
-        providerOptionsForDispatchForSend,
         outgoingMessageText,
         mentionedSkillsForSend,
         mentionedPluginMentionsForSend,
@@ -240,7 +248,6 @@ export function useChatTurnExecution({
         currentActiveGitBranchForSend,
         queuedChatTurn,
         turnDispatchSettings: preparedTurnDispatchSettings,
-        computerControlSequenceForSend,
         promptForSend,
         composerImagesSnapshot,
         composerFilesSnapshot,
@@ -283,8 +290,12 @@ export function useChatTurnExecution({
       }
       let createdServerThreadForLocalDraft = false;
       let createdWorktreeForSendPath: string | null = null;
+      // Set once the server reports that it started cloning dependency trees.
+      let worktreeCopiesDependencies = false;
       let switchedToLocalCheckout = false;
       let turnStartSucceeded = false;
+      let setupCancelled = false;
+      let attemptedTurnStart = false;
       let settledLocalBranchUpdatedForSend = false;
       await (async () => {
         // "Work locally" from the setup card: drop any prepared worktree and
@@ -449,15 +460,19 @@ export function useChatTurnExecution({
                 ref: baseBranchForWorktree,
                 newBranch: buildTemporaryWorktreeBranchName(),
                 progressId: worktreeProgressId,
+                seedDependencies: true,
                 ...(worktreeCopiesLocalChanges ? { copyChangesFrom: targetProjectCwdForSend } : {}),
               }),
             resolution: worktreeSetupResolution,
-            onCreationStep: (stepId) =>
+            onCreationStep: (stepId) => {
+              if (stepId === "copy-dependencies") worktreeCopiesDependencies = true;
               beginLocalDispatch({
                 worktreeSetupStepId: stepId,
                 setupScriptName: worktreeSetupScriptName,
                 copyLocalChanges: worktreeCopiesLocalChanges,
-              }),
+                copyDependencies: worktreeCopiesDependencies,
+              });
+            },
             removeWorktree: (worktreePath) =>
               api.git.removeWorktree({
                 cwd: targetProjectCwdForSend,
@@ -474,6 +489,7 @@ export function useChatTurnExecution({
               worktreeSetupStepId: "prepare-thread",
               setupScriptName: worktreeSetupScriptName,
               copyLocalChanges: worktreeCopiesLocalChanges,
+              copyDependencies: worktreeCopiesDependencies,
             });
             nextThreadBranch = result.worktree.branch;
             nextThreadWorktreePath = result.worktree.path;
@@ -524,6 +540,7 @@ export function useChatTurnExecution({
               worktreeSetupStepId: "run-setup-action",
               setupScriptName: setupScript.name,
               copyLocalChanges: worktreeCopiesLocalChanges,
+              copyDependencies: worktreeCopiesDependencies,
             });
             const setupScriptOptions: Parameters<typeof runProjectScript>[1] = {
               worktreePath: nextThreadWorktreePath,
@@ -556,11 +573,14 @@ export function useChatTurnExecution({
         // script ran (the creation-step race above only guards the first step).
         await consumeWorktreeSetupResolution();
 
+        // Queued turns already follow the thread's provider, so a differing one
+        // here comes from the composer (Continue task, a resumed workflow).
         const needsProviderHandoff =
           isServerThread &&
-          queuedChatTurn === null &&
-          threadHasProviderLockingActivity(activeThread) &&
-          dispatchSettings.modelSelection.provider !== activeThread.modelSelection.provider;
+          turnNeedsProviderHandoff({
+            thread: activeThread,
+            modelSelection: dispatchSettings.modelSelection,
+          });
         if (isServerThread) {
           await persistThreadSettingsForNextTurn({
             // The explicit handoff owns a provider switch. An ordinary metadata
@@ -615,15 +635,10 @@ export function useChatTurnExecution({
         // which returns the message to the composer.
         if (needsProviderHandoff && prepareProviderHandoffForSend) {
           await prepareProviderHandoffForSend(activeThread, dispatchSettings.modelSelection);
-          // The optimistic row predates provider startup. Position this send
-          // after its completed handoff, including when the server clock is ahead.
-          const handoffCreatedAt = getThreadFromState(
-            useStore.getState(),
-            threadIdForSend,
-          )?.activities.findLast((activity) => activity.kind === "provider.handoff")?.createdAt;
-          messageCreatedAt = new Date(
-            Math.max(Date.now(), Date.parse(handoffCreatedAt ?? messageCreatedAt) + 1),
-          ).toISOString();
+          messageCreatedAt = createdAtAfterProviderHandoff({
+            activities: getThreadFromState(useStore.getState(), threadIdForSend)?.activities,
+            createdAt: messageCreatedAt,
+          });
           if (activeThreadIdRef.current === threadIdForSend) {
             setOptimisticUserMessages((messages) =>
               messages.map((message) =>
@@ -643,6 +658,7 @@ export function useChatTurnExecution({
                 worktreeSetupStepId: "start-session" as const,
                 setupScriptName: worktreeSetupScriptName,
                 copyLocalChanges: worktreeCopiesLocalChanges,
+                copyDependencies: worktreeCopiesDependencies,
               }
             : {}),
         });
@@ -659,8 +675,10 @@ export function useChatTurnExecution({
               "Choose how to resume the held message before sending another message.",
             );
           }
-          await api.orchestration
-            .dispatchCommand({
+          attemptedTurnStart = true;
+          await dispatchOwnedComposerTurn(
+            api,
+            {
               type: "thread.turn.start",
               commandId: newCommandId(),
               threadId: threadIdForSend,
@@ -679,15 +697,9 @@ export function useChatTurnExecution({
                 ? { sourceProposedPlan: sourceProposedPlanForSend }
                 : {}),
               createdAt: messageCreatedAt,
-            })
-            .catch((error: unknown) => {
-              if (
-                getThreadFromState(useStore.getState(), threadIdForSend)?.claudeCacheReview
-                  ?.messageId !== messageIdForSend
-              ) {
-                throw error;
-              }
-            });
+            },
+            queuedChatTurn?.id,
+          );
         });
         turnStartSucceeded = true;
         if (
@@ -707,7 +719,10 @@ export function useChatTurnExecution({
           activeThread?.session?.provider ?? selectedModelSelectionForSend.provider;
         if (
           dispatchMode === "steer" &&
-          !providerSupportsNativeTurnSteering(liveProviderForSteerGate)
+          !providerSupportsNativeTurnSteering(
+            liveProviderForSteerGate,
+            activeThread?.session?.supportsNativeTurnSteering,
+          )
         ) {
           const nextSteerGate = {
             sawInterruptGap: false,
@@ -744,7 +759,9 @@ export function useChatTurnExecution({
         }
         // A user-cancelled worktree setup unwinds through this same rollback,
         // but silently: no error styling on the step row, no thread error.
-        const setupCancelled = err instanceof WorktreeSetupCancelledError;
+        setupCancelled = err instanceof WorktreeSetupCancelledError;
+        const turnUnsettled = attemptedTurnStart && composerTurnMayHaveBeenSent(err);
+        const canRollback = !turnStartSucceeded && !turnUnsettled;
         // Uploads start in parallel with workspace/session preparation. If any
         // earlier step fails, settle that promise and release every staged blob.
         await turnAttachmentsPromise.then(
@@ -756,12 +773,11 @@ export function useChatTurnExecution({
         if (!setupCancelled) {
           failLocalDispatchWorktreeSetup();
         }
-        if (!turnStartSucceeded) {
-          // The turn RPC never resolved, so no server turn exists for the
-          // watchdog to recover — drop the marker armed when the dispatch began.
+        if (canRollback) {
+          // Release the watchdog marker only once this attempt is known unsent.
           clearPendingTurnDispatch(threadIdForSend);
         }
-        if (settledLocalBranchUpdatedForSend && !turnStartSucceeded) {
+        if (settledLocalBranchUpdatedForSend && canRollback) {
           await api.orchestration
             .dispatchCommand({
               type: "thread.meta.update",
@@ -787,7 +803,7 @@ export function useChatTurnExecution({
               () => undefined,
             );
         }
-        if (createdServerThreadForLocalDraft && !turnStartSucceeded && !baseBranchForWorktree) {
+        if (createdServerThreadForLocalDraft && canRollback && !baseBranchForWorktree) {
           // This rollback cleans up a retryable draft promotion; do not tombstone the draft id.
           await api.orchestration
             .dispatchCommand({
@@ -797,7 +813,7 @@ export function useChatTurnExecution({
             })
             .catch(() => undefined);
         }
-        if (createdWorktreeForSendPath && !turnStartSucceeded) {
+        if (createdWorktreeForSendPath && canRollback) {
           const removed = await api.git
             .removeWorktree({
               cwd: targetProjectCwdForSend,
@@ -875,8 +891,12 @@ export function useChatTurnExecution({
               const next = existing.filter((message) => message.id !== messageIdForSend);
               return next.length === existing.length ? existing : next;
             });
-          if (isFocusedSend) promptRef.current = promptForSend;
-          setPrompt(promptForSend);
+          if (isFocusedSend) {
+            promptRef.current = promptForSend;
+            setPrompt(promptForSend);
+          } else {
+            useComposerDraftStore.getState().setPrompt(threadIdForSend, promptForSend);
+          }
           if (sourceProposedPlanForSend) {
             (isFocusedSend
               ? setRestoredQueuedSourceProposedPlan
@@ -942,8 +962,11 @@ export function useChatTurnExecution({
           }
           if (isFocusedSend)
             setComposerTrigger(detectComposerTrigger(promptForSend, promptForSend.length));
+          if (turnUnsettled) rememberRestoredComposerTurn(threadIdForSend, messageIdForSend);
         }
-        if (!setupCancelled) {
+        // A handoff refused by the source's background tasks is explained by
+        // the composer notice, which also offers to stop them.
+        if (!setupCancelled && !(err instanceof ProviderHandoffBackgroundTasksError)) {
           setThreadError(
             threadIdForSend,
             err instanceof Error ? err.message : "Failed to send message.",
@@ -959,6 +982,9 @@ export function useChatTurnExecution({
           // A resolved setup (cancelled, or switched to local and then failed)
           // has no error step to hold on screen — release the marker directly.
           resetLocalDispatch();
+        }
+        if (setupCancelled) {
+          cancelQueuedComposerWorktreeHandoff(threadIdForSend, messageIdForSend);
         }
       }
       return turnStartSucceeded;

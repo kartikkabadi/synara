@@ -1,8 +1,20 @@
+import { readWorkspaceFrame, type WorkspaceChatCreationCommand } from "../lib/hosts/workspaceFrame";
+import {
+  dispatchSelectedWorkspaceChatCreation,
+  dispatchSelectedWorkspaceTerminalCreation,
+  isWorkspaceChatCreationCommand,
+  registerWorkspaceChatCreation,
+} from "../lib/hosts/workspaceCommands";
+import {
+  WorkspacePanels,
+  WorkspaceFrameNavigation,
+  useWorkspaceSidebarControls,
+} from "../components/hosts/WorkspacePanels";
 import type { ResolvedKeybindingsConfig } from "@synara/contracts";
-import { CHAT_SURFACE_HEADER_HEIGHT_PX } from "@synara/shared/desktopChrome";
 import { useQuery } from "@tanstack/react-query";
 import { Outlet, createFileRoute, useLocation, useNavigate } from "@tanstack/react-router";
-import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChatShell } from "../components/ChatShell";
 
 import {
   goBackInAppHistory,
@@ -13,8 +25,9 @@ import { AppRailSlotProvider } from "../components/AppRail";
 import { AppShellTopStrip } from "../components/AppShellTopStrip";
 import { SidebarLeadingControlsDock } from "../components/SidebarHeaderNavigationControls";
 import { resolveSelectableProviderInstanceId, useAppSettings } from "../appSettings";
-import ShortcutsDialog from "../components/ShortcutsDialog";
 import { RecentViewSwitcher } from "../components/RecentViewSwitcher";
+
+const ShortcutsDialog = lazy(() => import("../components/ShortcutsDialog"));
 import { shouldRenderTerminalWorkspace } from "../components/ChatView.logic";
 import ThreadSidebar from "../components/Sidebar";
 import { isElectron } from "../env";
@@ -44,6 +57,7 @@ import {
   isShortcutDispatchSuspended,
   resolveShortcutCommand,
 } from "../keybindings";
+import { isModelPickerShortcutScopeActive } from "../components/chat/ComposerModelPicker.logic";
 import { useStore } from "../store";
 import { createProjectLastActivityAtSelector } from "../storeSelectors";
 import { useSpacesUiStore } from "../spacesUiStore";
@@ -61,12 +75,12 @@ import {
   Sidebar,
   SIDEBAR_OFFCANVAS_MOTION_CLASS,
   SidebarInstanceProvider,
-  SidebarProvider,
   SidebarRail,
   useSidebar,
 } from "~/components/ui/sidebar";
 import type { SidebarResizableOptions } from "~/components/ui/sidebar";
 import { cn, getNavigatorPlatform } from "~/lib/utils";
+import { t } from "~/i18n";
 
 const EMPTY_KEYBINDINGS: ResolvedKeybindingsConfig = [];
 const THREAD_SIDEBAR_WIDTH_STORAGE_KEY = "chat_thread_sidebar_width";
@@ -87,6 +101,8 @@ const MAINTENANCE_EVENT_STALE_MS = 5 * 60 * 1000;
 type MaintenanceToastId = ReturnType<typeof toastManager.add>;
 
 function ThreadRetentionMaintenanceToast() {
+  // The listener uses the module-level `t`, which reads the current catalog when an
+  // event arrives, so the subscription never needs to re-run for it.
   const toastIdRef = useRef<MaintenanceToastId | null>(null);
 
   useEffect(() => {
@@ -108,8 +124,8 @@ function ThreadRetentionMaintenanceToast() {
       if (state === "started") {
         toastIdRef.current = toastManager.add({
           type: "loading",
-          title: "Archiving old chats...",
-          description: "Preparing background maintenance.",
+          title: t("chat:archivingOldChats"),
+          description: t("chat:preparingBackgroundMaintenance"),
           timeout: 0,
           data: { allowCrossThreadVisibility: true },
         });
@@ -121,18 +137,21 @@ function ThreadRetentionMaintenanceToast() {
           toastIdRef.current ??
           toastManager.add({
             type: "loading",
-            title: "Archiving old chats...",
+            title: t("chat:archivingOldChats"),
             timeout: 0,
             data: { allowCrossThreadVisibility: true },
           });
         toastIdRef.current = toastId;
         toastManager.update(toastId, {
           type: "loading",
-          title: "Archiving old chats...",
+          title: t("chat:archivingOldChats"),
           description:
             totalCount && totalCount > 0
-              ? `${archivedCount ?? 0} of ${totalCount} chats archived.`
-              : `${archivedCount ?? 0} chats archived.`,
+              ? t("chat:ofChatsArchived", {
+                  value0: archivedCount ?? 0,
+                  value1: totalCount,
+                })
+              : t("chat:chatsArchived", { value0: archivedCount ?? 0 }),
           timeout: 0,
           data: { allowCrossThreadVisibility: true },
         });
@@ -145,8 +164,8 @@ function ThreadRetentionMaintenanceToast() {
         if (toastId) {
           toastManager.update(toastId, {
             type: "warning",
-            title: "Chat maintenance paused",
-            description: error ?? "Old chats will be retried later.",
+            title: t("chat:chatMaintenancePaused"),
+            description: error ?? t("chat:oldChatsWillBeRetriedLater"),
             timeout: 6000,
             data: { allowCrossThreadVisibility: true },
           });
@@ -154,8 +173,8 @@ function ThreadRetentionMaintenanceToast() {
         }
         toastManager.add({
           type: "warning",
-          title: "Chat maintenance paused",
-          description: error ?? "Old chats will be retried later.",
+          title: t("chat:chatMaintenancePaused"),
+          description: error ?? t("chat:oldChatsWillBeRetriedLater"),
           timeout: 6000,
           data: { allowCrossThreadVisibility: true },
         });
@@ -167,11 +186,13 @@ function ThreadRetentionMaintenanceToast() {
       if (!toastId) return;
       toastManager.update(toastId, {
         type: "success",
-        title: "Old chats archived",
+        title: t("chat:oldChatsArchived"),
         description:
           archivedCount && archivedCount > 0
-            ? `${archivedCount} old chats moved to Settings → Archived, where you can restore them.`
-            : "No old chats needed archiving.",
+            ? t("chat:oldChatsMovedToSettingsArchivedWhereYouCan", {
+                value0: archivedCount,
+              })
+            : t("chat:noOldChatsNeededArchiving"),
         timeout: 3500,
         data: { allowCrossThreadVisibility: true },
       });
@@ -196,6 +217,7 @@ function isRecentViewSwitcherCommitKey(event: KeyboardEvent): boolean {
 
 function ChatRouteGlobalShortcuts() {
   const navigate = useNavigate();
+  const href = useLocation({ select: (location) => location.href });
   const isGroupsRoute = useLocation({
     select: (location) =>
       location.pathname.startsWith("/hubs") ||
@@ -204,6 +226,10 @@ function ChatRouteGlobalShortcuts() {
   });
   const { toggleSidebar } = useSidebar();
   const [shortcutsDialogOpen, setShortcutsDialogOpen] = useState(false);
+  const [hasOpenedShortcutsDialog, setHasOpenedShortcutsDialog] = useState(false);
+  useEffect(() => {
+    if (shortcutsDialogOpen) setHasOpenedShortcutsDialog(true);
+  }, [shortcutsDialogOpen]);
   const clearSelection = useThreadSelectionStore((state) => state.clearSelection);
   const selectedThreadIdsSize = useThreadSelectionStore((state) => state.selectedThreadIds.size);
   const terminalStateByThreadId = useTerminalStateStore((state) => state.terminalStateByThreadId);
@@ -340,6 +366,70 @@ function ChatRouteGlobalShortcuts() {
     }
   }, [clearLatestProjectId, latestProjectId, persistedLatestProjectStillExists, threadsHydrated]);
 
+  const createChat = useCallback(
+    async (command: WorkspaceChatCreationCommand, isAvailable?: () => boolean) => {
+      if (isAvailable && !isAvailable())
+        throw new Error("Reconnect this computer before creating a chat.");
+      if (command === "chat.newChat" || command === "chat.newLocal") {
+        const result = await handleNewChatForActiveSurface();
+        if (!result.ok) throw new Error(result.error);
+        return;
+      }
+      if (command === "chat.newLatestProject") {
+        if (latestUsableProjectId) await handleNewThread(latestUsableProjectId);
+        return;
+      }
+      const target = resolveNewThreadTarget({ currentProjectId, latestUsableProjectId });
+      if (!target) return;
+      if (command === "chat.newTerminal") {
+        await handleNewThread(target.projectId, {
+          ...(target.inheritContext
+            ? resolveInheritedThreadContext({ activeThread, activeDraftThread })
+            : {}),
+          entryPoint: "terminal",
+        });
+        return;
+      }
+      if (
+        command === "chat.newClaude" ||
+        command === "chat.newCodex" ||
+        command === "chat.newCursor"
+      ) {
+        const provider =
+          command === "chat.newClaude"
+            ? "claudeAgent"
+            : command === "chat.newCodex"
+              ? "codex"
+              : "cursor";
+        const providerInstanceId = resolveSelectableProviderInstanceId(settings, provider);
+        const providerAvailability = await resolveProviderSendAvailabilityWithRefresh({
+          provider,
+          instanceId: providerInstanceId,
+          statuses: providerStatuses,
+          refreshStatuses: () => refreshProviderStatuses({ silent: true }),
+        });
+        if (isAvailable && !isAvailable())
+          throw new Error("Reconnect this computer before creating a chat.");
+        if (!providerAvailability.usable) throw new Error(providerAvailability.unavailableReason);
+        await handleNewThread(target.projectId, { provider });
+        return;
+      }
+      await handleNewThread(target.projectId);
+    },
+    [
+      activeDraftThread,
+      activeThread,
+      currentProjectId,
+      handleNewChatForActiveSurface,
+      handleNewThread,
+      latestUsableProjectId,
+      providerStatuses,
+      refreshProviderStatuses,
+      settings,
+    ],
+  );
+  useEffect(() => registerWorkspaceChatCreation(createChat), [createChat]);
+
   useEffect(() => {
     const onWindowKeyDown = (event: KeyboardEvent) => {
       // The shortcut recorder owns the keyboard while it is open, including the fixed
@@ -350,6 +440,14 @@ function ChatRouteGlobalShortcuts() {
         terminalOpen,
         terminalWorkspaceOpen,
       };
+      const frame = readWorkspaceFrame();
+      if (
+        frame?.controller.sidebarKeydown(event, shortcutContext, isModelPickerShortcutScopeActive())
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
 
       if (recentSwitcherState && event.key === "Escape") {
         event.preventDefault();
@@ -413,102 +511,43 @@ function ChatRouteGlobalShortcuts() {
         return;
       }
 
-      if (command === "chat.newChat" || command === "chat.newLocal") {
-        event.preventDefault();
-        event.stopPropagation();
-        void handleNewChatForActiveSurface();
-        return;
-      }
-
-      if (command === "chat.newLatestProject") {
-        if (!latestUsableProjectId) return;
-        event.preventDefault();
-        event.stopPropagation();
-        void handleNewThread(latestUsableProjectId);
-        return;
-      }
-
-      if (command === "chat.newTerminal") {
-        const target = resolveNewThreadTarget({ currentProjectId, latestUsableProjectId });
-        if (!target) return;
-        event.preventDefault();
-        event.stopPropagation();
-        void handleNewThread(target.projectId, {
-          ...(target.inheritContext
-            ? resolveInheritedThreadContext({ activeThread, activeDraftThread })
-            : {}),
-          entryPoint: "terminal",
-        });
-        return;
-      }
-
-      if (
-        command === "chat.newClaude" ||
-        command === "chat.newCodex" ||
-        command === "chat.newCursor"
-      ) {
-        const provider =
-          command === "chat.newClaude"
-            ? "claudeAgent"
-            : command === "chat.newCodex"
-              ? "codex"
-              : "cursor";
-        const target = resolveNewThreadTarget({ currentProjectId, latestUsableProjectId });
-        if (!target) return;
-        event.preventDefault();
-        event.stopPropagation();
-        void (async () => {
-          const providerInstanceId = resolveSelectableProviderInstanceId(settings, provider);
-          const providerAvailability = await resolveProviderSendAvailabilityWithRefresh({
-            provider,
-            instanceId: providerInstanceId,
-            statuses: providerStatuses,
-            refreshStatuses: () => refreshProviderStatuses({ silent: true }),
-          });
-          if (!providerAvailability.usable) {
-            toastManager.add({
-              type: "error",
-              title: providerAvailability.unavailableReason,
-            });
-            return;
-          }
-          await handleNewThread(target.projectId, { provider });
-        })();
-        return;
-      }
-
-      if (command !== "chat.new") return;
-      // Fall back to the most recent project when none is focused and let the
-      // shared bootstrap apply that project's preferred environment.
-      const target = resolveNewThreadTarget({ currentProjectId, latestUsableProjectId });
-      if (!target) return;
+      if (!isWorkspaceChatCreationCommand(command)) return;
       event.preventDefault();
       event.stopPropagation();
-      void handleNewThread(target.projectId);
+      void dispatchSelectedWorkspaceChatCreation(command, href)
+        .then((handled) => (handled ? undefined : createChat(command)))
+        .catch((error: unknown) =>
+          toastManager.add({
+            type: "error",
+            title: "Could not create chat",
+            description: error instanceof Error ? error.message : "Try again.",
+          }),
+        );
     };
 
+    const onWindowKeyUp = (event: KeyboardEvent) =>
+      readWorkspaceFrame()?.controller.sidebarKeyup(event, {
+        terminalFocus: isTerminalFocused(),
+        terminalOpen,
+        terminalWorkspaceOpen,
+      });
     window.addEventListener("keydown", onWindowKeyDown, { capture: true });
+    window.addEventListener("keyup", onWindowKeyUp, { capture: true });
     return () => {
       window.removeEventListener("keydown", onWindowKeyDown, { capture: true });
+      window.removeEventListener("keyup", onWindowKeyUp, { capture: true });
     };
   }, [
-    activeDraftThread,
-    activeThread,
     cancelRecentSwitcher,
+    createChat,
+    href,
     clearSelection,
     commitRecentSwitcherSelection,
-    currentProjectId,
-    handleNewChatForActiveSurface,
-    handleNewThread,
     keybindings,
-    latestUsableProjectId,
     openOrAdvanceRecentSwitcher,
     platform,
-    providerStatuses,
-    refreshProviderStatuses,
     recentSwitcherState,
     selectedThreadIdsSize,
-    settings,
     terminalOpen,
     terminalWorkspaceOpen,
     toggleSidebar,
@@ -521,6 +560,18 @@ function ChatRouteGlobalShortcuts() {
     }
 
     const unsubscribe = onMenuAction((action) => {
+      if (action === "new-terminal-tab") {
+        try {
+          dispatchSelectedWorkspaceTerminalCreation(href);
+        } catch (error) {
+          toastManager.add({
+            type: "error",
+            title: "Could not open terminal",
+            description: error instanceof Error ? error.message : "Try again.",
+          });
+        }
+        return;
+      }
       if (action === "toggle-sidebar") {
         toggleSidebar();
         return;
@@ -532,22 +583,26 @@ function ChatRouteGlobalShortcuts() {
     return () => {
       unsubscribe?.();
     };
-  }, [navigate, toggleSidebar]);
+  }, [href, navigate, toggleSidebar]);
 
   return (
     <>
-      <ShortcutsDialog
-        open={shortcutsDialogOpen}
-        onOpenChange={setShortcutsDialogOpen}
-        keybindings={keybindings}
-        projectScripts={activeProjectScripts}
-        platform={platform}
-        context={{
-          terminalFocus: isTerminalFocused(),
-          terminalOpen,
-          terminalWorkspaceOpen,
-        }}
-      />
+      {shortcutsDialogOpen || hasOpenedShortcutsDialog ? (
+        <Suspense fallback={null}>
+          <ShortcutsDialog
+            open={shortcutsDialogOpen}
+            onOpenChange={setShortcutsDialogOpen}
+            keybindings={keybindings}
+            projectScripts={activeProjectScripts}
+            platform={platform}
+            context={{
+              terminalFocus: isTerminalFocused(),
+              terminalOpen,
+              terminalWorkspaceOpen,
+            }}
+          />
+        </Suspense>
+      ) : null}
       {recentSwitcherState ? (
         <RecentViewSwitcher
           entries={recentViewEntries}
@@ -559,6 +614,7 @@ function ChatRouteGlobalShortcuts() {
 }
 
 function ChatRouteLayout() {
+  const workspaceSidebarControls = useWorkspaceSidebarControls();
   const isEditorView = useLocation({
     select: (location) => (location.search as { view?: unknown }).view === "editor",
   });
@@ -619,8 +675,21 @@ function ChatRouteLayout() {
         </SidebarInstanceProvider>
       )}
       <Outlet />
+      <WorkspacePanels />
     </div>
   );
+
+  if (readWorkspaceFrame()) {
+    return (
+      <ChatShell open={false} controls={workspaceSidebarControls}>
+        <WorkspaceFrameNavigation />
+        <ChatRouteGlobalShortcuts />
+        <div className="relative flex h-svh min-h-0 min-w-0 flex-1">
+          <Outlet />
+        </div>
+      </ChatShell>
+    );
+  }
 
   // The shell (Codex-style): the left column holds the window-chrome strip over the fixed
   // rail and the off-canvas panel; the route column keeps its own header on the shell band.
@@ -628,15 +697,7 @@ function ChatRouteLayout() {
   // the existing <Sidebar> offcanvas slide and resize run unchanged below the strip and are
   // clipped at the rail. The strip height reaches CSS as a variable (see index.css).
   return (
-    <SidebarProvider
-      defaultOpen
-      open={resolvedSidebarOpen}
-      onOpenChange={handleSidebarOpenChange}
-      className="h-svh overflow-hidden bg-[var(--app-rail-shell-background)]"
-      style={{ "--app-top-strip-height": `${CHAT_SURFACE_HEADER_HEIGHT_PX}px` } as CSSProperties}
-      data-sidebar-side="left"
-      data-sidebar-layout="rail"
-    >
+    <ChatShell defaultOpen open={resolvedSidebarOpen} onOpenChange={handleSidebarOpenChange}>
       <ThreadRetentionMaintenanceToast />
       <ChatRouteGlobalShortcuts />
       <AppRailSlotProvider value={railSlot}>
@@ -659,7 +720,7 @@ function ChatRouteLayout() {
           {mainContentShell}
         </SidebarLeadingControlsDock>
       </AppRailSlotProvider>
-    </SidebarProvider>
+    </ChatShell>
   );
 }
 

@@ -18,14 +18,11 @@ import {
 import { normalizeIdOrder, normalizeKnownIds, placeNewIdAfter } from "./lib/orderedIds";
 import type { SidebarNavItemId } from "./sidebarNavOrdering";
 import type { Space } from "./types";
+import { t } from "~/i18n";
 
 /** Rail items that switch the panel content instead of navigating. */
 export const RAIL_PANEL_ITEM_IDS = ["home", "spaces"] as const;
 export type RailPanelItemId = (typeof RAIL_PANEL_ITEM_IDS)[number];
-export const RAIL_PANEL_ITEM_LABELS: Record<RailPanelItemId, string> = {
-  home: "Home",
-  spaces: "Spaces",
-};
 /**
  * Rail items that navigate to a route. "New thread" stays in the panel, never the rail;
  * Inbox is available in Stable and Beta (see INBOX_ON).
@@ -41,6 +38,7 @@ export type RailItemId = RailPanelItemId | RailRouteItemId;
 export const RAIL_ORDERABLE_ITEM_IDS = [
   "home",
   "inbox",
+  "canvas",
   "spaces",
   "kanban",
   "tasks",
@@ -83,6 +81,7 @@ export interface RailAvailability {
 /** Whether an item exists on this host at all: the rail and its Customize list agree. */
 export function isRailItemAvailable(id: RailOrderableItemId, availability: RailAvailability) {
   if (id === "studio") return availability.studioAvailable;
+  // Canvas ships in Stable and Beta; without Synara Pro it stays listed, marked "Pro".
   if (id === "inbox") return availability.inboxAvailable;
   return true;
 }
@@ -189,7 +188,9 @@ export function resolveActiveRailShortcutKey(input: {
  * their page layout.
  */
 export function railItemShowsPanel(id: RailItemId): boolean {
-  return id !== "kanban" && id !== "tasks" && id !== "pullRequests" && id !== "inbox";
+  return (
+    id !== "canvas" && id !== "kanban" && id !== "tasks" && id !== "pullRequests" && id !== "inbox"
+  );
 }
 
 function matchesRoute(pathname: string, route: string): boolean {
@@ -198,6 +199,7 @@ function matchesRoute(pathname: string, route: string): boolean {
 
 /** The route rail item that owns a pathname, or null for thread and chat-index routes. */
 export function railItemForPathname(pathname: string): RailRouteItemId | null {
+  if (matchesRoute(pathname, "/canvas")) return "canvas";
   if (matchesRoute(pathname, "/inbox")) return "inbox";
   if (matchesRoute(pathname, "/kanban")) return "kanban";
   if (matchesRoute(pathname, "/tasks")) return "tasks";
@@ -245,14 +247,17 @@ export interface RailSpacesSection<T> {
  * their empty state; an empty Void is dropped because it is only the unfiled bucket,
  * unless it is the only section there is.
  */
-export function buildRailSpacesSections<T>(input: {
-  items: ReadonlyArray<T>;
-  spaces: ReadonlyArray<Space>;
-  activeSpaceId: SpaceId | null;
-  spaceIdOf: (item: T) => SpaceId | null;
-  voidSpace: VoidSpacePresentation;
-}): RailSpacesSection<T>[] {
-  const groups = groupItemsBySpace(input);
+export function buildRailSpacesSections<T>(
+  input: {
+    items: ReadonlyArray<T>;
+    spaces: ReadonlyArray<Space>;
+    activeSpaceId: SpaceId | null;
+    spaceIdOf: (item: T) => SpaceId | null;
+    voidSpace: VoidSpacePresentation;
+  },
+  translate: typeof t = t,
+): RailSpacesSection<T>[] {
+  const groups = groupItemsBySpace(input, translate);
   const groupByKey = new Map(groups.map((group) => [group.key, group]));
   const orderedKeys = new Set<string>();
   const sections: RailSpacesSection<T>[] = [];
@@ -264,7 +269,7 @@ export function buildRailSpacesSections<T>(input: {
     sections.push({
       key,
       spaceId,
-      name: group?.name ?? spaceDisplayName(spaceId, input.spaces, input.voidSpace),
+      name: group?.name ?? spaceDisplayName(spaceId, input.spaces, input.voidSpace, translate),
       items: group?.items ?? [],
     });
   }

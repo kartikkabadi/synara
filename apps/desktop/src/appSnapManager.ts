@@ -97,6 +97,12 @@ export type AppSnapHelperMessage =
       kind: "keyboard" | "pointer";
       pid?: number;
       windowId?: number;
+      /** Bounded origin metadata only; no keycode, text, coordinates or flags. */
+      eventType?: number;
+      sourcePid?: number;
+      sourceStateId?: number;
+      sourceTagged?: boolean;
+      modifierKey?: boolean;
       capturedAt?: string;
     }
   | { type: "escape-monitor-state"; armed: boolean; capturedAt?: string }
@@ -353,6 +359,10 @@ export function parseAppSnapHelperMessage(line: string): AppSnapHelperMessage | 
     };
   }
   if (value.type === "physical-input" && (value.kind === "keyboard" || value.kind === "pointer")) {
+    const eventType =
+      typeof value.eventType === "number" && [1, 3, 10, 12, 22, 25].includes(value.eventType)
+        ? value.eventType
+        : undefined;
     return {
       type: "physical-input",
       kind: value.kind,
@@ -367,6 +377,20 @@ export function parseAppSnapHelperMessage(line: string): AppSnapHelperMessage | 
       value.windowId > 0 &&
       value.windowId <= 0xffffffff
         ? { windowId: value.windowId }
+        : {}),
+      ...(eventType !== undefined ? { eventType } : {}),
+      ...(typeof value.sourcePid === "number" &&
+      Number.isSafeInteger(value.sourcePid) &&
+      value.sourcePid >= 0 &&
+      value.sourcePid <= 0x7fffffff
+        ? { sourcePid: value.sourcePid }
+        : {}),
+      ...(typeof value.sourceStateId === "number" && [-1, 0, 1].includes(value.sourceStateId)
+        ? { sourceStateId: value.sourceStateId }
+        : {}),
+      ...(typeof value.sourceTagged === "boolean" ? { sourceTagged: value.sourceTagged } : {}),
+      ...(eventType === 12 && typeof value.modifierKey === "boolean"
+        ? { modifierKey: value.modifierKey }
         : {}),
       ...(typeof value.capturedAt === "string" ? { capturedAt: value.capturedAt } : {}),
     };
@@ -750,6 +774,7 @@ export class DesktopAppSnapManager {
    */
   async startPermissionSetup(
     permissions: readonly DesktopAppSnapPermissionKind[],
+    options: { readonly throwOnFailure?: boolean } = {},
   ): Promise<DesktopAppSnapState> {
     if (this.#platform !== "macos" || this.#disposed) return this.getState();
     if (permissions.length === 0) return this.getState();
@@ -759,30 +784,37 @@ export class DesktopAppSnapManager {
     this.#permissionCheckCache.clear();
     // Explicit registration preflight plus a grant check, with no TCC mutation
     // or permission prompt. Unresolvable copies never start a polling coach.
-    if (
-      !(await this.#runPermissionCommand(
-        "--prepare-permission-setup",
-        permissions,
-        false,
-        generation,
-      ))
-    ) {
-      return this.getState();
+    const prepared = await this.#runPermissionCommand(
+      "--prepare-permission-setup",
+      permissions,
+      false,
+      generation,
+    );
+    if (prepared && !this.#disposed && generation === this.#guideSessionGeneration) {
+      this.#guidePaneQueue = [...new Set(permissions)]
+        .sort(
+          (left, right) =>
+            APP_SNAP_PERMISSION_SETUP_ORDER.indexOf(left) -
+            APP_SNAP_PERMISSION_SETUP_ORDER.indexOf(right),
+        )
+        .map((kind) => APP_SNAP_PERMISSION_KIND_GUIDE_PANES[kind]);
+      this.#guideSessionKinds = [...permissions];
+      this.#guideSessionOpensSettings = true;
+      this.#guideSessionOpenedSettings = false;
+      this.#advancePermissionGuide();
+      await this.#reconcileWatchProcess();
     }
-    if (this.#disposed || generation !== this.#guideSessionGeneration) return this.getState();
-    this.#guidePaneQueue = [...new Set(permissions)]
-      .sort(
-        (left, right) =>
-          APP_SNAP_PERMISSION_SETUP_ORDER.indexOf(left) -
-          APP_SNAP_PERMISSION_SETUP_ORDER.indexOf(right),
-      )
-      .map((kind) => APP_SNAP_PERMISSION_KIND_GUIDE_PANES[kind]);
-    this.#guideSessionKinds = [...permissions];
-    this.#guideSessionOpensSettings = true;
-    this.#guideSessionOpenedSettings = false;
-    this.#advancePermissionGuide();
-    await this.#reconcileWatchProcess();
-    return this.getState();
+    const state = this.getState();
+    // Computer's setup RPC needs a rejection. A watcher error after a successful
+    // preflight belongs to AppSnap and does not invalidate the permission guide.
+    if (
+      options.throwOnFailure &&
+      state.status === "error" &&
+      (state.permissionSetupErrorCode || (!prepared && generation === this.#guideSessionGeneration))
+    ) {
+      throw new Error(state.message ?? "The native helper could not verify macOS permissions.");
+    }
+    return state;
   }
 
   async listPendingCaptures(): Promise<DesktopAppSnapCapture[]> {

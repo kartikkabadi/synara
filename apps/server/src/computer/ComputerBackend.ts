@@ -69,6 +69,12 @@ export const MAX_COMPUTER_CAPTURE_MAX_DIMENSION = 16_384;
  */
 export const MAX_COMPUTER_CLIPBOARD_BYTES = 1024 * 1024;
 
+/** Files are canonicalized inside the caller's workspace by the tool gateway. */
+export type ComputerClipboardPayload =
+  | { readonly text: string }
+  | { readonly imagePath: string }
+  | { readonly filePath: string };
+
 /**
  * The id every real desktop backend reports for the one computer it drives.
  *
@@ -115,6 +121,13 @@ export interface ComputerResolvedTarget {
   readonly node: ComputerUiNode;
 }
 
+export type ComputerBackendState = ComputerState & {
+  /** Only internal target resolution requests may receive a cached tree. */
+  readonly reusedTree?: true;
+  /** Non-actionable Accessibility labels from a scoped window read. */
+  readonly readOnlyText?: readonly string[];
+};
+
 /**
  * An exact character range on a text element's value. `start` is the
  * zero-based character offset and `length` the number of characters —
@@ -130,16 +143,14 @@ export interface ComputerTextRange {
 /**
  * How a menu invocation names its target.
  *
- * `windowId` keeps the exact-window semantics: one window of the owning app
- * is validated, the focus-sensitive menu state is made ready without raising
- * the app, and the prior key window is restored afterwards. `app`/`pid`
- * select the application-level menu bar — no window is resolved, focused, or
- * raised, which is the only menu route for a running app that has none. The
- * forms are mutually exclusive: a caller names exactly one, and mixing them
- * is refused rather than guessed at.
+ * `windowId` validates the exact window for a focus-sensitive command.
+ * `bundleId`, `app` and `pid` select a running process's menu bar. An exact
+ * bundle identifier matches only a bundle identifier. The legacy `app` form
+ * also accepts display names. All routes require visible-use consent.
  */
 export type ComputerMenuTarget =
   | { readonly windowId: string }
+  | { readonly bundleId: string }
   | { readonly app: string }
   | { readonly pid: number };
 
@@ -149,7 +160,13 @@ export type ComputerMenuTarget =
  * resolved to a live pid before dispatch, so a backend never has to guess
  * which process a name meant.
  */
-export type ComputerMenuBackendTarget = { readonly windowId: string } | { readonly pid: number };
+export type ComputerMenuBackendTarget =
+  | { readonly windowId: string }
+  | {
+      readonly pid: number;
+      readonly foregroundBundle?: string;
+      readonly previousWindowId?: string | null;
+    };
 
 export interface ComputerBackendActionResult {
   readonly point?: ComputerPoint;
@@ -372,6 +389,7 @@ export type ComputerAgentDialect = "linux" | "macos";
 
 /** Provider-side contract shared by real display backends and the CI fake. */
 export interface ComputerBackend {
+  readonly supportsForegroundAppMenu?: boolean;
   /**
    * The vocabulary this desktop speaks, for the tool descriptions that differ
    * by family. Absent means `"linux"`: the evdev + AT-SPI pair every backend
@@ -474,7 +492,14 @@ export interface ComputerBackend {
    * cdhash a rebuild replaced — and the card cannot say so without knowing this.
    */
   buildSignature?(): ComputerBuildSignature | undefined;
-  listWindows(): Promise<readonly ComputerWindow[]>;
+  /** A fresh inventory must observe windows created since the last status snapshot. */
+  listWindows(options?: {
+    readonly fresh?: boolean;
+    /** Refuse a driver-reported partial inventory when selecting by app identity. */
+    readonly requireComplete?: boolean;
+  }): Promise<readonly ComputerWindow[]>;
+  /** Identify an application-owned focus or main window without activation. */
+  readAppWindow?(pid: number, bundleId: string): Promise<string | undefined>;
   /** Optional real managed-display inventory, including empty Spaces. Never changes the desktop. */
   listSpaces?(): Promise<ComputerSpaceInventory>;
   getScreenSize(): Promise<ComputerScreenSize>;
@@ -493,6 +518,8 @@ export interface ComputerBackend {
      */
     readonly includeTree?: boolean;
     readonly windowId?: string;
+    /** A title-selected read must reconfirm this exact title in the native observation. */
+    readonly expectedWindowTitle?: string;
     /**
      * Internal target resolution may reuse a tree observed moments ago instead
      * of paying for another accessibility walk. The agent-facing state tools
@@ -501,7 +528,7 @@ export interface ComputerBackend {
      * fails closed rather than acting on a moved control.
      */
     readonly reuseRecentTree?: boolean;
-  }): Promise<ComputerState>;
+  }): Promise<ComputerBackendState>;
   /**
    * Zoomed perception. `getState` downscales the whole multi-monitor workspace
    * into one screenshot, which loses small text; this captures a single window
@@ -737,6 +764,14 @@ export interface ComputerBackend {
   readClipboard?(): Promise<string>;
   /** Writes the same shared system clipboard `readClipboard` reads. */
   writeClipboard?(text: string): Promise<void>;
+  /**
+   * Preserve all clipboard representations and write paste content with native
+   * change tracking to detect competing writes.
+   * The opaque restore closure never exposes the user's contents to the model.
+   * It must not overwrite a newer human clipboard write; false reports that the
+   * snapshot was not restored. Unsupported preservation refuses before writing.
+   */
+  prepareClipboardPaste?(payload: ComputerClipboardPayload): Promise<() => Promise<boolean>>;
   setValue(
     target: ComputerResolvedTarget,
     value: string,

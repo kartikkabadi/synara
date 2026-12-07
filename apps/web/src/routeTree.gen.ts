@@ -12,8 +12,10 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as ChatRouteImport } from './routes/_chat'
 import { Route as ChatIndexRouteImport } from './routes/_chat.index'
 import { Route as ChatSettingsRouteImport } from './routes/_chat.settings'
+import { Route as ChatRemoteRouteImport } from './routes/_chat.remote'
 import { Route as ChatPullRequestsRouteImport } from './routes/_chat.pull-requests'
 import { Route as ChatPluginsRouteImport } from './routes/_chat.plugins'
+import { Route as ChatLinkRouteImport } from './routes/_chat.link'
 import { Route as ChatInboxRouteImport } from './routes/_chat.inbox'
 import { Route as ChatAutomationsRouteImport } from './routes/_chat.automations'
 import { Route as ChatThreadIdRouteImport } from './routes/_chat.$threadId'
@@ -24,8 +26,10 @@ import { Route as ChatMindIndexRouteImport } from './routes/_chat.mind.index'
 import { Route as ChatKanbanIndexRouteImport } from './routes/_chat.kanban.index'
 import { Route as ChatHubsIndexRouteImport } from './routes/_chat.hubs.index'
 import { Route as ChatGroupsIndexRouteImport } from './routes/_chat.groups.index'
+import { Route as ChatCanvasIndexRouteImport } from './routes/_chat.canvas.index'
 import { Route as ChatAutomationsIndexRouteImport } from './routes/_chat.automations.index'
 import { Route as ChatKanbanProjectIdRouteImport } from './routes/_chat.kanban.$projectId'
+import { Route as ChatCanvasWorkIdRouteImport } from './routes/_chat.canvas.$workId'
 import { Route as ChatAutomationsAutomationIdRouteImport } from './routes/_chat.automations.$automationId'
 
 const ChatRoute = ChatRouteImport.update({
@@ -42,6 +46,11 @@ const ChatSettingsRoute = ChatSettingsRouteImport.update({
   path: '/settings',
   getParentRoute: () => ChatRoute,
 } as any)
+const ChatRemoteRoute = ChatRemoteRouteImport.update({
+  id: '/remote',
+  path: '/remote',
+  getParentRoute: () => ChatRoute,
+} as any)
 const ChatPullRequestsRoute = ChatPullRequestsRouteImport.update({
   id: '/pull-requests',
   path: '/pull-requests',
@@ -50,6 +59,11 @@ const ChatPullRequestsRoute = ChatPullRequestsRouteImport.update({
 const ChatPluginsRoute = ChatPluginsRouteImport.update({
   id: '/plugins',
   path: '/plugins',
+  getParentRoute: () => ChatRoute,
+} as any)
+const ChatLinkRoute = ChatLinkRouteImport.update({
+  id: '/link',
+  path: '/link',
   getParentRoute: () => ChatRoute,
 } as any)
 const ChatInboxRoute = ChatInboxRouteImport.update({
@@ -102,6 +116,11 @@ const ChatGroupsIndexRoute = ChatGroupsIndexRouteImport.update({
   path: '/groups/',
   getParentRoute: () => ChatRoute,
 } as any)
+const ChatCanvasIndexRoute = ChatCanvasIndexRouteImport.update({
+  id: '/canvas/',
+  path: '/canvas/',
+  getParentRoute: () => ChatRoute,
+} as any)
 const ChatAutomationsIndexRoute = ChatAutomationsIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -110,6 +129,11 @@ const ChatAutomationsIndexRoute = ChatAutomationsIndexRouteImport.update({
 const ChatKanbanProjectIdRoute = ChatKanbanProjectIdRouteImport.update({
   id: '/kanban/$projectId',
   path: '/kanban/$projectId',
+  getParentRoute: () => ChatRoute,
+} as any)
+const ChatCanvasWorkIdRoute = ChatCanvasWorkIdRouteImport.update({
+  id: '/canvas/$workId',
+  path: '/canvas/$workId',
   getParentRoute: () => ChatRoute,
 } as any)
 const ChatAutomationsAutomationIdRoute =
@@ -124,12 +148,16 @@ export interface FileRoutesByFullPath {
   '/$threadId': typeof ChatThreadIdRoute
   '/automations': typeof ChatAutomationsRouteWithChildren
   '/inbox': typeof ChatInboxRoute
+  '/link': typeof ChatLinkRoute
   '/plugins': typeof ChatPluginsRoute
   '/pull-requests': typeof ChatPullRequestsRouteWithChildren
+  '/remote': typeof ChatRemoteRoute
   '/settings': typeof ChatSettingsRoute
   '/automations/$automationId': typeof ChatAutomationsAutomationIdRoute
+  '/canvas/$workId': typeof ChatCanvasWorkIdRoute
   '/kanban/$projectId': typeof ChatKanbanProjectIdRoute
   '/automations/': typeof ChatAutomationsIndexRoute
+  '/canvas/': typeof ChatCanvasIndexRoute
   '/groups/': typeof ChatGroupsIndexRoute
   '/hubs/': typeof ChatHubsIndexRoute
   '/kanban/': typeof ChatKanbanIndexRoute
@@ -141,12 +169,16 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/$threadId': typeof ChatThreadIdRoute
   '/inbox': typeof ChatInboxRoute
+  '/link': typeof ChatLinkRoute
   '/plugins': typeof ChatPluginsRoute
+  '/remote': typeof ChatRemoteRoute
   '/settings': typeof ChatSettingsRoute
   '/': typeof ChatIndexRoute
   '/automations/$automationId': typeof ChatAutomationsAutomationIdRoute
+  '/canvas/$workId': typeof ChatCanvasWorkIdRoute
   '/kanban/$projectId': typeof ChatKanbanProjectIdRoute
   '/automations': typeof ChatAutomationsIndexRoute
+  '/canvas': typeof ChatCanvasIndexRoute
   '/groups': typeof ChatGroupsIndexRoute
   '/hubs': typeof ChatHubsIndexRoute
   '/kanban': typeof ChatKanbanIndexRoute
@@ -161,13 +193,17 @@ export interface FileRoutesById {
   '/_chat/$threadId': typeof ChatThreadIdRoute
   '/_chat/automations': typeof ChatAutomationsRouteWithChildren
   '/_chat/inbox': typeof ChatInboxRoute
+  '/_chat/link': typeof ChatLinkRoute
   '/_chat/plugins': typeof ChatPluginsRoute
   '/_chat/pull-requests': typeof ChatPullRequestsRouteWithChildren
+  '/_chat/remote': typeof ChatRemoteRoute
   '/_chat/settings': typeof ChatSettingsRoute
   '/_chat/': typeof ChatIndexRoute
   '/_chat/automations/$automationId': typeof ChatAutomationsAutomationIdRoute
+  '/_chat/canvas/$workId': typeof ChatCanvasWorkIdRoute
   '/_chat/kanban/$projectId': typeof ChatKanbanProjectIdRoute
   '/_chat/automations/': typeof ChatAutomationsIndexRoute
+  '/_chat/canvas/': typeof ChatCanvasIndexRoute
   '/_chat/groups/': typeof ChatGroupsIndexRoute
   '/_chat/hubs/': typeof ChatHubsIndexRoute
   '/_chat/kanban/': typeof ChatKanbanIndexRoute
@@ -183,12 +219,16 @@ export interface FileRouteTypes {
     | '/$threadId'
     | '/automations'
     | '/inbox'
+    | '/link'
     | '/plugins'
     | '/pull-requests'
+    | '/remote'
     | '/settings'
     | '/automations/$automationId'
+    | '/canvas/$workId'
     | '/kanban/$projectId'
     | '/automations/'
+    | '/canvas/'
     | '/groups/'
     | '/hubs/'
     | '/kanban/'
@@ -200,12 +240,16 @@ export interface FileRouteTypes {
   to:
     | '/$threadId'
     | '/inbox'
+    | '/link'
     | '/plugins'
+    | '/remote'
     | '/settings'
     | '/'
     | '/automations/$automationId'
+    | '/canvas/$workId'
     | '/kanban/$projectId'
     | '/automations'
+    | '/canvas'
     | '/groups'
     | '/hubs'
     | '/kanban'
@@ -219,13 +263,17 @@ export interface FileRouteTypes {
     | '/_chat/$threadId'
     | '/_chat/automations'
     | '/_chat/inbox'
+    | '/_chat/link'
     | '/_chat/plugins'
     | '/_chat/pull-requests'
+    | '/_chat/remote'
     | '/_chat/settings'
     | '/_chat/'
     | '/_chat/automations/$automationId'
+    | '/_chat/canvas/$workId'
     | '/_chat/kanban/$projectId'
     | '/_chat/automations/'
+    | '/_chat/canvas/'
     | '/_chat/groups/'
     | '/_chat/hubs/'
     | '/_chat/kanban/'
@@ -262,6 +310,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ChatSettingsRouteImport
       parentRoute: typeof ChatRoute
     }
+    '/_chat/remote': {
+      id: '/_chat/remote'
+      path: '/remote'
+      fullPath: '/remote'
+      preLoaderRoute: typeof ChatRemoteRouteImport
+      parentRoute: typeof ChatRoute
+    }
     '/_chat/pull-requests': {
       id: '/_chat/pull-requests'
       path: '/pull-requests'
@@ -274,6 +329,13 @@ declare module '@tanstack/react-router' {
       path: '/plugins'
       fullPath: '/plugins'
       preLoaderRoute: typeof ChatPluginsRouteImport
+      parentRoute: typeof ChatRoute
+    }
+    '/_chat/link': {
+      id: '/_chat/link'
+      path: '/link'
+      fullPath: '/link'
+      preLoaderRoute: typeof ChatLinkRouteImport
       parentRoute: typeof ChatRoute
     }
     '/_chat/inbox': {
@@ -346,6 +408,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ChatGroupsIndexRouteImport
       parentRoute: typeof ChatRoute
     }
+    '/_chat/canvas/': {
+      id: '/_chat/canvas/'
+      path: '/canvas'
+      fullPath: '/canvas/'
+      preLoaderRoute: typeof ChatCanvasIndexRouteImport
+      parentRoute: typeof ChatRoute
+    }
     '/_chat/automations/': {
       id: '/_chat/automations/'
       path: '/'
@@ -358,6 +427,13 @@ declare module '@tanstack/react-router' {
       path: '/kanban/$projectId'
       fullPath: '/kanban/$projectId'
       preLoaderRoute: typeof ChatKanbanProjectIdRouteImport
+      parentRoute: typeof ChatRoute
+    }
+    '/_chat/canvas/$workId': {
+      id: '/_chat/canvas/$workId'
+      path: '/canvas/$workId'
+      fullPath: '/canvas/$workId'
+      preLoaderRoute: typeof ChatCanvasWorkIdRouteImport
       parentRoute: typeof ChatRoute
     }
     '/_chat/automations/$automationId': {
@@ -399,11 +475,15 @@ interface ChatRouteChildren {
   ChatThreadIdRoute: typeof ChatThreadIdRoute
   ChatAutomationsRoute: typeof ChatAutomationsRouteWithChildren
   ChatInboxRoute: typeof ChatInboxRoute
+  ChatLinkRoute: typeof ChatLinkRoute
   ChatPluginsRoute: typeof ChatPluginsRoute
   ChatPullRequestsRoute: typeof ChatPullRequestsRouteWithChildren
+  ChatRemoteRoute: typeof ChatRemoteRoute
   ChatSettingsRoute: typeof ChatSettingsRoute
   ChatIndexRoute: typeof ChatIndexRoute
+  ChatCanvasWorkIdRoute: typeof ChatCanvasWorkIdRoute
   ChatKanbanProjectIdRoute: typeof ChatKanbanProjectIdRoute
+  ChatCanvasIndexRoute: typeof ChatCanvasIndexRoute
   ChatGroupsIndexRoute: typeof ChatGroupsIndexRoute
   ChatHubsIndexRoute: typeof ChatHubsIndexRoute
   ChatKanbanIndexRoute: typeof ChatKanbanIndexRoute
@@ -416,11 +496,15 @@ const ChatRouteChildren: ChatRouteChildren = {
   ChatThreadIdRoute: ChatThreadIdRoute,
   ChatAutomationsRoute: ChatAutomationsRouteWithChildren,
   ChatInboxRoute: ChatInboxRoute,
+  ChatLinkRoute: ChatLinkRoute,
   ChatPluginsRoute: ChatPluginsRoute,
   ChatPullRequestsRoute: ChatPullRequestsRouteWithChildren,
+  ChatRemoteRoute: ChatRemoteRoute,
   ChatSettingsRoute: ChatSettingsRoute,
   ChatIndexRoute: ChatIndexRoute,
+  ChatCanvasWorkIdRoute: ChatCanvasWorkIdRoute,
   ChatKanbanProjectIdRoute: ChatKanbanProjectIdRoute,
+  ChatCanvasIndexRoute: ChatCanvasIndexRoute,
   ChatGroupsIndexRoute: ChatGroupsIndexRoute,
   ChatHubsIndexRoute: ChatHubsIndexRoute,
   ChatKanbanIndexRoute: ChatKanbanIndexRoute,

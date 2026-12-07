@@ -114,6 +114,7 @@ export const CodexModelOptions = Schema.Struct({
   // Codex runtime discovery can expose early-access effort values outside the built-in enum.
   reasoningEffort: Schema.optional(TrimmedNonEmptyString),
   fastMode: Schema.optional(Schema.Boolean),
+  serviceTier: Schema.optional(Schema.Literal("ultrafast")),
 });
 export type CodexModelOptions = typeof CodexModelOptions.Type;
 
@@ -492,6 +493,7 @@ const DROID_CORE_HIGH_ONLY_CAPABILITIES: ModelCapabilities = {
 const CLAUDE_AUTO_COMPACT_WINDOWS: readonly ContextWindowOption[] = [
   { value: "auto", label: "Auto (Claude Code)", isDefault: true },
   { value: "200k", label: "200k" },
+  { value: "400k", label: "400k" },
   { value: "1m", label: "1M" },
 ];
 

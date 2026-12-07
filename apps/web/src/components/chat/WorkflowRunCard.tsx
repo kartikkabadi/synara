@@ -1,6 +1,6 @@
 // FILE: WorkflowRunCard.tsx
-// Purpose: Workflow run panel stacked above the composer (Claude dynamic
-// workflows): workflow name/description header with running counts and
+// Purpose: Workflow run capsule above the composer (Claude dynamic workflows) and
+// the panel it opens in a popover: workflow name/description header with running counts and
 // pause/stop actions, a clickable phase rail (auto-follows the current phase
 // until the user picks one) whose right pane shows only the selected phase's
 // agents, and one expandable row per agent (status dot, label, model, effort,
@@ -8,11 +8,11 @@
 // tool activity. Settled runs keep the card with the persisted script
 // path/runId and a resume action.
 // Layer: Chat composer UI
-// Exports: WorkflowRunCard
+// Exports: WorkflowRunCard, WorkflowRunCapsule
 
 import type { ThreadId } from "@synara/contracts";
 import { getModelCapabilities } from "@synara/shared/model";
-import { pluralize } from "@synara/shared/text";
+import { pluralize } from "~/i18n/pluralize";
 import { useState } from "react";
 
 import { formatContextWindowTokens } from "~/lib/contextWindow";
@@ -23,8 +23,6 @@ import {
 import {
   CheckIcon,
   CopyIcon,
-  PanelCollapseIcon,
-  PanelExpandIcon,
   PauseIcon,
   PlayIcon,
   StopIcon,
@@ -50,24 +48,22 @@ import {
   ComposerStackedPanelRowLabel,
   ComposerStackedPanelRowMain,
 } from "./ComposerStackedPanelContent";
-import { ComposerStackedPanel } from "./ComposerStackedPanel";
+import { ComposerCapsulePopover } from "./ComposerCapsule";
 import {
   COMPOSER_STACKED_PANEL_BODY_PADDING_CLASS_NAME,
   COMPOSER_STACKED_PANEL_ICON_BUTTON_CLASS_NAME,
   COMPOSER_STACKED_PANEL_ICON_CLASS_NAME,
   COMPOSER_STACKED_PANEL_SCROLL_REGION_CLASS_NAME,
 } from "./composerStackedPanelStyles";
+import { t, useTranslation } from "~/i18n";
 
 interface WorkflowRunCardProps {
   workflowRun: WorkflowRunState;
-  compact: boolean;
-  onCompactChange: (compact: boolean) => void;
   onOpenThread: (threadId: ThreadId) => void;
   onStop: () => void;
   onPause: () => void;
   onResume: () => void;
   onDismiss: () => void;
-  attachedToPrevious?: boolean;
 }
 
 function settledWorkflowPresentation(workflowRun: WorkflowRunState): {
@@ -75,17 +71,20 @@ function settledWorkflowPresentation(workflowRun: WorkflowRunState): {
   toneClassName: string;
 } {
   if (workflowRun.pausedByUser) {
-    return { label: "Paused", toneClassName: "text-amber-300/80" };
+    return { label: t("automation:detail_paused"), toneClassName: "text-amber-300/80" };
   }
   switch (workflowRun.status) {
     case "paused":
-      return { label: "Paused", toneClassName: "text-amber-300/80" };
+      return { label: t("automation:detail_paused"), toneClassName: "text-amber-300/80" };
     case "failed":
-      return { label: "Failed", toneClassName: "text-rose-300/85" };
+      return { label: t("chat:runStatus_failed"), toneClassName: "text-rose-300/85" };
     case "stopped":
-      return { label: "Stopped", toneClassName: "text-amber-300/80" };
+      return { label: t("chat:stopped"), toneClassName: "text-amber-300/80" };
     default:
-      return { label: "Completed", toneClassName: "text-emerald-300/75" };
+      return {
+        label: t("workspace:triageOutcome_completed"),
+        toneClassName: "text-emerald-300/75",
+      };
   }
 }
 
@@ -129,6 +128,8 @@ function WorkflowAgentDetail({
   nowMs: number;
   onOpenThread: (threadId: ThreadId) => void;
 }) {
+  const { t } = useTranslation();
+
   const [promptOpen, setPromptOpen] = useState(false);
   const contextWindowTokens = agentContextWindowTokens(agent);
   const identityLine = [
@@ -147,10 +148,10 @@ function WorkflowAgentDetail({
   return (
     <div
       data-testid="workflow-agent-detail"
-      className="mb-1 ml-[14px] space-y-1.5 rounded-md border border-border/40 bg-muted/20 px-2 py-1.5"
+      className="mb-1 ml-[14px] space-y-1.5 rounded-md border border-[color:var(--color-border)] bg-foreground/2 px-2 py-1.5"
     >
       <div className="flex min-w-0 items-center gap-2">
-        <span className="min-w-0 flex-1 truncate text-ui-sm text-muted-foreground/70">
+        <span className="min-w-0 flex-1 truncate text-ui-sm text-muted-foreground">
           {identityLine}
         </span>
         {threadId ? (
@@ -158,15 +159,15 @@ function WorkflowAgentDetail({
             type="button"
             variant="ghost"
             size="xs"
-            className="h-5 shrink-0 px-1.5 text-ui-xs text-muted-foreground/70"
+            className="h-5 shrink-0 px-1.5 text-ui-xs text-muted-foreground"
             onClick={() => onOpenThread(threadId)}
           >
-            Open thread
+            {t("workspace:timeline_openThread")}
           </Button>
         ) : null}
       </div>
       {statsLine ? (
-        <div className="text-ui-sm tabular-nums text-muted-foreground/55">{statsLine}</div>
+        <div className="text-ui-sm tabular-nums text-muted-foreground">{statsLine}</div>
       ) : null}
       {agent.promptPreview ? (
         <div>
@@ -177,26 +178,26 @@ function WorkflowAgentDetail({
             onClick={() => setPromptOpen((open) => !open)}
           >
             <DisclosureChevron open={promptOpen} className="shrink-0" />
-            <span className="text-ui-xs font-medium uppercase tracking-wide text-muted-foreground/45">
-              Prompt
+            <span className="text-ui-xs font-medium text-muted-foreground">
+              {t("chat:agentActivity_promptSection")}
             </span>
           </button>
           {promptOpen ? null : (
-            <div className="line-clamp-2 whitespace-pre-wrap font-mono text-ui-sm leading-4 text-muted-foreground/65">
+            <div className="line-clamp-2 whitespace-pre-wrap font-mono text-ui-sm leading-4 text-muted-foreground">
               {agent.promptPreview}
             </div>
           )}
           <DisclosureRegion open={promptOpen}>
-            <div className="whitespace-pre-wrap font-mono text-ui-sm leading-4 text-muted-foreground/65">
+            <div className="whitespace-pre-wrap font-mono text-ui-sm leading-4 text-muted-foreground">
               {agent.promptPreview}
             </div>
           </DisclosureRegion>
         </div>
       ) : null}
       {agent.recentToolNames.length > 0 ? (
-        <div className="min-w-0 truncate text-ui-sm text-muted-foreground/55">
-          <span className="text-ui-xs font-medium uppercase tracking-wide text-muted-foreground/45">
-            Recent
+        <div className="min-w-0 truncate text-ui-sm text-muted-foreground">
+          <span className="text-ui-xs font-medium text-muted-foreground">
+            {t("chat:searchPalette_sectionRecent")}
           </span>{" "}
           <span className="font-mono">{agent.recentToolNames.join(" · ")}</span>
         </div>
@@ -231,26 +232,26 @@ function WorkflowAgentRowView({
         onClick={onToggle}
       >
         <StatusDot className={subagentStatusDotClassName(agent.statusKind)} />
-        <span className="min-w-0 flex-1 truncate text-ui font-medium text-foreground/85">
+        <span className="min-w-0 flex-1 truncate text-ui font-medium text-foreground">
           {agent.description}
           {agent.subagentType ? (
-            <span className="ml-1 text-ui-sm font-normal text-muted-foreground/55">
+            <span className="ml-1 text-ui-sm font-normal text-muted-foreground">
               ({agent.subagentType})
             </span>
           ) : null}
           {agent.modelLabel ? (
-            <span className="ml-1.5 text-ui-sm font-normal text-muted-foreground/45">
+            <span className="ml-1.5 text-ui-sm font-normal text-muted-foreground">
               {agent.modelLabel}
             </span>
           ) : null}
           {agent.effortLabel ? (
-            <span className="ml-1 text-ui-sm font-normal text-muted-foreground/35">
+            <span className="ml-1 text-ui-sm font-normal text-muted-foreground">
               {agent.effortLabel}
             </span>
           ) : null}
         </span>
         {meta ? (
-          <span className="shrink-0 text-ui-sm tabular-nums text-muted-foreground/60">{meta}</span>
+          <span className="shrink-0 text-ui-sm tabular-nums text-muted-foreground">{meta}</span>
         ) : null}
         <span
           className={cn("shrink-0 text-ui-sm", subagentStatusTextToneClassName(agent.statusKind))}
@@ -260,7 +261,7 @@ function WorkflowAgentRowView({
         <DisclosureChevron
           open={expanded}
           className={cn(
-            "shrink-0 text-muted-foreground/40 transition-opacity",
+            "shrink-0 text-muted-foreground transition-opacity",
             !expanded && "opacity-0 group-focus-visible:opacity-100 group-hover:opacity-100",
           )}
         />
@@ -274,18 +275,16 @@ function WorkflowAgentRowView({
 
 export function WorkflowRunCard({
   workflowRun,
-  compact,
-  onCompactChange,
   onOpenThread,
   onStop,
   onPause,
   onResume,
   onDismiss,
-  attachedToPrevious: attachedToPreviousProp,
 }: WorkflowRunCardProps) {
+  const { t } = useTranslation();
+
   // Keep elapsed-time ticks local to the card instead of rerendering ChatView.
   const nowMs = useNowMs(!workflowRun.settled);
-  const attachedToPrevious = attachedToPreviousProp ?? false;
   const { copyToClipboard, isCopied } = useCopyToClipboard();
   // Default view lists every phase's agents (grouped); a pill click narrows to
   // one phase, clicking it again returns to the full list.
@@ -311,11 +310,15 @@ export function WorkflowRunCard({
   const countLabel =
     totalCount > 0
       ? workflowRun.runningCount > 0
-        ? `${workflowRun.runningCount} of ${totalCount} ${pluralize(totalCount, "agent")} running`
-        : `${totalCount} ${pluralize(totalCount, "agent")}`
+        ? t("chat:ofRunning", {
+            value0: workflowRun.runningCount,
+            value1: totalCount,
+            value2: pluralize(totalCount, "agent"),
+          })
+        : t("chat:symbol7", { value0: totalCount, value1: pluralize(totalCount, "agent") })
       : workflowRun.settled
         ? null
-        : "Starting agents";
+        : t("chat:startingAgents");
   const settledPresentation = workflowRun.settled ? settledWorkflowPresentation(workflowRun) : null;
   const canResume =
     workflowRun.settled && workflowRun.runId !== null && workflowRun.scriptPath !== null;
@@ -347,20 +350,12 @@ export function WorkflowRunCard({
   };
 
   return (
-    <ComposerStackedPanel
-      passthroughSideMargins
-      attachedToPrevious={attachedToPrevious}
-      data-testid="workflow-run-card"
-    >
+    <div data-testid="workflow-run-card">
       <ComposerStackedPanelHeaderRow>
         <ComposerStackedPanelRowMain title={workflowRun.description ?? undefined}>
-          {compact && workflowRun.runningCount > 0 ? (
-            <LiveStatusSpinner className={COMPOSER_STACKED_PANEL_ICON_CLASS_NAME} />
-          ) : (
-            <WorkflowIcon className={COMPOSER_STACKED_PANEL_ICON_CLASS_NAME} />
-          )}
+          <WorkflowIcon className={COMPOSER_STACKED_PANEL_ICON_CLASS_NAME} />
           <ComposerStackedPanelRowLabel tone="meta">
-            <span className="font-medium text-foreground/80">{workflowRun.name}</span>
+            <span className="font-medium text-foreground">{workflowRun.name}</span>
             {settledPresentation ? (
               <span className={cn("ml-1.5", settledPresentation.toneClassName)}>
                 {settledPresentation.label}
@@ -380,8 +375,8 @@ export function WorkflowRunCard({
                   size="icon-xs"
                   className={COMPOSER_STACKED_PANEL_ICON_BUTTON_CLASS_NAME}
                   onClick={onResume}
-                  aria-label="Resume workflow"
-                  title="Resume workflow"
+                  aria-label={t("chat:resumeWorkflow")}
+                  title={t("chat:resumeWorkflow")}
                 >
                   <PlayIcon className="size-3" />
                 </Button>
@@ -392,8 +387,8 @@ export function WorkflowRunCard({
                 size="icon-xs"
                 className={COMPOSER_STACKED_PANEL_ICON_BUTTON_CLASS_NAME}
                 onClick={onDismiss}
-                aria-label="Dismiss workflow panel"
-                title="Dismiss workflow panel"
+                aria-label={t("chat:dismissWorkflowPanel")}
+                title={t("chat:dismissWorkflowPanel")}
               >
                 <XIcon className="size-3" />
               </Button>
@@ -406,8 +401,8 @@ export function WorkflowRunCard({
                 size="icon-xs"
                 className={COMPOSER_STACKED_PANEL_ICON_BUTTON_CLASS_NAME}
                 onClick={onPause}
-                aria-label="Pause workflow"
-                title="Pause workflow (resume replays completed agents from cache)"
+                aria-label={t("chat:pauseWorkflow")}
+                title={t("chat:pauseWorkflowResumeReplaysCompletedAgentsFromCache")}
               >
                 <PauseIcon className="size-3" />
               </Button>
@@ -417,32 +412,17 @@ export function WorkflowRunCard({
                 size="icon-xs"
                 className={COMPOSER_STACKED_PANEL_ICON_BUTTON_CLASS_NAME}
                 onClick={onStop}
-                aria-label="Stop workflow"
-                title="Stop workflow"
+                aria-label={t("chat:stopWorkflow")}
+                title={t("chat:stopWorkflow")}
               >
                 <StopIcon className="size-3" />
               </Button>
             </>
           )}
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            className={COMPOSER_STACKED_PANEL_ICON_BUTTON_CLASS_NAME}
-            onClick={() => onCompactChange(!compact)}
-            aria-label={compact ? "Expand workflow panel" : "Collapse workflow panel"}
-            title={compact ? "Expand workflow panel" : "Collapse workflow panel"}
-          >
-            {compact ? (
-              <PanelExpandIcon className="size-3" strokeWidth={2} />
-            ) : (
-              <PanelCollapseIcon className="size-3" strokeWidth={2} />
-            )}
-          </Button>
         </div>
       </ComposerStackedPanelHeaderRow>
 
-      <DisclosureRegion open={!compact && (workflowRun.agents.length > 0 || savedLine.length > 0)}>
+      <DisclosureRegion open={workflowRun.agents.length > 0 || savedLine.length > 0}>
         <div className={COMPOSER_STACKED_PANEL_BODY_PADDING_CLASS_NAME}>
           {showPhasePills ? (
             <div
@@ -457,8 +437,8 @@ export function WorkflowRunCard({
                   className={cn(
                     "flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-ui-sm transition-colors",
                     phase.title === selectedPhaseTitle
-                      ? "bg-[var(--color-background-button-secondary)] text-foreground/85"
-                      : "text-muted-foreground/60 hover:bg-[var(--color-background-button-secondary-hover)] hover:text-foreground/70",
+                      ? "bg-[var(--color-background-button-secondary)] text-foreground"
+                      : "text-muted-foreground hover:bg-[var(--color-background-button-secondary-hover)] hover:text-foreground",
                   )}
                   title={phase.detail ?? undefined}
                   aria-pressed={phase.title === selectedPhaseTitle}
@@ -484,7 +464,7 @@ export function WorkflowRunCard({
               visibleGroups.length > 0 ? (
                 visibleGroups.map(({ phase, agents }) => (
                   <div key={phase.title}>
-                    <div className="pt-1 text-ui-xs font-medium text-muted-foreground/50">
+                    <div className="pt-1 text-ui-xs font-medium text-muted-foreground">
                       {phase.title}
                     </div>
                     {agents.map((agent) => (
@@ -500,7 +480,7 @@ export function WorkflowRunCard({
                   </div>
                 ))
               ) : (
-                <div className="py-1 text-ui-sm text-muted-foreground/45">No agents yet</div>
+                <div className="py-1 text-ui-sm text-muted-foreground">{t("chat:noAgentsYet")}</div>
               )
             ) : workflowRun.agents.length > 0 ? (
               workflowRun.agents.map((agent) => (
@@ -514,7 +494,7 @@ export function WorkflowRunCard({
                 />
               ))
             ) : (
-              <div className="py-1 text-ui-sm text-muted-foreground/45">No agents yet</div>
+              <div className="py-1 text-ui-sm text-muted-foreground">{t("chat:noAgentsYet")}</div>
             )}
           </div>
           {savedLine.length > 0 ? (
@@ -522,9 +502,11 @@ export function WorkflowRunCard({
               data-testid="workflow-saved-line"
               className="mt-0.5 flex min-w-0 items-center gap-1.5"
             >
-              <span className="shrink-0 text-ui-sm text-muted-foreground/50">Saved</span>
+              <span className="shrink-0 text-ui-sm text-muted-foreground">
+                {t("workspace:saved")}
+              </span>
               <span
-                className="min-w-0 flex-1 truncate text-ui-sm text-muted-foreground/45"
+                className="min-w-0 flex-1 truncate text-ui-sm text-muted-foreground"
                 title={savedLine}
               >
                 {workflowRun.runId ?? workflowRun.scriptPath}
@@ -535,7 +517,7 @@ export function WorkflowRunCard({
                 size="icon-xs"
                 className={COMPOSER_STACKED_PANEL_ICON_BUTTON_CLASS_NAME}
                 onClick={() => copyToClipboard(savedLine, undefined)}
-                aria-label="Copy script path and run id"
+                aria-label={t("chat:copyScriptPathAndRunId")}
                 title={savedLine}
               >
                 {isCopied ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
@@ -544,6 +526,44 @@ export function WorkflowRunCard({
           ) : null}
         </div>
       </DisclosureRegion>
-    </ComposerStackedPanel>
+    </div>
+  );
+}
+
+/** Capsule label: name plus running count (or settled state); opens the full card. */
+export function WorkflowRunCapsule(props: WorkflowRunCardProps) {
+  const { t } = useTranslation();
+
+  const { workflowRun } = props;
+  const settledPresentation = workflowRun.settled ? settledWorkflowPresentation(workflowRun) : null;
+  const totalCount = workflowRun.agents.length;
+  return (
+    <ComposerCapsulePopover
+      icon={
+        workflowRun.runningCount > 0 ? (
+          <LiveStatusSpinner className={COMPOSER_STACKED_PANEL_ICON_CLASS_NAME} />
+        ) : (
+          <WorkflowIcon className={COMPOSER_STACKED_PANEL_ICON_CLASS_NAME} />
+        )
+      }
+      label={
+        <>
+          {workflowRun.name}
+          {settledPresentation ? (
+            <span className={cn("ml-1.5", settledPresentation.toneClassName)}>
+              {settledPresentation.label}
+            </span>
+          ) : totalCount > 0 ? (
+            <span className="ml-1.5 tabular-nums text-muted-foreground">
+              {workflowRun.runningCount}/{totalCount} {t("chat:running")}
+            </span>
+          ) : null}
+        </>
+      }
+      title={workflowRun.description ?? undefined}
+      testId="workflow-run-capsule"
+    >
+      <WorkflowRunCard {...props} />
+    </ComposerCapsulePopover>
   );
 }

@@ -57,17 +57,27 @@ export interface LateComposerSendHandlers {
   readonly advanceActivePendingUserInput: (
     answerOverrides?: Record<string, PendingUserInputDraftAnswer>,
   ) => boolean;
-  readonly handleStandaloneSlashCommand: (trimmedPrompt: string) => Promise<boolean>;
+  readonly handleStandaloneSlashCommand: (
+    trimmedPrompt: string,
+    options: { readonly promptOnly: boolean },
+  ) => Promise<StandaloneSlashCommandResult>;
 }
+
+/**
+ * `true`: the command consumed the prompt. `false`: send the prompt as typed.
+ * `{ prompt }`: send this text instead (`/design <brief>` sends a design request).
+ * A send with attachments or context (`promptOnly: false`) only ever gets `false` or `{ prompt }`.
+ */
+export type StandaloneSlashCommandResult = boolean | { readonly prompt: string };
 
 export interface ChatTurnSubmissionInput {
   threadId: ThreadId;
   hasLiveTurn: boolean;
   /**
-   * Refuses a live send up front (before the message is shown) when the
+   * Refuses a send up front (before the message is shown) when the
    * composer picked another provider but the thread cannot hand off yet.
    */
-  canSendWithProviderHandoff?: (() => boolean) | undefined;
+  canSendWithProviderHandoff?: ((modelSelection?: ModelSelection) => boolean) | undefined;
   /**
    * Runs right before the turn is dispatched, once the message is already on
    * screen. When the composer picked another provider it hands the thread off
@@ -100,7 +110,6 @@ export interface ChatTurnSubmissionInput {
   currentActiveGitBranch: string | null;
   isContainerLandingProject: boolean;
   syncServerShellSnapshot: ReturnType<typeof useStore.getState>["syncServerShellSnapshot"];
-  activeRootBranch: string | null;
   gitBranchSourceCwd: string | null;
   setStoreThreadError: (threadId: ThreadId, error: string | null) => void;
   queryClient: QueryClient;

@@ -13,6 +13,20 @@ import { defineConfig } from "tsdown";
 const sourcemapEnv = process.env.SYNARA_DESKTOP_SOURCEMAP?.trim().toLowerCase();
 const buildSourcemap = sourcemapEnv === "1" || sourcemapEnv === "true";
 const windowsUpdaterPublisher = process.env.AZURE_TRUSTED_SIGNING_SUBJECT_DN?.trim() ?? "";
+const configuredStableAccountUrl = process.env.SYNARA_STABLE_ACCOUNT_URL?.trim();
+const stableAccountUrl = configuredStableAccountUrl ? URL.parse(configuredStableAccountUrl) : null;
+if (
+  configuredStableAccountUrl &&
+  (!stableAccountUrl ||
+    stableAccountUrl.protocol !== "https:" ||
+    stableAccountUrl.username ||
+    stableAccountUrl.password ||
+    stableAccountUrl.pathname !== "/" ||
+    stableAccountUrl.search ||
+    stableAccountUrl.hash)
+) {
+  throw new Error("SYNARA_STABLE_ACCOUNT_URL must be an HTTPS account API origin.");
+}
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const migrationRuntimeSource = fs.readFileSync(
   path.join(repoRoot, "apps/server/src/persistence/Migrations.ts"),
@@ -22,9 +36,14 @@ const migrationRuntimeSourceDigest = createHash("sha256")
   .update(migrationRuntimeSource, "utf8")
   .digest("hex");
 
+// Only package.json `dependencies` stay external and ship in app.asar (betterwright,
+// electron-updater, undici, ws: none imports Effect or i18next). Everything else,
+// including Effect and i18next, is bundled, which also removes ~150 module loads
+// from Electron main startup.
 const shared = {
   format: "cjs" as const,
   outDir: "dist-electron",
+  minify: true,
   sourcemap: buildSourcemap,
   outExtensions: () => ({ js: ".js" }),
 };
@@ -38,10 +57,15 @@ export default defineConfig([
     // asking Rolldown to resolve a package that intentionally does not exist.
     external: ["original-fs"],
     define: {
+      // Effect's ConfigProvider reads import.meta; CommonJS has none, which
+      // Rolldown would otherwise warn about while emitting the same `{}`.
+      "import.meta": "{}",
       __SYNARA_WINDOWS_UPDATER_PUBLISHER__: JSON.stringify(windowsUpdaterPublisher),
+      __SYNARA_STABLE_ACCOUNT_URL__: JSON.stringify(stableAccountUrl?.origin ?? ""),
       __SYNARA_MIGRATION_RUNTIME_SOURCE_DIGEST__: JSON.stringify(migrationRuntimeSourceDigest),
     },
     noExternal: (id) => id.startsWith("@synara/"),
+    inlineOnly: false,
   },
   {
     ...shared,
@@ -58,5 +82,6 @@ export default defineConfig([
     // must bundle the shared protocol (no node_modules on the target).
     entry: ["src/cuaDriverHostStandalone.ts"],
     noExternal: (id) => id.startsWith("@synara/"),
+    inlineOnly: false,
   },
 ]);

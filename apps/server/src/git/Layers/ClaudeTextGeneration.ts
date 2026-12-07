@@ -21,12 +21,14 @@ import {
   buildAutomationIntentPrompt,
   buildBranchNamePrompt,
   buildCommitMessagePrompt,
+  buildComposerPredictionPrompt,
   buildDiffSummaryPrompt,
   buildPrContentPrompt,
   buildProjectDigestPrompt,
   buildThreadRecapPrompt,
   buildThreadTitlePrompt,
   sanitizeCommitSubject,
+  sanitizeComposerPrediction,
   sanitizeDiffSummary,
   sanitizePrTitle,
   sanitizeThreadRecap,
@@ -429,6 +431,7 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
     const { prompt, outputSchemaJson } = buildThreadTitlePrompt({
       message: input.message,
       ...(input.attachments ? { attachments: input.attachments } : {}),
+      ...(input.maxWords !== undefined ? { maxWords: input.maxWords } : {}),
     });
     const generated = yield* runClaudeJson({
       operation: "generateThreadTitle",
@@ -438,7 +441,7 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
       modelSelection,
       ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
     });
-    return { title: sanitizeGeneratedThreadTitle(generated.title) };
+    return { title: sanitizeGeneratedThreadTitle(generated.title, input.maxWords) };
   });
 
   const generateThreadRecap: TextGenerationShape["generateThreadRecap"] = Effect.fn(
@@ -464,6 +467,27 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
     return {
       recap: sanitizeThreadRecap(generated.recap, input.previousRecap),
     } satisfies ThreadRecapGenerationResult;
+  });
+
+  const generateComposerPrediction: TextGenerationShape["generateComposerPrediction"] = Effect.fn(
+    "ClaudeTextGeneration.generateComposerPrediction",
+  )(function* (input) {
+    const modelSelection = yield* requireClaudeModelSelection(
+      "generateComposerPrediction",
+      input.modelSelection,
+    );
+    const { prompt, outputSchemaJson } = buildComposerPredictionPrompt({
+      conversation: input.conversation,
+    });
+    const generated = yield* runClaudeJson({
+      operation: "generateComposerPrediction",
+      cwd: input.cwd,
+      prompt,
+      outputSchemaJson,
+      modelSelection,
+      ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
+    });
+    return { suggestion: sanitizeComposerPrediction(generated.suggestion) };
   });
 
   const generateProjectDigest: TextGenerationShape["generateProjectDigest"] = Effect.fn(
@@ -535,6 +559,7 @@ const makeClaudeTextGeneration = Effect.gen(function* () {
     generateBranchName,
     generateThreadTitle,
     generateThreadRecap,
+    generateComposerPrediction,
     generateProjectDigest,
     generateAutomationIntent,
     evaluateAutomationCompletion,

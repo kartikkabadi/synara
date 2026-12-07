@@ -17,8 +17,10 @@ import { createPortal } from "react-dom";
 
 import { TasksCoachmark } from "./OneTimeCoachmark";
 import type { RailItemId } from "~/appRail.logic";
+import { useEditorRailStore, type EditorRailItem } from "~/editorRailStore";
 import { createCentralIconComponent } from "~/lib/central-icons";
 import {
+  CanvasIcon,
   ClockIcon,
   CodeReviewIcon,
   FoldersIcon,
@@ -37,6 +39,7 @@ import {
 import { ProjectSidebarIcon } from "./ProjectSidebarIcon";
 import type { SidebarActionBadge } from "./Sidebar.logic";
 import { SidebarIconButton } from "./SidebarIconButton";
+import { useTranslation } from "~/i18n";
 
 type RailGlyph = ComponentType<{ className?: string }>;
 /** A rail button's glyph pair: outline at rest, filled while active (like Codex). */
@@ -87,6 +90,7 @@ const sameGlyphs = (glyph: RailGlyph): AppRailGlyphs => ({ idle: glyph, active: 
 /** Hugeicons rail items: the same stroke glyph at rest and active. */
 type HugeiconRailItemId =
   | "home"
+  | "canvas"
   | "inbox"
   | "pullRequests"
   | "automations"
@@ -95,6 +99,7 @@ type HugeiconRailItemId =
   | "studio";
 const RAIL_HUGEICON_GLYPHS: Record<HugeiconRailItemId, AppRailGlyphs> = {
   home: sameGlyphs(HomeIcon),
+  canvas: sameGlyphs(CanvasIcon),
   inbox: sameGlyphs(InboxIcon),
   pullRequests: sameGlyphs(CodeReviewIcon),
   automations: sameGlyphs(ClockIcon),
@@ -155,15 +160,40 @@ export const APP_RAIL_GLYPH_CLASS_NAME = "size-5";
  *  Idle glyphs rest on the section-label grey; hover and the active item are full ink. */
 export function appRailButtonClassName(active: boolean): string {
   return cn(
-    "size-9 rounded-lg",
+    "size-9 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-[color:var(--color-border-focus)]",
     active
       ? SIDEBAR_ROW_ACTIVE_CLASS_NAME
       : cn(SIDEBAR_SECTION_LABEL_TONE_CLASS_NAME, SIDEBAR_ROW_HOVER_CLASS_NAME),
   );
 }
 
+export const APP_RAIL_LABEL_KEYS = {
+  home: "common:home",
+  spaces: "common:spaces",
+  inbox: "workspace:inbox",
+  canvas: "workspace:canvasTitle",
+  kanban: "workspace:view_kanban",
+  tasks: "chat:tasks",
+  pullRequests: "workspace:codeReview",
+  automations: "automation:detail_breadcrumb",
+  mind: "common:mind",
+  studio: "common:hubs",
+  settings: "workspace:toast_settings",
+  "editor:file": "workspace:toolCallDetails_filesSection",
+  "editor:diff": "workspace:toolCallDetails_diffSection",
+  "editor:search": "workspace:primaryActions_search",
+} as const satisfies Record<RailItemId | `editor:${EditorRailItem["id"]}`, string>;
+
 function AppRailButton({ item }: { item: AppRailItem }) {
-  const label = item.badge ? `${item.label} · ${item.badge.accessibleLabel}` : item.label;
+  const { t } = useTranslation();
+
+  const labelKey = Object.hasOwn(APP_RAIL_LABEL_KEYS, item.id)
+    ? APP_RAIL_LABEL_KEYS[item.id as keyof typeof APP_RAIL_LABEL_KEYS]
+    : undefined;
+  const itemLabel = labelKey ? t(labelKey) : item.label;
+  const label = item.badge
+    ? t("common:symbol9", { value0: itemLabel, value1: item.badge.accessibleLabel })
+    : itemLabel;
   const glyphs = item.glyphs;
   const button = (
     <SidebarIconButton
@@ -181,7 +211,8 @@ function AppRailButton({ item }: { item: AppRailItem }) {
     />
   );
   return (
-    <div className="relative shrink-0">
+    // The app tour finds rail destinations by their item id.
+    <div className="relative shrink-0" data-app-tour={item.id}>
       {item.id === "tasks" ? <TasksCoachmark tooltip={label}>{button}</TasksCoachmark> : button}
       {/* Same corner dot as the Activity bell's unread marker; the count is in the tooltip. */}
       {item.badge ? (
@@ -194,6 +225,18 @@ function AppRailButton({ item }: { item: AppRailItem }) {
   );
 }
 
+/** The editor view's Files / Diff / Search as rail items (see editorRailStore). */
+function editorRailItem(item: EditorRailItem): AppRailItem {
+  return {
+    id: `editor:${item.id}`,
+    glyphs: sameGlyphs(item.glyph),
+    label: item.label,
+    badge: null,
+    active: item.active,
+    onSelect: item.onSelect,
+  };
+}
+
 export function AppRail({
   items,
   shortcuts,
@@ -202,16 +245,37 @@ export function AppRail({
   bottomSlot,
   onContextMenu,
 }: AppRailProps) {
+  const { t } = useTranslation();
+
+  // While an editor view is open its panes take the rail's active slot: the
+  // fixed items stay reachable but none reads as the current section.
+  const editorItems = useEditorRailStore((store) => store.items);
+  const fixedItems = editorItems ? items.map((item) => ({ ...item, active: false })) : items;
   return (
     <nav
-      aria-label="Primary"
+      aria-label={t("common:primary")}
       onContextMenu={onContextMenu}
       className="flex w-(--app-rail-width) shrink-0 flex-col items-center gap-1.5 pt-2.5 pb-2.5 font-system-ui"
     >
       <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto [scrollbar-width:none]">
-        {items.map((item) => (
+        {fixedItems.map((item) => (
           <AppRailButton key={item.id} item={item} />
         ))}
+        {editorItems && editorItems.length > 0 ? (
+          <div
+            role="group"
+            aria-label={t("workspace:editorPanes")}
+            className="flex w-full flex-col items-center gap-1.5"
+          >
+            <div
+              aria-hidden
+              className="my-0.5 h-px w-5 shrink-0 bg-[var(--app-rail-inset-border)]"
+            />
+            {editorItems.map((item) => (
+              <AppRailButton key={item.id} item={editorRailItem(item)} />
+            ))}
+          </div>
+        ) : null}
         {shortcuts.length > 0 ? (
           <>
             <div

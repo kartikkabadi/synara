@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, webUtils } from "electron";
+import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 import type {
   BrowserAnnotationEvent,
   BrowserUseOpenPanelRequest,
@@ -6,6 +6,8 @@ import type {
   DesktopBridge,
   DesktopComputerPreviewFrame,
   DesktopDiagnosticActivity,
+  DesktopWindowTranslucency,
+  ProductAnalyticsInput,
 } from "@synara/contracts";
 import { normalizeDesktopWsUrl, resolveDesktopWsUrlFromEnv } from "./desktopWsBridge";
 import { DESKTOP_IPC_CHANNELS } from "./ipcChannels";
@@ -15,19 +17,83 @@ import {
 } from "./runningChatsQuitGuard";
 
 const IPC = DESKTOP_IPC_CHANNELS;
+// Live computerPreview.onFrame listeners in this renderer.
+let computerPreviewListenerCount = 0;
+
+interface PreloadBootConfig {
+  readonly windowTranslucency: DesktopWindowTranslucency | null;
+  readonly betaDiagnosticsEnabled: boolean;
+  readonly hasStorageMigrationSnapshot: boolean;
+}
+
+function readPreloadBootConfig(): PreloadBootConfig | null {
+  try {
+    const prefix = "--synara-boot-config=";
+    const rawArg = process.argv.find((arg) => arg.startsWith(prefix));
+    if (!rawArg) return null;
+    const base64 = rawArg.slice(prefix.length).replaceAll("-", "+").replaceAll("_", "/");
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
+    const parsed = JSON.parse(atob(padded)) as Record<string, unknown>;
+    const translucency =
+      parsed.windowTranslucency === "native" || parsed.windowTranslucency === "compositor"
+        ? parsed.windowTranslucency
+        : null;
+    return {
+      windowTranslucency: translucency,
+      betaDiagnosticsEnabled: parsed.betaDiagnosticsEnabled === true,
+      hasStorageMigrationSnapshot: parsed.hasStorageMigrationSnapshot === true,
+    };
+  } catch {
+    return null;
+  }
+}
+
+const preloadBootConfig = readPreloadBootConfig();
+// The backend URL carries its auth token, so it is never a process argument.
+// Read it once over IPC, then keep it current from the main process's pushes
+// whenever it reserves a new backend endpoint (e.g. after a backend restart).
+let cachedDesktopWsUrl: string | null = null;
+ipcRenderer.on(IPC.wsUrl, (_event, nextUrl: unknown) => {
+  cachedDesktopWsUrl = normalizeDesktopWsUrl(nextUrl);
+});
 
 function getDesktopWsUrl(): string | null {
+  if (cachedDesktopWsUrl !== null) {
+    return cachedDesktopWsUrl;
+  }
   try {
     const ipcWsUrl = normalizeDesktopWsUrl(ipcRenderer.sendSync(IPC.wsUrl));
-    return ipcWsUrl ?? resolveDesktopWsUrlFromEnv(process.env);
+    if (ipcWsUrl !== null) {
+      cachedDesktopWsUrl = ipcWsUrl;
+      return ipcWsUrl;
+    }
+    return resolveDesktopWsUrlFromEnv(process.env);
   } catch {
     return resolveDesktopWsUrlFromEnv(process.env);
   }
 }
 
+function getWindowTranslucency(): DesktopWindowTranslucency | undefined {
+  if (preloadBootConfig !== null) {
+    return preloadBootConfig.windowTranslucency ?? undefined;
+  }
+  try {
+    const value: unknown = ipcRenderer.sendSync(IPC.windowTranslucency);
+    return value === "native" || value === "compositor" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const windowTranslucency = getWindowTranslucency();
+
 function getBetaDiagnosticsBridge(): DesktopBridge["betaDiagnostics"] {
   try {
-    if (ipcRenderer.sendSync(IPC.betaDiagnostics.enabled) !== true) return undefined;
+    const enabled =
+      preloadBootConfig !== null
+        ? preloadBootConfig.betaDiagnosticsEnabled
+        : ipcRenderer.sendSync(IPC.betaDiagnostics.enabled) === true;
+    if (!enabled) return undefined;
     return {
       rendererReady: () => ipcRenderer.send(IPC.betaDiagnostics.rendererReady),
       reportError: (error) => ipcRenderer.send(IPC.betaDiagnostics.reportError, error),
@@ -113,6 +179,11 @@ function parseBrowserAnnotationEvent(payload: unknown): BrowserAnnotationEvent |
 }
 
 const betaDiagnosticsBridge = getBetaDiagnosticsBridge();
+const productAnalyticsBridge: DesktopBridge["productAnalytics"] = {
+  getState: () => ipcRenderer.invoke(IPC.productAnalytics.getState),
+  setEnabled: (enabled) => ipcRenderer.invoke(IPC.productAnalytics.setEnabled, enabled),
+  track: (input: ProductAnalyticsInput) => ipcRenderer.send(IPC.productAnalytics.track, input),
+};
 let lastBrowserResize = -Infinity;
 function recordBrowserActivity(activity: DesktopDiagnosticActivity): void {
   try {
@@ -129,8 +200,12 @@ function recordBrowserActivity(activity: DesktopDiagnosticActivity): void {
 }
 
 contextBridge.exposeInMainWorld("desktopBridge", {
+  productAnalytics: productAnalyticsBridge,
   ...(betaDiagnosticsBridge ? { betaDiagnostics: betaDiagnosticsBridge } : {}),
   getWsUrl: getDesktopWsUrl,
+  whenBackendReady: () => ipcRenderer.invoke(IPC.backendReady),
+  remoteResourceUrl: (hostId, reference) =>
+    ipcRenderer.sendSync(IPC.remoteResourceUrl, hostId, reference),
   // Absolute path for OS-dropped File objects (folders with spaces/parens, etc.).
   getPathForFile: (file: File) => {
     try {
@@ -145,6 +220,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   confirm: (message) => ipcRenderer.invoke(IPC.confirm, message),
   setTheme: (theme) => ipcRenderer.invoke(IPC.setTheme, theme),
   setWindowMaterial: (input) => ipcRenderer.invoke(IPC.setWindowMaterial, input),
+  ...(windowTranslucency ? { windowTranslucency } : {}),
   getAppIcon: () => ipcRenderer.invoke(IPC.getAppIcon),
   setAppIcon: (icon) => ipcRenderer.invoke(IPC.setAppIcon, icon),
   showContextMenu: (items, position) => ipcRenderer.invoke(IPC.contextMenu, items, position),
@@ -181,7 +257,15 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   customTitleBar: {
     getState: () => ipcRenderer.invoke(IPC.customTitleBarGetState),
     setPreference: (enabled) => ipcRenderer.invoke(IPC.customTitleBarSetPreference, enabled),
+    setRoundedCorners: (enabled) =>
+      ipcRenderer.invoke(IPC.customTitleBarSetRoundedCorners, enabled),
     relaunch: () => ipcRenderer.invoke(IPC.customTitleBarRelaunch),
+  },
+  keepAwake: {
+    getState: () => ipcRenderer.invoke(IPC.keepAwake.getState),
+    setEnabled: (enabled) => ipcRenderer.invoke(IPC.keepAwake.setEnabled, enabled),
+    setRemoteAccessAllowed: (allowed) =>
+      ipcRenderer.invoke(IPC.keepAwake.setRemoteAccessAllowed, allowed),
   },
   computerPreview: {
     onFrame: (listener) => {
@@ -191,8 +275,17 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       };
 
       ipcRenderer.on(IPC.computerPreviewFrame, wrappedListener);
+      // A frame listener is the preview's demand signal: the main process runs
+      // the native capture helper only while this window has one.
+      computerPreviewListenerCount += 1;
+      if (computerPreviewListenerCount === 1) ipcRenderer.send(IPC.computerPreviewSubscribe);
+      let released = false;
       return () => {
+        if (released) return;
+        released = true;
         ipcRenderer.removeListener(IPC.computerPreviewFrame, wrappedListener);
+        computerPreviewListenerCount -= 1;
+        if (computerPreviewListenerCount === 0) ipcRenderer.send(IPC.computerPreviewUnsubscribe);
       };
     },
   },
@@ -247,7 +340,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.send(IPC.quitConfirmationResponse, parsed);
   },
   getZoomFactor: () => {
-    const factor = ipcRenderer.sendSync(IPC.zoomFactor);
+    const factor = webFrame.getZoomFactor();
     return typeof factor === "number" && Number.isFinite(factor) && factor > 0 ? factor : 1;
   },
   onZoomFactorChange: (listener) => {
@@ -341,7 +434,10 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     },
   },
   storageMigration: {
-    readSnapshot: () => ipcRenderer.sendSync(IPC.storageMigration.read),
+    readSnapshot: () =>
+      preloadBootConfig !== null && !preloadBootConfig.hasStorageMigrationSnapshot
+        ? null
+        : ipcRenderer.sendSync(IPC.storageMigration.read),
     acknowledgeSnapshot: () => ipcRenderer.invoke(IPC.storageMigration.acknowledge),
   },
   server: {
@@ -445,3 +541,24 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     },
   },
 } satisfies DesktopBridge);
+
+// Release decoded Blink WebCache memory after the window stays hidden,
+// keeping foreground switching fast while trimming long-running background RSS.
+const HIDDEN_WEB_CACHE_CLEAR_DELAY_MS = 30_000;
+if (typeof document !== "undefined") {
+  let hiddenCacheClearTimer: ReturnType<typeof setTimeout> | null = null;
+  document.addEventListener("visibilitychange", () => {
+    if (hiddenCacheClearTimer !== null) {
+      clearTimeout(hiddenCacheClearTimer);
+      hiddenCacheClearTimer = null;
+    }
+    if (document.visibilityState === "hidden") {
+      hiddenCacheClearTimer = setTimeout(() => {
+        hiddenCacheClearTimer = null;
+        if (document.visibilityState === "hidden") {
+          webFrame.clearCache();
+        }
+      }, HIDDEN_WEB_CACHE_CLEAR_DELAY_MS);
+    }
+  });
+}

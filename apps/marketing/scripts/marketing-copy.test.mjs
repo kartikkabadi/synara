@@ -23,7 +23,7 @@ function readFlat(relativePath) {
 }
 
 function exportedString(source, name) {
-  const match = new RegExp(`export const ${name} =\\s*\"([^\"]+)\";`).exec(source);
+  const match = new RegExp(`export const ${name} =\\s*"([^"]+)";`).exec(source);
   assert.ok(match, `${name} is not a direct string export`);
   return match[1];
 }
@@ -127,7 +127,7 @@ test("provider cards use stable runtime capabilities instead of volatile model m
     "Pi",
     "Factory Droid",
   ]) {
-    assert.ok(features.includes(`name: \"${provider}\"`), `missing provider card for ${provider}`);
+    assert.ok(features.includes(`name: "${provider}"`), `missing provider card for ${provider}`);
   }
 
   for (const volatileLabel of ["Opus 4.8", "GPT-5.5", "Composer 2.5", "500+ models", "Zen + Go"]) {
@@ -180,7 +180,7 @@ test("privacy copy states both the local workspace boundary and provider boundar
     "Workspace state stays on your machine",
     "Provider traffic goes to the selected provider",
     "No Synara account is required",
-    "Anonymous analytics are opt-in",
+    "Analytics choices stay with each installation",
     "provider sessions receive the context",
   ]) {
     assert.ok(privacy.includes(marker), `privacy boundary is missing: ${marker}`);

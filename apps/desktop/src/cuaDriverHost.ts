@@ -1,6 +1,7 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { access, chmod, mkdtemp, rm } from "node:fs/promises";
+import { chmodSync, mkdtempSync } from "node:fs";
+import { access, chmod, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID, timingSafeEqual } from "node:crypto";
@@ -8,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   cuaRequest,
   cuaCleanupAcknowledged,
+  CuaTransportError,
   CUA_DRIVER_VERSION,
   CUA_NATIVE_REVISION,
   CUA_SETUP_TIMEOUT_MS,
@@ -27,7 +29,7 @@ import type { ComputerFrameTapHost } from "./computerFrameTap";
 import { linuxBrowserCallIsReadOnly, linuxCuaAdmissionRefusal } from "./linuxCuaAdmission";
 import {
   cuaHostProcessIsAlive,
-  markCuaRuntimeDirectory,
+  markCuaRuntimeDirectorySync,
   sweepOwnedCuaRuntimeDirectories,
 } from "./cuaRuntimeOwnership";
 import type { ComputerShieldHost } from "./computerShield";
@@ -69,6 +71,7 @@ interface Generation {
   child: ChildProcess;
   socket: string;
   session: string;
+  scrollGeneration: string;
   exited: Promise<void>;
   didExit: boolean;
   retired: boolean;
@@ -136,8 +139,14 @@ interface Generation {
   appliedSessionCursorStyles: Map<string, string>;
   /** Latest turn using each cursor label. A delayed old-turn end cannot hide it. */
   taskCursors: Map<string, TaskCursor>;
+  /** Single-use cleanup receipts, scoped to the task and this live driver. */
+  clipboardRestores: Map<string, string>;
   retirement?: Promise<void>;
 }
+
+const CLIPBOARD_TOKEN_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const isClipboardToken = (value: unknown): value is string =>
+  typeof value === "string" && CLIPBOARD_TOKEN_PATTERN.test(value);
 
 /**
  * The driver-side lifecycle label for one thread's browser namespace. Kept
@@ -242,6 +251,17 @@ const LOGGABLE_CUA_CODES = new Set([
   "input_monitor_unavailable",
   "gui_host_required",
   "background_pixel_focus_unavailable",
+  "bring_to_front_exact_window_verified",
+  "bring_to_front_exact_window_unverified",
+  "bring_to_front_pid_out_of_range",
+  "bring_to_front_window_id_out_of_range",
+  "bring_to_front_pid_not_found",
+  "bring_to_front_window_not_found",
+  "bring_to_front_window_pid_mismatch",
+  "bring_to_front_window_not_ordinary",
+  "bring_to_front_interrupted",
+  "bring_to_front_process_verified",
+  "bring_to_front_process_unverified",
 ]);
 
 /**
@@ -289,6 +309,32 @@ export function sweepOrphanedCuaDrivers(): void {
   } catch {
     return;
   }
+  reapOrphanedCuaDrivers(listing);
+}
+
+/**
+ * The same sweep without blocking the event loop on the full process listing, which
+ * takes tens of milliseconds on a busy Mac. Safe to run after a new host has started:
+ * a daemon whose host is alive and a runtime directory younger than the stale age are
+ * both left alone.
+ */
+export function sweepOrphanedCuaDriversInBackground(): Promise<void> {
+  if (process.platform === "win32") return Promise.resolve();
+  return new Promise((resolve) => {
+    execFile("ps", ["-axo", "pid,args"], { encoding: "utf8" }, (error, listing) => {
+      if (!error) {
+        try {
+          reapOrphanedCuaDrivers(listing);
+        } catch (sweepError) {
+          log(`orphaned driver sweep failed: ${String(sweepError)}`);
+        }
+      }
+      resolve();
+    });
+  });
+}
+
+function reapOrphanedCuaDrivers(listing: string): void {
   const liveSocketDirs = new Set<string>();
   for (const line of listing.split("\n")) {
     if (!/cua-driver\s+serve\s+--embedded/.test(line)) continue;
@@ -500,9 +546,12 @@ export class CuaDriverHost {
   }
 
   async listen(): Promise<string> {
-    this.directory = await mkdtemp(join(tmpdir(), "synara-cua-"));
-    await chmod(this.directory, 0o700);
-    await markCuaRuntimeDirectory(this.directory);
+    // Create and mark the private socket directory synchronously so early
+    // pre-`app.whenReady()` startup does not stall behind libuv threadpool
+    // callbacks until after Chromium finishes main-thread initialization.
+    this.directory = mkdtempSync(join(tmpdir(), "synara-cua-"));
+    chmodSync(this.directory, 0o700);
+    markCuaRuntimeDirectorySync(this.directory);
     // Named pipes are already private to the creating user on Windows; the
     // 0o600 owner check is a unix-socket protection, applied where it exists.
     const endpoint =
@@ -516,7 +565,7 @@ export class CuaDriverHost {
       server.once("error", reject);
       server.listen(endpoint, resolve);
     });
-    if (process.platform !== "win32") await chmod(endpoint, 0o600);
+    if (process.platform !== "win32") chmodSync(endpoint, 0o600);
     return endpoint;
   }
 
@@ -741,6 +790,26 @@ export class CuaDriverHost {
       );
       await endOperation;
       return { ok: true };
+    }
+    if (
+      request.method === "call" &&
+      request.name === "clipboard_write" &&
+      request.args &&
+      typeof request.args === "object" &&
+      "restore_token" in request.args
+    ) {
+      const args = request.args as Record<string, unknown>;
+      if (
+        Array.isArray(args) ||
+        Object.keys(args).length !== 1 ||
+        !isClipboardToken(args.restore_token)
+      )
+        return {
+          ok: false,
+          error: "Clipboard cleanup accepts only a valid restore token.",
+          effect: "not-dispatched",
+        };
+      return this.restoreClipboard(args.restore_token, task);
     }
     if (this.closed) throw new Error("Computer host is closed.");
     if (this.suspended)
@@ -1204,6 +1273,7 @@ export class CuaDriverHost {
   ): Promise<CuaReply> {
     let generation: Generation | undefined;
     let dispatched = false;
+    let clipboardPreservationDispatched = false;
     let cursorEnabled: boolean | undefined;
     const admittedEpoch = this.epoch;
     const admittedDesktopEpoch = this.desktopEpoch;
@@ -1262,7 +1332,24 @@ export class CuaDriverHost {
           cancelledBeforeDispatch = !dispatched;
           throw new Error("Cancelled before dispatch.");
         }
-        const args = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+        let args: Record<string, unknown> =
+          input && typeof input === "object" && !Array.isArray(input)
+            ? (input as Record<string, unknown>)
+            : {};
+        if (
+          name === "invoke_menu" &&
+          (!foregroundDelivery ||
+            process.platform !== "darwin" ||
+            (this.observedNativeRevision ?? 0) < 42 ||
+            args.window_id !== undefined)
+        ) {
+          const {
+            foreground_menu_bundle: _bundle,
+            foreground_restore_window: _restore,
+            ...menu
+          } = args;
+          args = menu;
+        }
         let browserSessionId: string | undefined;
         if (isBrowser && label) {
           // The transport owner must be a live proxy session for the driver's
@@ -1333,6 +1420,26 @@ export class CuaDriverHost {
           );
           if (refusal) return refusal;
         }
+        // Old drivers ignore unknown scroll arguments, and snapshot IDs restart
+        // in each process. Compare with the generation receiving this call.
+        if (
+          name === "scroll" &&
+          (args.require_visible_scroll_area === true ||
+            args._synara_scroll_generation !== undefined)
+        ) {
+          if (
+            process.platform !== "darwin" ||
+            (this.observedNativeRevision ?? 0) < 41 ||
+            args._synara_scroll_generation !== generation.scrollGeneration
+          )
+            return {
+              ok: false,
+              effect: "not-dispatched",
+              error: "This driver cannot verify the original scroll observation.",
+            };
+          args = { ...args };
+          delete args._synara_scroll_generation;
+        }
         if (!this.inputMonitorAvailable(name, input)) return this.inputMonitorUnavailableReply();
         if (mutation || modelObservation) {
           const target = this.controlledTarget(input, task, isBrowser);
@@ -1357,6 +1464,22 @@ export class CuaDriverHost {
           generation.inputTask = task;
         }
         generation.inputEverDispatched ||= generation.inputInFlight;
+        const clipboardArgs = args as Record<string, unknown>;
+        if (
+          name === "clipboard_write" &&
+          clipboardArgs.preserve === true &&
+          isClipboardToken(clipboardArgs.preserve_token)
+        ) {
+          // Record before dispatch: a lost reply must not strand the original.
+          if (!generation.clipboardRestores.has(clipboardArgs.preserve_token))
+            generation.clipboardRestores.set(
+              clipboardArgs.preserve_token,
+              task ? cuaComputerTaskKey(task) : "anonymous",
+            );
+          while (generation.clipboardRestores.size > 256)
+            generation.clipboardRestores.delete(generation.clipboardRestores.keys().next().value!);
+          clipboardPreservationDispatched = true;
+        }
         const attemptReply = await cuaRequest<CuaReply>(
           generation.socket,
           {
@@ -1444,6 +1567,16 @@ export class CuaDriverHost {
         );
         return this.desktopPauseReply();
       }
+      if (
+        name === "get_window_state" &&
+        process.platform === "darwin" &&
+        (this.observedNativeRevision ?? 0) >= 41 &&
+        reply.ok &&
+        !reply.result?.isError &&
+        reply.result?.structuredContent
+      ) {
+        reply.result.structuredContent._synara_scroll_generation = generation.scrollGeneration;
+      }
       if (isBrowser && task && reply.ok && !reply.result?.isError)
         this.rememberBrowserTarget(input, reply.result, task);
       // Reads may finish during the cooldown, but must not release recovery
@@ -1519,10 +1652,27 @@ export class CuaDriverHost {
       // anything was dispatched — proves nothing about the generation's
       // health: nothing it observed indicts the driver. Retiring here would
       // kill the process, its sessions, and its browser bindings on a
-      // host-side verdict alone. Every real dispatch failure still retires.
+      // host-side verdict alone. Clipboard preparation alone can retain its
+      // cleanup receipt after a confirmed drain; other dispatch failures retire.
       if (generation && !cancelledBeforeDispatch && !callCancel.signal.aborted) {
         try {
-          await this.retire(generation);
+          if (
+            clipboardPreservationDispatched &&
+            generation.cancellationReady &&
+            this.options.nativeRevision !== null
+          ) {
+            // Preparation may have succeeded despite a lost reply. Fence
+            // buffered requests and prove native work drained before retaining
+            // this generation for the caller's restore-only cleanup receipt.
+            try {
+              await this.interruptNativeInput(generation);
+            } catch (cleanupError) {
+              await this.retire(generation);
+              throw cleanupError;
+            }
+          } else {
+            await this.retire(generation);
+          }
         } catch (cleanupError) {
           detail += `; ${String(cleanupError)}`;
         }
@@ -1541,6 +1691,82 @@ export class CuaDriverHost {
       this.inFlightInputInterrupts.delete(callCancel);
       this.activeTaskCalls.delete(callCancel);
     }
+  }
+
+  private restoreClipboard(token: string, task: CuaComputerTask | undefined): Promise<CuaReply> {
+    const generation = this.generation;
+    const owner = task ? cuaComputerTaskKey(task) : "anonymous";
+    const previous = this.operations;
+    const stopping = this.stopping;
+    const operation = (async (): Promise<CuaReply> => {
+      await previous;
+      await stopping;
+      if (
+        !generation ||
+        this.generation !== generation ||
+        generation.retired ||
+        generation.didExit ||
+        generation.clipboardRestores.get(token) !== owner
+      )
+        return {
+          ok: false,
+          error: "No saved clipboard belongs to this task in the live driver.",
+          effect: "not-dispatched",
+        };
+      if (this.nativeInputCleanupPending === generation) {
+        try {
+          await this.interruptNativeInput(generation);
+        } catch (error) {
+          return { ok: false, error: String(error), effect: "not-dispatched" };
+        }
+      }
+      if (
+        this.generation !== generation ||
+        generation.retired ||
+        generation.didExit ||
+        this.nativeInputCleanupPending === generation
+      )
+        return {
+          ok: false,
+          error: "Clipboard cleanup requires the original live driver with native input drained.",
+          effect: "not-dispatched",
+        };
+      try {
+        // Cleanup survives Stop but cannot rearm input, revive a task session,
+        // or spawn a replacement. Native code also checks the saved token and
+        // clipboard change counter before restoring any bytes.
+        const reply = await cuaRequest<CuaReply>(
+          generation.socket,
+          {
+            method: "call",
+            name: "clipboard_write",
+            args: { restore_token: token, session: generation.session },
+          },
+          { timeoutMs: 5_000, mutation: true },
+        );
+        // A transport loss or native error can leave the snapshot available.
+        // Consume the host receipt only after native confirms a terminal
+        // restore decision, including skipping a newer human clipboard copy.
+        if (
+          reply.ok &&
+          !reply.result?.isError &&
+          typeof reply.result?.structuredContent?.clipboard_restored === "boolean"
+        )
+          generation.clipboardRestores.delete(token);
+        return reply;
+      } catch (error) {
+        return {
+          ok: false,
+          error: String(error),
+          effect: error instanceof CuaTransportError ? error.effect : "dispatched-unknown",
+        };
+      }
+    })();
+    this.operations = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
   }
 
   /** A single bounded read after mint/first action, never periodic polling.
@@ -1889,6 +2115,7 @@ export class CuaDriverHost {
         child,
         socket: endpoint,
         session: `synara-${randomUUID()}`,
+        scrollGeneration: randomUUID(),
         exited,
         didExit: false,
         retired: false,
@@ -1905,6 +2132,7 @@ export class CuaDriverHost {
         appliedCursorStyle: "",
         appliedSessionCursorStyles: new Map<string, string>(),
         taskCursors: new Map<string, TaskCursor>(),
+        clipboardRestores: new Map<string, string>(),
       };
       this.generation = generation;
       this.updateInputMonitorArmed();
@@ -2468,6 +2696,16 @@ export class CuaDriverHost {
         JSON.stringify({
           event: "computer_physical_input",
           ts: new Date().toISOString(),
+          kind: event.kind,
+          eventType: event.eventType,
+          sourcePid: event.sourcePid,
+          sourceStateId: event.sourceStateId,
+          sourceTagged: event.sourceTagged,
+          modifierKey: event.modifierKey,
+          ...(event.capturedAt &&
+          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(event.capturedAt)
+            ? { capturedAt: event.capturedAt }
+            : {}),
           pid: safeNativeId(event.pid),
           windowId: safeNativeId(event.windowId),
           targets: affected.map(([, target]) => ({

@@ -62,6 +62,11 @@ describe("local preview grant query options", () => {
       } as never),
     ).toBe(LOCAL_PREVIEW_GRANT_MAX_REFETCH_INTERVAL_MS);
   });
+
+  it("does not retry deterministic grant failures", () => {
+    const options = projectLocalPreviewGrantQueryOptions({ path: "/tmp/a-directory" });
+    expect(options.retry).toBe(false);
+  });
 });
 
 afterEach(() => {
@@ -220,12 +225,4 @@ describe("project read file capacity retry", () => {
       queryClient.clear();
     }
   });
-});
-
-describe("project search capacity retry", () => {
-  const capacityError = {
-    code: "RPC_EXPENSIVE_READ_CAPACITY_EXCEEDED",
-    retryable: true,
-    retryAfterMs: 375,
-  };
 });

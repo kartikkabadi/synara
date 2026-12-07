@@ -4,7 +4,7 @@
 
 import { type ProjectId, ThreadId } from "@synara/contracts";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   type EmptyRouteRestoreRecoveryState,
@@ -24,8 +24,15 @@ import { useStore } from "../store";
 import { createThreadExistsSelector, createThreadProjectIdSelector } from "../storeSelectors";
 import { ChatPaneKeepAliveProvider } from "../components/chat/ChatPaneKeepAlive";
 import { SingleChatSurface } from "../components/chat/SingleChatSurface";
-import { SplitChatSurface } from "../components/chat/SplitChatSurface";
 import { resolveSingleProjectId } from "./-chatThreadRoute.logic";
+
+// Split views are opt-in; lazy-load the multi-pane surface so single-chat cold
+// starts do not parse split layout machinery on the boot path.
+const SplitChatSurface = lazy(() =>
+  import("../components/chat/SplitChatSurface").then((module) => ({
+    default: module.SplitChatSurface,
+  })),
+);
 
 // The single and split surfaces swap below this provider, which keeps the chat they both
 // show mounted across the swap.
@@ -122,15 +129,16 @@ function ChatThreadRouteContent() {
             setMissingThreadRecoveryState("pending");
           }
         }, 0);
-        void Promise.all([
-          refreshEmptyRouteRestoreSnapshot(readNativeApi()).catch(() => false),
-          waitForEmptyRouteRestoreFallbackDelay(),
-        ]).finally(() => {
-          window.clearTimeout(pendingTimer);
-          if (mountedRef.current && missingThreadRecoveryRunRef.current === recoveryRun) {
-            setMissingThreadRecoveryState("done");
-          }
-        });
+        const fallbackDelay = waitForEmptyRouteRestoreFallbackDelay();
+        void refreshEmptyRouteRestoreSnapshot(readNativeApi())
+          .catch(() => "unknown" as const)
+          .then((result) => (result === "verified-empty" ? undefined : fallbackDelay))
+          .finally(() => {
+            window.clearTimeout(pendingTimer);
+            if (mountedRef.current && missingThreadRecoveryRunRef.current === recoveryRun) {
+              setMissingThreadRecoveryState("done");
+            }
+          });
         return;
       }
 
@@ -188,7 +196,11 @@ function ChatThreadRouteContent() {
   }
 
   if (splitView && search.splitViewId) {
-    return <SplitChatSurface splitViewId={search.splitViewId} routeThreadId={threadId} />;
+    return (
+      <Suspense fallback={null}>
+        <SplitChatSurface splitViewId={search.splitViewId} routeThreadId={threadId} />
+      </Suspense>
+    );
   }
 
   if (!routeThreadExists) {

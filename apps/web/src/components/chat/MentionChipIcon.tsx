@@ -5,7 +5,7 @@
 // Layer: UI shared component/helper
 // Exports: MentionChipIcon, createMentionChipIconElement
 
-import { renderToStaticMarkup } from "react-dom/server";
+import { renderStaticMarkup } from "~/lib/renderStaticMarkup";
 import { getFileIconName, inferEntryKindFromPath } from "~/file-icons";
 import {
   findThreadProviderMentionReferenceForToken,
@@ -21,6 +21,7 @@ import { threadIdFromThreadMentionPath } from "@synara/shared/threadMentions";
 import { useStore } from "~/store";
 import { resolveThreadDisplayProvider } from "~/lib/threadDisplayProvider";
 import { ProviderIcon } from "../ProviderIcon";
+import { ConnectorIcon } from "../ConnectorIcon";
 
 export type { MentionChipKind };
 
@@ -78,6 +79,9 @@ export const MentionChipIcon = function MentionChipIcon(props: {
   if (resolvedKind === "plugin") {
     return <PluginIcon className={className} />;
   }
+  if (resolvedKind === "connector") {
+    return <ConnectorIcon name={props.path} className={className} />;
+  }
   const kind = inferEntryKindFromPath(props.path);
   if (kind === "directory") {
     return <FolderIcon className={className} />;
@@ -99,7 +103,7 @@ export function createMentionChipIconElement(
   if (iconName === null) {
     const host = document.createElement("span");
     host.ariaHidden = "true";
-    host.innerHTML = renderToStaticMarkup(<FolderIcon aria-hidden="true" className={className} />);
+    host.innerHTML = renderStaticMarkup(<FolderIcon aria-hidden="true" className={className} />);
     return host;
   }
   return (

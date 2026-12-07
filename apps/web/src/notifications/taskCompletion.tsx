@@ -1,3 +1,4 @@
+import { canvasDockHostId } from "~/rightDockStore.logic";
 // FILE: taskCompletion.tsx
 // Purpose: Bridges thread completion and attention-needed events to in-app toasts and OS notifications.
 // Layer: Notification runtime
@@ -16,7 +17,7 @@ import { selectRightDockState, useRightDockStore } from "../rightDockStore";
 import { useStore } from "../store";
 import {
   collectSnoozedThreadIds,
-  createAllThreadsSelector,
+  createNotificationThreadsSelector,
   createSidebarThreadSummariesSelector,
 } from "../storeSelectors";
 import { useTerminalStateStore } from "../terminalStateStore";
@@ -37,6 +38,7 @@ import {
   shouldShowThreadNotificationToast,
 } from "./taskCompletion.logic";
 import { claimSnoozeReminder } from "./snoozeReminderReceipts";
+import { t } from "~/i18n";
 
 export type BrowserNotificationPermissionState =
   | NotificationPermission
@@ -148,8 +150,8 @@ function showThreadToast(
       dismissAfterVisibleMs: 8000,
     },
     actionProps: {
-      "aria-label": `Open ${title}`,
-      children: "Open",
+      "aria-label": t("common:open", { title }),
+      children: t("onboarding:notification_open"),
       onClick: () => focusThread(threadId, navigate),
     },
   });
@@ -158,6 +160,7 @@ function showThreadToast(
 export function TaskCompletionNotifications() {
   const { settings } = useAppSettings();
   const navigate = useNavigate();
+  const canvasWorkId = useParams({ strict: false, select: (params) => params.workId ?? null });
   const activeThreadId = useParams({
     strict: false,
     select: (params) =>
@@ -168,10 +171,13 @@ export function TaskCompletionNotifications() {
     useMemo(() => selectSplitView(routeSearch.splitViewId ?? null), [routeSearch.splitViewId]),
   );
   const rightDockState = useRightDockStore(
-    useMemo(() => selectRightDockState(activeThreadId), [activeThreadId]),
+    useMemo(
+      () => selectRightDockState(canvasWorkId ? canvasDockHostId(canvasWorkId) : activeThreadId),
+      [activeThreadId, canvasWorkId],
+    ),
   );
-  const [allThreadsSelector] = useState(() => createAllThreadsSelector());
-  const threads = useStore(allThreadsSelector);
+  const [notificationThreadsSelector] = useState(() => createNotificationThreadsSelector());
+  const threads = useStore(notificationThreadsSelector);
   const [sidebarSummariesSelector] = useState(() => createSidebarThreadSummariesSelector());
   const sidebarSummaries = useStore(sidebarSummariesSelector);
   const snoozedThreadIds = useMemo(
@@ -241,8 +247,8 @@ export function TaskCompletionNotifications() {
         notifiedSnoozeKeysRef.current.add(key);
         if (!claimSnoozeReminder(reminder.threadId, reminder.reminderAt, storage)) continue;
         const copy = {
-          title: reminder.title.trim() || "Untitled thread",
-          body: "Ready to pick this thread back up.",
+          title: reminder.title.trim() || t("workspace:searchPalette_untitledThread"),
+          body: t("common:readyToPickThisThreadBackUp"),
         };
         if (settings.enableTaskCompletionToasts) {
           showThreadToast(copy, reminder.threadId, "success", navigate);
@@ -389,6 +395,7 @@ export function TaskCompletionNotifications() {
     settings.enableSystemTaskCompletionNotifications,
     settings.enableTaskCompletionToasts,
     settings.notifyAfterSubagentsFinish,
+    runtimeStartedAtMs,
     terminalStateByThreadId,
     snoozedThreadIds,
     threads,
@@ -403,18 +410,18 @@ export function buildNotificationSettingsSupportText(
   permissionState: BrowserNotificationPermissionState,
 ): string {
   if (isElectron) {
-    return "Desktop app notifications use your operating system notification center.";
+    return t("common:desktopAppNotificationsUseYourOperatingSystemNotificationCenter");
   }
   switch (permissionState) {
     case "granted":
-      return "Browser notifications are enabled for this app.";
+      return t("common:browserNotificationsAreEnabledForThisApp");
     case "denied":
-      return "Browser notifications are blocked. Re-enable them in your browser site settings.";
+      return t("common:browserNotificationsAreBlockedReEnableThemInYour");
     case "insecure":
-      return "Browser notifications need a secure context. Localhost works; plain HTTP does not.";
+      return t("common:browserNotificationsNeedASecureContextLocalhostWorksPlain");
     case "unsupported":
-      return "This browser does not support desktop notifications.";
+      return t("common:thisBrowserDoesNotSupportDesktopNotifications");
     case "default":
-      return "Allow browser notifications to get alerts when chats or terminal agents finish or need input in the background.";
+      return t("common:allowBrowserNotificationsToGetAlertsWhenChatsOr");
   }
 }

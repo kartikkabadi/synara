@@ -46,11 +46,40 @@ struct RPCError: Error {
 let stdoutHandle = FileHandle.standardOutput
 let stdoutLock = NSLock()
 
+/// HID injection runs on its own serial queue so live-pane touches never wait
+/// behind a slow accessibility read or screenshot on the request queue. The
+/// HID bridge is only ever used from this queue; `attach` hops onto it so a
+/// rebind cannot replace the client mid-gesture.
+let inputQueue = DispatchQueue(label: "dev.synara.device-helper.input", qos: .userInteractive)
+let inputQueueKey = DispatchSpecificKey<Bool>()
+
+func onInputQueue<T>(_ body: () throws -> T) rethrows -> T {
+  if DispatchQueue.getSpecific(key: inputQueueKey) == true { return try body() }
+  return try inputQueue.sync(execute: body)
+}
+
 func logDiagnostic(_ message: String) {
   FileHandle.standardError.write(Data("[device-helper] \(message)\n".utf8))
 }
 
 func writeMessage(_ object: [String: Any]) {
+  // NSJSONSerialization raises an Objective-C exception, not a Swift error, on
+  // NaN or infinity, so `try?` cannot catch it and one bad accessibility frame
+  // used to kill the helper and the stream with it. Validate first and answer
+  // the request with an error instead of dropping it (which hung the caller).
+  guard JSONSerialization.isValidJSONObject(object) else {
+    logDiagnostic("dropping a message that is not valid JSON (NaN or infinity in a number)")
+    if let id = object["id"], object["error"] == nil {
+      writeMessage([
+        "jsonrpc": "2.0", "id": id,
+        "error": [
+          "code": RPCErrorCode.internalError.rawValue,
+          "message": "the helper produced a result that is not valid JSON",
+        ],
+      ])
+    }
+    return
+  }
   guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
   else { return }
   stdoutLock.lock()
@@ -143,7 +172,10 @@ final class HelperSession {
 
   private(set) var device: SimulatorDevice?
   private(set) var hid: SynaraHIDBridge?
-  private(set) var accessibility: SynaraAXBridge?
+  // Only the request lane may use or replace the process-wide AX delegate.
+  private var accessibility: SynaraAXBridge?
+  private var accessibilityGeneration: Int?
+  private var attachmentGeneration = 0
   private var stream: FrameStream?
   private var displayDescriptor: NSObject?
   /// The boot the current attachment belongs to. Compared against the device's
@@ -151,6 +183,17 @@ final class HelperSession {
   /// (simctl, Simulator.app, an agent's shell) cannot silently swallow HID
   /// events on a client bound to the previous boot.
   private var attachedBootSession: String?
+  /// Guards the attachment state above. The request and input queues read it
+  /// concurrently; only `attach` (on the input queue) and the stream methods
+  /// write it. Recursive because a stale boot re-attaches from inside
+  /// `requireHID`.
+  private let stateLock = NSRecursiveLock()
+
+  private func locked<T>(_ body: () throws -> T) rethrows -> T {
+    stateLock.lock()
+    defer { stateLock.unlock() }
+    return try body()
+  }
 
   init(developerDirectory: String, deviceSet: SimulatorDeviceSet) {
     self.developerDirectory = developerDirectory
@@ -158,6 +201,17 @@ final class HelperSession {
   }
 
   func attach(udid: String) throws -> [String: Any] {
+    // Lock order is always input queue, then state lock: nothing holds the
+    // lock while waiting for the input queue.
+    dispatchPrecondition(condition: .onQueue(requestQueue))
+    var result = try onInputQueue { try locked { try attachLocked(udid: udid) } }
+    var capabilities = result["capabilities"] as? [String: Bool] ?? [:]
+    capabilities["accessibility"] = (try? requireAccessibility()) != nil
+    result["capabilities"] = capabilities
+    return result
+  }
+
+  private func attachLocked(udid: String) throws -> [String: Any] {
     let device = try deviceSet.device(udid: udid)
     guard device.isBooted else {
       throw RPCError(.simulatorFailure, "simulator \(udid) is not booted (state \(device.state))")
@@ -180,20 +234,14 @@ final class HelperSession {
       logDiagnostic("HID unavailable: \(error.localizedDescription)")
     }
 
-    // The accessibility translator is a process-wide singleton, so it is primed
-    // once per attach and rebound to the current device.
-    let axBridge = SynaraAXBridge()
-    axBridge.device = device.handle
-    let axReady = axBridge.prepare()
-    if !axReady {
-      logDiagnostic("accessibility translator unavailable; describe-ui will fail")
-    }
-
     self.device = device
     self.displayDescriptor = descriptor
+    // The previous attachment's input transport may still be warming up in the
+    // background (a re-attach during a cold boot); stop it before replacing it.
+    self.hid?.invalidate()
     self.hid = hidReady ? hidBridge : nil
-    self.accessibility = axReady ? axBridge : nil
     self.attachedBootSession = device.bootIdentity
+    self.attachmentGeneration += 1
 
     let pixelWidth = IOSurfaceGetWidth(surface)
     let pixelHeight = IOSurfaceGetHeight(surface)
@@ -212,10 +260,8 @@ final class HelperSession {
       "pointWidth": geometry?.pointWidth ?? pixelWidth / scale,
       "pointHeight": geometry?.pointHeight ?? pixelHeight / scale,
       "scale": scale,
-      "capabilities": [
-        "input": hid != nil,
-        "accessibility": accessibility != nil,
-      ],
+      "capabilities": ["input": hid != nil],
+      "inputTransport": hid?.transportName as Any? ?? NSNull(),
       "degraded": [
         "hid": hidFailure as Any? ?? NSNull(),
       ],
@@ -223,16 +269,25 @@ final class HelperSession {
   }
 
   func requireDevice() throws -> SimulatorDevice {
-    guard let device else {
-      throw RPCError(.notAttached, "not attached to a simulator; call 'attach' first")
+    try locked {
+      guard let device else {
+        throw RPCError(.notAttached, "not attached to a simulator; call 'attach' first")
+      }
+      return device
     }
-    return device
   }
 
-  func requireHID() throws -> SynaraHIDBridge {
+  func requireHID(verifySession: Bool = true) throws -> SynaraHIDBridge {
+    dispatchPrecondition(condition: .onQueue(inputQueue))
+    return try locked { try requireHIDLocked(verifySession: verifySession) }
+  }
+
+  private func requireHIDLocked(verifySession: Bool) throws -> SynaraHIDBridge {
     // Verify first: a stale boot session re-attaches and replaces `hid`, so
     // the guard must read the post-verification client, not the old one.
-    try verifyBootSession()
+    if verifySession {
+      try verifyBootSession()
+    }
     guard let hid else {
       throw RPCError(.notAttached, "HID input is unavailable for this simulator")
     }
@@ -262,7 +317,7 @@ final class HelperSession {
     let udid = device.udid
     _ = stopStream()
     do {
-      _ = try attach(udid: udid)
+      _ = try attachLocked(udid: udid)
     } catch {
       throw RPCError(
         .notAttached,
@@ -271,13 +326,33 @@ final class HelperSession {
   }
 
   func requireAccessibility() throws -> SynaraAXBridge {
-    guard let accessibility else {
+    dispatchPrecondition(condition: .onQueue(requestQueue))
+    let (device, generation) = locked { (self.device, attachmentGeneration) }
+    guard let device else {
+      throw RPCError(.notAttached, "not attached to a simulator; call 'attach' first")
+    }
+    if accessibilityGeneration != generation {
+      // HID can recover a reboot while a slow AX call is still running. Rebind
+      // only here, after the previous AX operation has left the request lane.
+      let bridge = SynaraAXBridge()
+      bridge.device = device.handle
+      accessibility = bridge.prepare() ? bridge : nil
+      accessibilityGeneration = generation
+      if accessibility == nil {
+        logDiagnostic("accessibility translator unavailable; describe-ui will fail")
+      }
+    }
+    guard let accessibility, locked({ attachmentGeneration == generation }) else {
       throw RPCError(.notAttached, "accessibility translation is unavailable for this simulator")
     }
     return accessibility
   }
 
   func currentSurface() throws -> IOSurfaceRef {
+    try locked { try currentSurfaceLocked() }
+  }
+
+  private func currentSurfaceLocked() throws -> IOSurfaceRef {
     guard let displayDescriptor else {
       throw RPCError(.notAttached, "not attached to a simulator; call 'attach' first")
     }
@@ -287,7 +362,24 @@ final class HelperSession {
     return surface
   }
 
-  func startStream(socketPath: String, keyframeIntervalSeconds: Double) throws -> [String: Any] {
+  func startStream(
+    socketPath: String,
+    keyframeIntervalSeconds: Double,
+    maxDimension: Int
+  ) throws -> [String: Any] {
+    try locked {
+      try startStreamLocked(
+        socketPath: socketPath,
+        keyframeIntervalSeconds: keyframeIntervalSeconds,
+        maxDimension: maxDimension)
+    }
+  }
+
+  private func startStreamLocked(
+    socketPath: String,
+    keyframeIntervalSeconds: Double,
+    maxDimension: Int
+  ) throws -> [String: Any] {
     let device = try requireDevice()
     guard let displayDescriptor else {
       throw RPCError(.notAttached, "not attached to a simulator; call 'attach' first")
@@ -297,12 +389,19 @@ final class HelperSession {
     }
 
     let writer = try FrameSocketWriter(path: socketPath)
-    let frameStream = try FrameStream(
-      descriptor: displayDescriptor,
-      deviceId: device.udid,
-      writer: writer,
-      keyframeIntervalSeconds: keyframeIntervalSeconds)
-    try frameStream.start()
+    let frameStream: FrameStream
+    do {
+      frameStream = try FrameStream(
+        descriptor: displayDescriptor,
+        deviceId: device.udid,
+        writer: writer,
+        keyframeIntervalSeconds: keyframeIntervalSeconds,
+        maxDimension: maxDimension)
+      try frameStream.start()
+    } catch {
+      writer.close()
+      throw error
+    }
     stream = frameStream
 
     return [
@@ -310,10 +409,27 @@ final class HelperSession {
       "pixelHeight": frameStream.pixelHeight,
       "codec": "h264-annexb",
       "socketPath": socketPath,
+      "hardwareAccelerated": frameStream.hardwareAccelerated,
     ]
   }
 
+  func requestKeyframe() throws -> [String: Any] {
+    try locked { try requestKeyframeLocked() }
+  }
+
+  private func requestKeyframeLocked() throws -> [String: Any] {
+    guard let stream else {
+      throw RPCError(.invalidRequest, "no stream is running")
+    }
+    stream.requestKeyframe()
+    return ["ok": true]
+  }
+
   func stopStream() -> [String: Any] {
+    locked { stopStreamLocked() }
+  }
+
+  private func stopStreamLocked() -> [String: Any] {
     guard let stream else {
       return ["running": false]
     }
@@ -322,6 +438,7 @@ final class HelperSession {
       "emittedFrames": stream.emittedFrames,
       "droppedBusyFrames": stream.droppedBusyFrames,
       "droppedSocketFrames": stream.droppedSocketFrames,
+      "hardwareAccelerated": stream.hardwareAccelerated,
     ]
     stream.stop()
     self.stream = nil
@@ -329,6 +446,10 @@ final class HelperSession {
   }
 
   func streamStats() -> [String: Any] {
+    locked { streamStatsLocked() }
+  }
+
+  private func streamStatsLocked() -> [String: Any] {
     guard let stream else { return ["running": false] }
     return [
       "running": true,
@@ -337,6 +458,7 @@ final class HelperSession {
       "droppedSocketFrames": stream.droppedSocketFrames,
       "pixelWidth": stream.pixelWidth,
       "pixelHeight": stream.pixelHeight,
+      "hardwareAccelerated": stream.hardwareAccelerated,
     ]
   }
 
@@ -355,13 +477,15 @@ final class HelperSession {
 /// exactly like a working one: taps were acked and nothing moved. Comparing the
 /// undelivered counter around the call turns that into a real error.
 private func withHIDDelivery(_ hid: SynaraHIDBridge, _ body: () -> Void) throws {
+  hid.beginInput()
   let before = hid.undeliveredEventCount
   body()
   let dropped = hid.undeliveredEventCount - before
   if dropped > 0 {
+    let reason = hid.undeliveredReason.map { ": \($0)" } ?? ""
     throw RPCError(
       .inputNotDelivered,
-      "\(dropped) HID event(s) were not delivered to the simulator; re-attach and retry")
+      "\(dropped) HID event(s) were not delivered to the simulator\(reason); inspect the screen before another input")
   }
 }
 
@@ -390,9 +514,12 @@ func handle(method: String, params: Params, session: HelperSession) throws -> An
   case "stream.start":
     return try session.startStream(
       socketPath: try params.string("socketPath"),
-      // ~2s between keyframes: a late joiner waits at most that long, without
-      // paying the bitrate cost of frequent I-frames.
-      keyframeIntervalSeconds: params.optionalDouble("keyframeIntervalSeconds", default: 2.0))
+      // Longer natural GOP now that `stream.keyframe` forces an in-place IDR on demand.
+      keyframeIntervalSeconds: params.optionalDouble("keyframeIntervalSeconds", default: 8.0),
+      maxDimension: params.optionalInt("maxDimension", default: 1600))
+
+  case "stream.keyframe":
+    return try session.requestKeyframe()
 
   case "stream.stop":
     return session.stopStream()
@@ -410,13 +537,14 @@ func handle(method: String, params: Params, session: HelperSession) throws -> An
     return ["ok": true]
 
   case "touch":
-    let hid = try session.requireHID()
     let phase = try params.string("phase")
     let touchX = try params.normalized("x")
     let touchY = try params.normalized("y")
     guard phase == "down" || phase == "move" || phase == "up" else {
       throw RPCError(.invalidParams, "phase must be one of down, move, up")
     }
+    // Skip boot-session recheck on high-frequency drag moves; down and up still verify.
+    let hid = try session.requireHID(verifySession: phase != "move")
     try withHIDDelivery(hid) {
       hid.sendTouch(x: touchX, y: touchY, down: phase != "up")
     }
@@ -428,10 +556,19 @@ func handle(method: String, params: Params, session: HelperSession) throws -> An
     let startY = try params.normalized("startY")
     let endX = try params.normalized("endX")
     let endY = try params.normalized("endY")
+    let edge: SynaraTouchEdge
+    switch params.optionalString("edge") ?? "none" {
+    case "none": edge = .none
+    case "top": edge = .top
+    case "left": edge = .left
+    case "bottom": edge = .bottom
+    case "right": edge = .right
+    default: throw RPCError(.invalidParams, "edge must be none, top, left, bottom or right")
+    }
     try withHIDDelivery(hid) {
       hid.drag(
         startX: startX, startY: startY, endX: endX, endY: endY,
-        durationMs: params.optionalInt("durationMs", default: 250))
+        durationMs: params.optionalInt("durationMs", default: 250), edge: edge)
     }
     return ["ok": true]
 
@@ -507,6 +644,19 @@ func handle(method: String, params: Params, session: HelperSession) throws -> An
     } catch {
       throw RPCError(
         .simulatorFailure, "accessibility tree unavailable: \(error.localizedDescription)")
+    }
+
+  case "set-focused-value":
+    let bridge = try session.requireAccessibility()
+    // An empty value intentionally clears the focused field. Other string
+    // parameters still reject empty handles, methods and device identifiers.
+    guard let value = params.optionalString("value") else {
+      throw RPCError(.invalidParams, "missing or non-string parameter 'value'")
+    }
+    do {
+      return try bridge.setFocusedValue(value)
+    } catch {
+      throw RPCError(.simulatorFailure, "cannot set the focused value: \(error.localizedDescription)")
     }
 
   default:
@@ -626,7 +776,22 @@ func handleLine(_ line: Data) {
   }
 }
 
-requestQueue.async {
+/// Methods that inject HID input. They run on `inputQueue`, everything else on
+/// `requestQueue`, so a drag is never stuck behind an accessibility walk.
+let inputMethods: Set<String> = ["tap", "touch", "swipe", "drag", "key", "text", "button"]
+
+func method(ofLine line: Data) -> String? {
+  guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+    return nil
+  }
+  return object["method"] as? String
+}
+
+inputQueue.setSpecific(key: inputQueueKey, value: true)
+
+// stdin is read on its own thread and each request is handed to its lane.
+// Responses carry the request id, so answers from the two lanes may interleave.
+Thread.detachNewThread {
   let input = FileHandle.standardInput
   var buffer = Data()
   while true {
@@ -636,9 +801,13 @@ requestQueue.async {
     while let newline = buffer.firstIndex(of: 0x0a) {
       let line = buffer.subdata(in: buffer.startIndex..<newline)
       buffer.removeSubrange(buffer.startIndex...newline)
-      handleLine(line)
+      let lane = method(ofLine: line).map(inputMethods.contains) == true ? inputQueue : requestQueue
+      lane.async { handleLine(line) }
     }
   }
+  // Drain both lanes before tearing down, so in-flight requests still answer.
+  requestQueue.sync {}
+  inputQueue.sync {}
   session.shutdown()
   exit(0)
 }

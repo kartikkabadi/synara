@@ -26,6 +26,7 @@ describe("rail item order", () => {
       "automations",
       "home",
       "inbox",
+      "canvas",
       "spaces",
       "kanban",
       "tasks",
@@ -41,6 +42,7 @@ describe("rail item order", () => {
       "home",
       "inbox",
       "spaces",
+      "canvas",
       "tasks",
       "pullRequests",
       "automations",
@@ -68,7 +70,7 @@ describe("rail item order", () => {
         studioAvailable: false,
         inboxAvailable: false,
       }),
-    ).toEqual(["home", "kanban", "tasks", "pullRequests", "automations", "mind"]);
+    ).toEqual(["home", "canvas", "kanban", "tasks", "pullRequests", "automations", "mind"]);
     expect(
       buildRailItemOrder({
         order,
@@ -84,6 +86,7 @@ describe("rail item order", () => {
     const stable = { studioAvailable: false, inboxAvailable: false };
     expect(RAIL_ORDERABLE_ITEM_IDS.filter((id) => isRailItemAvailable(id, stable))).toEqual([
       "home",
+      "canvas",
       "spaces",
       "kanban",
       "tasks",
@@ -94,6 +97,12 @@ describe("rail item order", () => {
     expect(isRailItemAvailable("inbox", { studioAvailable: false, inboxAvailable: true })).toBe(
       true,
     );
+  });
+
+  it("keeps Canvas on the rail and in Customize everywhere; Synara Pro only marks it", () => {
+    for (const studioAvailable of [false, true])
+      for (const inboxAvailable of [false, true])
+        expect(isRailItemAvailable("canvas", { studioAvailable, inboxAvailable })).toBe(true);
   });
 });
 
