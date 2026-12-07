@@ -294,6 +294,31 @@ describe("teardownProviderProcessTree", () => {
     expect(signaled[0]?.descendants).toEqual([]);
   });
 
+  it("keeps captured descendants and reports an unproven stop when root ownership is lost", async () => {
+    const child: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
+    const tree: CapturedProcessTree = { descendants: [child], captureComplete: true };
+    const signaled: Array<CapturedProcessTree> = [];
+    const failure = await teardownProviderProcessTree(
+      { rootPid: 91, rootExited: Promise.resolve(), termGraceMs: 5, forceExitMs: 5, pollMs: 1 },
+      {
+        platform: "linux",
+        isRootRunning: async () => false,
+        processTreeKiller: {
+          capture: () => tree,
+          inspect: (candidate) => ({ verified: true, survivors: [...candidate.descendants] }),
+          signal: ({ tree: signaledTree }) => {
+            signaled.push(signaledTree);
+          },
+        },
+        ...deterministicClock(),
+      },
+    ).catch((error: unknown) => error);
+    // Descendants the scan found are still inspected and signalled, but lost
+    // ownership means the stop is never reported as proven.
+    expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
+    expect(signaled[0]?.descendants).toEqual([child]);
+  });
+
   it("does not signal descendants captured from a reused root PID", async () => {
     const retained: CapturedProcess = { pid: 92, command: "worker", startedAt: "old-start" };
     const reusedLive: CapturedProcess = { pid: 93, command: "unrelated", startedAt: "new-start" };

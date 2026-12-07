@@ -130,21 +130,25 @@ export class ProviderProcessExitUnprovenError extends Error {
   readonly rootPid: number;
   readonly rootExited: boolean;
   readonly remainingDescendantPids: ReadonlyArray<number> | null;
+  /** Last verified survivors, so a retry can check the same identities. */
+  readonly remainingDescendants: ReadonlyArray<CapturedProcess> | null;
   readonly captureComplete: boolean;
   readonly captureError?: string | undefined;
 
   constructor(input: {
     readonly rootPid: number;
     readonly rootExited: boolean;
-    readonly remainingDescendantPids: ReadonlyArray<number> | null;
+    readonly remainingDescendants: ReadonlyArray<CapturedProcess> | null;
     readonly captureComplete: boolean;
     readonly captureError?: string | undefined;
   }) {
+    const remainingDescendantPids =
+      input.remainingDescendants?.map((descendant) => descendant.pid) ?? null;
     const descendantDetail =
-      input.remainingDescendantPids === null
+      remainingDescendantPids === null
         ? "descendant state could not be verified"
-        : input.remainingDescendantPids.length > 0
-          ? `descendants still running: ${input.remainingDescendantPids.join(", ")}`
+        : remainingDescendantPids.length > 0
+          ? `descendants still running: ${remainingDescendantPids.join(", ")}`
           : "no captured descendants remain";
     const captureDetail =
       input.captureError === undefined ? "" : `; process snapshot failed: ${input.captureError}`;
@@ -155,7 +159,8 @@ export class ProviderProcessExitUnprovenError extends Error {
     this.name = "ProviderProcessExitUnprovenError";
     this.rootPid = input.rootPid;
     this.rootExited = input.rootExited;
-    this.remainingDescendantPids = input.remainingDescendantPids;
+    this.remainingDescendantPids = remainingDescendantPids;
+    this.remainingDescendants = input.remainingDescendants;
     this.captureComplete = input.captureComplete;
     this.captureError = input.captureError;
   }
@@ -282,7 +287,7 @@ export async function forceTeardownEffectProcessTree(
   throw new ProviderProcessExitUnprovenError({
     rootPid,
     rootExited,
-    remainingDescendantPids: remainingDescendants?.map((descendant) => descendant.pid) ?? null,
+    remainingDescendants,
     captureComplete: tree.captureComplete !== false,
     captureError: tree.captureError,
   });
@@ -397,10 +402,14 @@ export async function teardownProviderProcessTree(
         ...(captureError !== undefined ? { captureError } : {}),
       };
       ownershipSnapshotUsed = true;
-    } else if (!capturedBeforeRootExit && rootExited) {
-      // No retained ownership: a late scan cannot attribute any descendant to
-      // the exited root, so only the root itself is considered.
-      tree = { ...tree, descendants: [] };
+    } else if (!capturedBeforeRootExit && rootExited && tree.descendants.length > 0) {
+      // No retained ownership: the scan may have run before the root exited, so
+      // its descendants can still be ours. Verify their identities and keep
+      // them for cleanup; an unverified scan leaves nothing to signal.
+      const verified = await inspectTree(tree, FINAL_PROOF_INSPECTION_MAX_MS);
+      tree = verified.verified
+        ? { ...tree, descendants: verified.survivors }
+        : { ...tree, descendants: [], captureComplete: false };
     }
     if (retainedDescendants.length > 0) {
       // A retained PID can be reused before the server exits. Keep only the
@@ -540,8 +549,7 @@ export async function teardownProviderProcessTree(
     throw new ProviderProcessExitUnprovenError({
       rootPid: input.rootPid,
       rootExited,
-      remainingDescendantPids:
-        forced.remainingDescendants?.map((descendant) => descendant.pid) ?? null,
+      remainingDescendants: forced.remainingDescendants,
       captureComplete: tree.captureComplete !== false,
       captureError: tree.captureError,
     });
