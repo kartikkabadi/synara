@@ -2857,6 +2857,66 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
     );
   });
 
+  it("retains a failed first start's cleanup for stop", async () => {
+    const runtime = createMockOpenCodeRuntime({ connectUnprovenTeardown: true });
+    const threadId = asThreadId("thread-startup-retained");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        const startExit = yield* Effect.exit(startFullAccess(adapter, threadId));
+        expect(Exit.isFailure(startExit)).toBe(true);
+        // There is no session context, but the unproven cleanup is still owned.
+        expect(yield* adapter.hasRetainedSession!(threadId)).toBe(true);
+        yield* adapter.stopSession(threadId);
+        expect(yield* adapter.hasRetainedSession!(threadId)).toBe(false);
+      }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
+    );
+  });
+
+  it("waits for a crash retirement before accepting stop", async () => {
+    const serverExit = Deferred.makeUnsafe<number>();
+    let abortStartedResolve!: () => void;
+    const abortStarted = new Promise<void>((resolve) => {
+      abortStartedResolve = resolve;
+    });
+    let abortGateResolve!: () => void;
+    const abortGate = new Promise<void>((resolve) => {
+      abortGateResolve = resolve;
+    });
+    const runtime = createMockOpenCodeRuntime({
+      serverExit: Deferred.await(serverExit),
+      scopeCloseError: new OpenCodeRuntimeError({
+        operation: "stopOpenCodeServerProcess",
+        detail: "Failed to prove OpenCode server process-tree exit: ps failed",
+      }),
+      abortBarrier: async () => {
+        abortStartedResolve();
+        await abortGate;
+      },
+    });
+    const threadId = asThreadId("thread-crash-in-flight");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        yield* startFullAccess(adapter, threadId);
+        Deferred.doneUnsafe(serverExit, Effect.succeed(17));
+        yield* Effect.promise(() => abortStarted);
+
+        // The watcher already marked the context stopped, but its cleanup is
+        // still running: Stop must wait instead of deleting the context.
+        const stopFiber = yield* adapter.stopSession(threadId).pipe(Effect.forkChild);
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+        expect(stopFiber.pollUnsafe()).toBeUndefined();
+
+        abortGateResolve();
+        const stopExit = yield* Effect.exit(Fiber.join(stopFiber));
+        expect(Exit.isSuccess(stopExit)).toBe(true);
+      }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
+    );
+  });
+
   it("keeps a failed retirement attached when the replacement cannot acquire", async () => {
     let connects = 0;
     const runtime = createMockOpenCodeRuntime({
