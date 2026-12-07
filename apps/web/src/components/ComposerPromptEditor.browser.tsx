@@ -431,6 +431,20 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expect(textRect(line, "123").left).toBeGreaterThan(textRect(line, "اختبار").left);
     });
 
+    it("honors a leading right-to-left mark in the prediction direction", async () => {
+      const marked = "\u200F123 tests";
+      await mountPredictionEditor({ singleLine, prediction: marked });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${marked}Tab`);
+      // The mark is a strong RTL character even though it is not a letter.
+      expect(getComputedStyle(overlay()!).direction).toBe("rtl");
+      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
+      const box = overlay()!.getBoundingClientRect();
+      // RTL right-aligns the line and puts the first logical run (the number) rightmost.
+      expect(box.right - textRect(line, "123").right).toBeLessThan(2);
+      expect(textRect(line, "123").left).toBeGreaterThan(textRect(line, "tests").left);
+    });
+
     it("keeps a Latin tail in reading order inside a right-to-left suggestion", async () => {
       const mixed = "أعد تشغيل integration tests";
       await mountPredictionEditor({ singleLine, prediction: mixed });
@@ -554,6 +568,25 @@ describe("ComposerPromptEditor prediction overlay", () => {
       }
     });
 
+    it("rejoins a split tail when the UI font narrows", async () => {
+      const suggestion = "Open the file composer-prediction-tab-chip.md";
+      await mountPredictionEditor({ singleLine, prediction: suggestion }, { width: 900 });
+      const { box, chip } = ghostParts();
+      const tail = box.querySelector<HTMLElement>("[data-prediction-tail]")!;
+      const tailText = textRect(tail, "composer-prediction-tab-chip.md").width;
+      // Just narrow enough that the default chip forces a split.
+      box.style.width = `${Math.ceil(tailText + chip.getBoundingClientRect().width - 4)}px`;
+      await expect.poll(() => tailRows()).toBeGreaterThan(1);
+
+      document.documentElement.style.setProperty("--app-font-size-ui", "4px");
+      try {
+        // Only the chip's font changed; its narrower run makes the full tail fit.
+        await expect.poll(() => tailRows()).toBe(1);
+      } finally {
+        document.documentElement.style.removeProperty("--app-font-size-ui");
+      }
+    });
+
     it("keeps the editable line in view while the preview scrolls", async () => {
       const longSuggestion =
         "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
@@ -620,6 +653,29 @@ describe("ComposerPromptEditor prediction overlay", () => {
 
       await userEvent.keyboard("{PageDown}");
       await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+    });
+
+    it("leaves Ctrl+PageUp and Ctrl+PageDown for the tab shortcuts", async () => {
+      const longSuggestion =
+        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
+      const mounted = await mountPredictionEditor(
+        { singleLine, prediction: longSuggestion },
+        { width: 140 },
+      );
+      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
+      mounted.editor.focus();
+      await settleSelection();
+
+      for (const key of ["PageUp", "PageDown"]) {
+        const event = new KeyboardEvent("keydown", {
+          key,
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        mounted.editor.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(false);
+      }
     });
 
     it("moves a hyphenated final word with the chip instead of leaving a prefix", async () => {

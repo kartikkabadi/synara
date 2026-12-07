@@ -18,6 +18,12 @@ import { ShortcutKbd } from "./ui/kbd";
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const UNSPACED_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+/** Directional marks are strong characters for the bidi rule, but not letters. */
+const STRONG_MARK_DIRECTION: Readonly<Record<string, "ltr" | "rtl">> = {
+  "\u200E": "ltr", // left-to-right mark
+  "\u200F": "rtl", // right-to-left mark
+  "\u061C": "rtl", // Arabic letter mark
+};
 
 /**
  * Where the last word starts: the whole word for spaced text, or only the last glyph for
@@ -34,16 +40,28 @@ function predictionTailStart(suggestion: string): number {
 }
 
 /**
- * The suggestion's own direction: its first strong letter, as dir="auto" reads it. Computed
- * here because the tail carries its own dir, which the outer automatic scan skips.
+ * The first strong character's direction, as dir="auto" reads it: marks count, not only
+ * letters. The tail applies its direction as CSS, so the outer scan still sees its text.
  */
-function suggestionDirection(suggestion: string): "ltr" | "rtl" | null {
-  for (const character of suggestion) {
+function textDirection(text: string): "ltr" | "rtl" | null {
+  for (const character of text) {
+    const mark = STRONG_MARK_DIRECTION[character];
+    if (mark) return mark;
     const counts = countStrongLetters(character);
     if (counts.rtl > 0) return "rtl";
     if (counts.ltr > 0) return "ltr";
   }
   return null;
+}
+
+/** The fonts that decide the tail's width: the suggestion text's and the chip's. */
+function fontSignature(box: HTMLElement): string {
+  const chip = box.querySelector("kbd");
+  const textFont = getComputedStyle(box);
+  const chipFont = chip ? getComputedStyle(chip) : null;
+  return [textFont.fontSize, textFont.fontFamily, chipFont?.fontSize, chipFont?.fontFamily].join(
+    "|",
+  );
 }
 
 export function ComposerPredictionGhost({
@@ -54,16 +72,16 @@ export function ComposerPredictionGhost({
   className?: string | undefined;
 }) {
   const boxRef = useRef<HTMLDivElement>(null);
-  // The width the whole tail needed when it split, and the font it was measured in:
+  // The width the whole tail needed when it split, and the fonts it was measured in:
   // a font change invalidates that width.
-  const splitWidthRef = useRef<{ width: number; fontSize: string } | null>(null);
+  const splitWidthRef = useRef<{ width: number; font: string } | null>(null);
   // The tail is one unbreakable run while it fits the field; only a wider one splits.
   const [tailFit, setTailFit] = useState({ source: suggestion, split: false });
   const splitTail = tailFit.source === suggestion && tailFit.split;
 
   const tailStart = predictionTailStart(suggestion);
   const tailEnd = suggestion.trimEnd().length;
-  const direction = suggestionDirection(suggestion);
+  const direction = textDirection(suggestion.slice(tailStart, tailEnd));
   let glyphStart = tailEnd;
   for (const { index } of graphemeSegmenter.segment(suggestion.slice(tailStart, tailEnd))) {
     glyphStart = tailStart + index;
@@ -74,15 +92,15 @@ export function ComposerPredictionGhost({
     if (!box) return;
     const check = () => {
       if (box.clientWidth <= 0) return;
-      const fontSize = getComputedStyle(box).fontSize;
+      const font = fontSignature(box);
       if (!splitTail) {
         if (box.scrollWidth <= box.clientWidth + 1) return;
-        splitWidthRef.current = { width: box.scrollWidth, fontSize };
+        splitWidthRef.current = { width: box.scrollWidth, font };
         setTailFit({ source: suggestion, split: true });
         return;
       }
       const splitWidth = splitWidthRef.current;
-      if (!splitWidth || splitWidth.fontSize !== fontSize) {
+      if (!splitWidth || splitWidth.font !== font) {
         // The font changed since the split, so its width is stale: recheck the full
         // tail in the current font instead of waiting for the field to reach it.
         splitWidthRef.current = null;
@@ -96,13 +114,16 @@ export function ComposerPredictionGhost({
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(check);
     observer.observe(box);
+    // The chip's font can change without the box resizing, so watch it too.
+    const chip = box.querySelector("kbd");
+    if (chip) observer.observe(chip);
     return () => observer.disconnect();
   }, [suggestion, splitTail]);
 
   return (
     <div
       ref={boxRef}
-      dir={direction ?? "auto"}
+      dir="auto"
       className={cn(
         "pointer-events-none min-w-0 wrap-anywhere",
         COMPOSER_EDITOR_TYPOGRAPHY_CLASS_NAME,
@@ -116,8 +137,12 @@ export function ComposerPredictionGhost({
         <span data-prediction-tail="">
           {splitTail ? suggestion.slice(tailStart, glyphStart) : null}
           {/* Embed (not isolate) so the chip follows the final run's direction without
-              reordering a preceding Latin run in an RTL line. */}
-          <span dir="auto" className="whitespace-nowrap [unicode-bidi:embed]">
+              reordering a preceding Latin run in an RTL line. CSS direction keeps the
+              tail out of the bidi flow only, so the outer dir="auto" still scans it. */}
+          <span
+            className="whitespace-nowrap"
+            style={direction ? { direction, unicodeBidi: "embed" } : undefined}
+          >
             {suggestion.slice(splitTail ? glyphStart : tailStart, tailEnd)}
             {suggestion.slice(tailEnd)}
             <span className="ms-1.5 inline-flex h-[1lh] items-center align-top">
