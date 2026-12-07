@@ -254,6 +254,9 @@ export function makePiBashProcessSupervisor(
       }));
   const teardownProcessTree = options.teardownProcessTree ?? teardownProviderProcessTree;
   const activeProcesses = new Set<PiActiveProcess>();
+  // Retired shells whose worker identities could not be captured. They are not
+  // retried, but their unproven outcome must reach the session caller.
+  const unprovenTeardowns: Error[] = [];
   let configuredShellPath: string | undefined;
 
   const startTeardown = (active: PiActiveProcess): Promise<void> => {
@@ -272,8 +275,9 @@ export function makePiBashProcessSupervisor(
         ) {
           // The shell is gone and no snapshot can attribute its workers.
           // Retrying the vanished pid cannot succeed; release ownership
-          // without marking teardown proven.
+          // without marking teardown proven, and report it to the caller.
           activeProcesses.delete(active);
+          unprovenTeardowns.push(cause instanceof Error ? cause : new Error(String(cause)));
           Effect.runSync(
             Effect.logWarning("pi.subprocess.teardown_unproven", { pid: active.child.pid }),
           );
@@ -393,6 +397,9 @@ export function makePiBashProcessSupervisor(
       const failures = results.flatMap((result) =>
         result.status === "rejected" ? [result.reason] : [],
       );
+      // Unproven retirements are reported once: the pid is not retried, but the
+      // session must not claim a graceful stop while workers may survive.
+      failures.push(...unprovenTeardowns.splice(0));
       if (failures.length > 0) {
         throw new AggregateError(failures, "Failed to prove all Pi subprocess trees exited.");
       }

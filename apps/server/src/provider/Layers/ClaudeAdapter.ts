@@ -2858,6 +2858,24 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         failedStartupProcessOwners.delete(threadId);
       }
     });
+    const recoverFailedStartupProcess = (threadId: ThreadId, owner: ClaudeProcessOwner) =>
+      teardownFailedStartupProcess(threadId, owner).pipe(
+        // No retained identities and an exited root: the same scan cannot start
+        // succeeding. Drop the owner instead of blocking every later start.
+        Effect.catchIf(
+          (error) => owner.retainedTree === undefined && isExitedRootWithoutProof(error),
+          (error) =>
+            Effect.gen(function* () {
+              yield* Effect.logWarning("claude.session.failed_start_cleanup_unproven", {
+                threadId,
+                detail: error.message,
+              });
+              if (failedStartupProcessOwners.get(threadId) === owner) {
+                failedStartupProcessOwners.delete(threadId);
+              }
+            }),
+        ),
+      );
     const teardownFailedDiscoveryProcesses = () =>
       Effect.forEach(
         failedDiscoveryProcessOwners,
@@ -2867,6 +2885,15 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
               Effect.sync(() => {
                 failedDiscoveryProcessOwners.delete(owner);
               }),
+            ),
+            // Same recovery policy as failed startup owners: keep the entry
+            // only while its retained identities can still be rechecked.
+            Effect.catchIf(
+              (error) => owner.retainedTree === undefined && isExitedRootWithoutProof(error),
+              () =>
+                Effect.sync(() => {
+                  failedDiscoveryProcessOwners.delete(owner);
+                }),
             ),
           ),
         { discard: true },
@@ -7986,7 +8013,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         if (failedStartupProcessOwner) {
           // A prior createQuery failure may have happened after spawning. Do
           // not create another runtime until that orphan's exit is proven.
-          yield* teardownFailedStartupProcess(threadId, failedStartupProcessOwner);
+          yield* recoverFailedStartupProcess(threadId, failedStartupProcessOwner);
         }
         const existing = sessions.get(threadId);
         if (existing) {
@@ -7997,16 +8024,21 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             // A CLI that exited before teardown has no recoverable snapshot:
             // retrying cannot prove it. Retire the stopped session with the
             // cleanup recorded as unproven instead of blocking every start.
-            Effect.catchIf(isExitedRootWithoutProof, (error) =>
-              Effect.gen(function* () {
-                yield* Effect.logWarning("claude.session.stop_unproven_after_exit", {
-                  threadId,
-                  detail: error.message,
-                });
-                if (sessions.get(threadId) === existing) {
-                  sessions.delete(threadId);
-                }
-              }),
+            // A retained tree is different: its identities can still be
+            // rechecked, so keep the barrier when inspection is unavailable.
+            Effect.catchIf(
+              (error) =>
+                existing.processOwner.retainedTree === undefined && isExitedRootWithoutProof(error),
+              (error) =>
+                Effect.gen(function* () {
+                  yield* Effect.logWarning("claude.session.stop_unproven_after_exit", {
+                    threadId,
+                    detail: error.message,
+                  });
+                  if (sessions.get(threadId) === existing) {
+                    sessions.delete(threadId);
+                  }
+                }),
             ),
           );
         }
@@ -9569,7 +9601,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         threadId,
         Effect.gen(function* () {
           const failedOwner = failedStartupProcessOwners.get(threadId);
-          if (failedOwner) yield* teardownFailedStartupProcess(threadId, failedOwner);
+          if (failedOwner) yield* recoverFailedStartupProcess(threadId, failedOwner);
           const context = sessions.get(threadId);
           if (!context) {
             return;

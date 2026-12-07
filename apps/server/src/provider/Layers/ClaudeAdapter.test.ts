@@ -6715,6 +6715,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     } as unknown as ClaudeOwnedProcess;
     const layer = makeClaudeAdapterLive({
       spawnClaudeCodeProcess: () => ownedProcess,
+      captureProcessTree: async () => ({ descendants: [], captureComplete: false }),
       teardownProcessTree: async () => {
         throw new ProviderProcessExitUnprovenError({
           rootPid: 73_317,
@@ -6756,6 +6757,127 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(layer),
     );
+  });
+
+  it.effect("keeps a retained Claude tree when teardown inspection is unavailable", () => {
+    const query = new FakeClaudeQuery();
+    let createCalls = 0;
+    const ownedProcess = {
+      pid: 73_318,
+      exitCode: 0,
+      signalCode: null,
+    } as unknown as ClaudeOwnedProcess;
+    const layer = makeClaudeAdapterLive({
+      spawnClaudeCodeProcess: () => ownedProcess,
+      captureProcessTree: async () => ({
+        descendants: [{ pid: 73_319, command: "worker", startedAt: "worker-start" }],
+        captureComplete: true,
+      }),
+      teardownProcessTree: async () => {
+        throw new ProviderProcessExitUnprovenError({
+          rootPid: 73_318,
+          rootExited: true,
+          remainingDescendantPids: null,
+          captureComplete: false,
+        });
+      },
+      createQuery: (input) => {
+        createCalls += 1;
+        input.options.spawnClaudeCodeProcess?.({
+          command: "claude",
+          args: [],
+          env: {},
+          signal: new AbortController().signal,
+        });
+        return query;
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const input = {
+        threadId: THREAD_ID,
+        provider: "claudeAgent" as const,
+        runtimeMode: "full-access" as const,
+      };
+      yield* adapter.startSession(input);
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(adapter.stopSession(THREAD_ID))));
+
+      // The retained identities can still be inspected on a later attempt, so
+      // an unavailable inspection must not discard them and start a replacement.
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(adapter.startSession(input))));
+      assert.equal(createCalls, 1);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("recovers command discovery when its temporary process exited before capture", () => {
+    const query = new FakeClaudeQuery();
+    let spawnCalls = 0;
+    let teardownCalls = 0;
+    const ownedProcess = {
+      pid: 73_320,
+      exitCode: 0,
+      signalCode: null,
+      once: () => undefined,
+      removeListener: () => undefined,
+    } as unknown as ClaudeOwnedProcess;
+    const layer = makeClaudeAdapterLive({
+      spawnClaudeCodeProcess: () => {
+        spawnCalls += 1;
+        return ownedProcess;
+      },
+      captureProcessTree: async () => ({ descendants: [], captureComplete: false }),
+      teardownProcessTree: async () => {
+        teardownCalls += 1;
+        if (teardownCalls <= 2) {
+          throw new ProviderProcessExitUnprovenError({
+            rootPid: 73_320,
+            rootExited: true,
+            remainingDescendantPids: null,
+            captureComplete: false,
+          });
+        }
+        return { escalated: true, signalErrors: [] };
+      },
+      createQuery: (input) => {
+        input.options.spawnClaudeCodeProcess?.({
+          command: "claude",
+          args: [],
+          env: {},
+          signal: new AbortController().signal,
+        });
+        return query;
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const listCommands = adapter.listCommands;
+      if (!listCommands) {
+        assert.fail("Expected Claude adapter to support command discovery.");
+      }
+      const input = {
+        provider: "claudeAgent" as const,
+        cwd: "/tmp/project",
+        forceReload: true,
+      };
+
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(listCommands(input))));
+      // The dead owner had no retained identities: the retry failure retires
+      // it and a new temporary process can run instead of blocking forever.
+      const commands = yield* listCommands(input);
+      assert.isDefined(commands);
+      assert.equal(spawnCalls, 2);
+    }).pipe(Effect.provide(layer));
   });
 
   it.effect("retains an uninstalled Auto process through failed cleanup and explicit stop", () => {

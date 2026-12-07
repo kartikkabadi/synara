@@ -6904,12 +6904,16 @@ describe("CodexAppServerManager process teardown", () => {
     expect(closedEvents).toEqual(["session/closed"]);
   });
 
-  it("keeps known surviving workers across teardown retries", async () => {
+  it("rechecks surviving workers by identity across teardown retries", async () => {
     const teardownProcessTree = vi.fn(async () => ({ escalated: false, signalErrors: [] }));
-    let workerAlive = true;
+    const survivor = { pid: 42_426, command: "worker", startedAt: "worker-start" };
+    let inspection: { verified: boolean; survivors: Array<typeof survivor> } = {
+      verified: true,
+      survivors: [survivor],
+    };
     const manager = new CodexAppServerManager(undefined, {
       teardownProcessTree,
-      isProcessRunning: async () => workerAlive,
+      inspectProcessTree: async () => inspection,
     });
     const threadId = asThreadId("thread-stop-survivor-retry");
     const context = createStopContext(threadId, 42425);
@@ -6919,6 +6923,7 @@ describe("CodexAppServerManager process teardown", () => {
           rootPid: 42425,
           rootExited: true,
           remainingDescendantPids: [42_426],
+          remainingDescendants: [survivor],
           captureComplete: true,
         }),
       }),
@@ -6929,14 +6934,21 @@ describe("CodexAppServerManager process teardown", () => {
       }
     ).sessions.set(threadId, context);
 
-    // A retry after root exit scans nothing useful; the known survivor keeps
-    // the barrier until its identity is gone.
+    // A matching identity keeps the barrier.
     await expect(manager.stopSession(threadId)).rejects.toThrow(
       "Failed to prove Codex app-server process-tree exit",
     );
     expect(teardownProcessTree).not.toHaveBeenCalled();
 
-    workerAlive = false;
+    // A failed inspection is not evidence of absence either.
+    inspection = { verified: false, survivors: [] };
+    await expect(manager.stopSession(threadId)).rejects.toThrow(
+      "Failed to prove Codex app-server process-tree exit",
+    );
+    expect(teardownProcessTree).not.toHaveBeenCalled();
+
+    // Only a verified inspection without matching workers clears it.
+    inspection = { verified: true, survivors: [] };
     await manager.stopSession(threadId);
     expect(teardownProcessTree).toHaveBeenCalledOnce();
   });

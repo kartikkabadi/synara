@@ -117,7 +117,7 @@ import {
   teardownChildProcessTree,
   teardownProviderProcessTree,
 } from "./provider/supervisedProcessTeardown.ts";
-import { isProcessRunning } from "./platform/processTreeController.ts";
+import { inspectProcessTree } from "./platform/processTreeController.ts";
 import { ensureIsolatedScratchWorkspace, resolveScratchWorkspaceCwd } from "./scratchWorkspaces.ts";
 import { createLogger } from "./logger";
 import {
@@ -943,34 +943,25 @@ function spawnCodexAppServer(input: {
   );
 }
 
-function isPostExitTeardownUnproven(error: unknown): boolean {
+function findTeardownUnprovenError(error: unknown): ProviderProcessExitUnprovenError | undefined {
   let current: unknown = error;
   for (let depth = 0; current instanceof Error && depth < 8; depth += 1) {
-    if (current instanceof ProviderProcessExitUnprovenError) {
-      // Known survivors keep the replacement barrier and their identities in
-      // the stored error. Unknown or empty captures after root exit cannot be
-      // retried into proof, so they must not block recovery forever.
-      return (
-        current.rootExited &&
-        (current.remainingDescendantPids === null || current.remainingDescendantPids.length === 0)
-      );
-    }
-    current = current.cause;
-  }
-  return false;
-}
-
-function remainingDescendantPidsFromTeardownError(
-  error: unknown,
-): ReadonlyArray<number> | undefined {
-  let current: unknown = error;
-  for (let depth = 0; current instanceof Error && depth < 8; depth += 1) {
-    if (current instanceof ProviderProcessExitUnprovenError) {
-      return current.remainingDescendantPids ?? undefined;
-    }
+    if (current instanceof ProviderProcessExitUnprovenError) return current;
     current = current.cause;
   }
   return undefined;
+}
+
+function isPostExitTeardownUnproven(error: unknown): boolean {
+  const unproven = findTeardownUnprovenError(error);
+  if (unproven === undefined) return false;
+  // Known survivors keep the replacement barrier and their identities in the
+  // stored error. Unknown or empty captures after root exit cannot be retried
+  // into proof, so they must not block recovery forever.
+  return (
+    unproven.rootExited &&
+    (unproven.remainingDescendantPids === null || unproven.remainingDescendantPids.length === 0)
+  );
 }
 
 export function normalizeCodexModelSlug(
@@ -1335,7 +1326,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     | undefined;
   private readonly spawnAppServer: typeof spawnCodexAppServer;
   private readonly teardownProcessTree: typeof teardownProviderProcessTree;
-  private readonly isProcessRunning: (pid: number) => Promise<boolean>;
+  private readonly inspectProcessTree: typeof inspectProcessTree;
   private readonly taskCompleteFallbackGraceMs: number;
   private readonly discoverySessionIdleMs: number;
   private readonly authRevalidationTimeoutMs: number;
@@ -1390,7 +1381,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       };
       readonly spawnAppServer?: typeof spawnCodexAppServer;
       readonly teardownProcessTree?: typeof teardownProviderProcessTree;
-      readonly isProcessRunning?: (pid: number) => Promise<boolean>;
+      readonly inspectProcessTree?: typeof inspectProcessTree;
       readonly taskCompleteFallbackGraceMs?: number;
       readonly discoverySessionIdleMs?: number;
       readonly authRevalidationTimeoutMs?: number;
@@ -1402,7 +1393,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     this.agentGatewayMcp = options?.agentGatewayMcp;
     this.spawnAppServer = options?.spawnAppServer ?? spawnCodexAppServer;
     this.teardownProcessTree = options?.teardownProcessTree ?? teardownProviderProcessTree;
-    this.isProcessRunning = options?.isProcessRunning ?? isProcessRunning;
+    this.inspectProcessTree = options?.inspectProcessTree ?? inspectProcessTree;
     this.taskCompleteFallbackGraceMs = Math.max(0, options?.taskCompleteFallbackGraceMs ?? 750);
     this.discoverySessionIdleMs = Math.max(
       0,
@@ -3364,12 +3355,20 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     }
     if (context.teardownError) {
       // A retry starts after the root has exited, so a fresh scan cannot see
-      // the workers the last attempt listed. Keep the barrier while any of
-      // those identities is still alive.
-      const survivors = remainingDescendantPidsFromTeardownError(context.teardownError);
-      if (survivors !== undefined && survivors.length > 0) {
-        const alive = await Promise.all(survivors.map((pid) => this.isProcessRunning(pid)));
-        if (alive.some(Boolean)) {
+      // the workers the last attempt listed. Recheck those exact identities
+      // and keep the barrier unless a verified inspection finds none.
+      const unproven = findTeardownUnprovenError(context.teardownError);
+      const survivorPids = unproven?.remainingDescendantPids;
+      if (survivorPids !== null && survivorPids !== undefined && survivorPids.length > 0) {
+        const survivors = unproven?.remainingDescendants;
+        const inspection =
+          survivors !== undefined && survivors.length > 0
+            ? await this.inspectProcessTree({
+                descendants: [...survivors],
+                captureComplete: true,
+              })
+            : { verified: false, survivors: [] };
+        if (!inspection.verified || inspection.survivors.length > 0) {
           context.teardownFailed = true;
           throw context.teardownError;
         }
@@ -4373,6 +4372,18 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
         });
         if (context.stopPromise === stopPromise) {
           delete context.stopPromise;
+        }
+        // An exited root with no known survivors cannot be retried into
+        // proof. Retire the discovery entry so later discovery can spawn a
+        // replacement; known survivors keep the error and the barrier.
+        if (isPostExitTeardownUnproven(error)) {
+          log.warn("codex discovery cleanup unproven after exit; retiring discovery session", {
+            discoveryKey,
+          });
+          if (this.discoverySessions.get(discoveryKey) === context) {
+            this.discoverySessions.delete(discoveryKey);
+          }
+          return;
         }
         throw error;
       },

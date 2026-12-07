@@ -586,8 +586,12 @@ describe("Pi Bash process supervision", () => {
 
     abortController.abort();
     await expect(command).rejects.toThrow("aborted");
-    // The vanished pid is not retried forever; shutdown can finish without
-    // claiming the teardown was proven.
+    // The vanished pid is not retried forever, but the unproven cleanup is
+    // reported so the session cannot claim a graceful stop.
+    await expect(supervisor.teardownAll()).rejects.toThrow(
+      "Failed to prove all Pi subprocess trees exited.",
+    );
+    // The record was retired, so a later teardown has nothing to retry.
     await expect(supervisor.teardownAll()).resolves.toBeUndefined();
   });
 });

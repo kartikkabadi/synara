@@ -346,6 +346,7 @@ describe("Codex session startup failures", () => {
         rootPid: child.pid,
         rootExited: true,
         remainingDescendantPids: [42_425],
+        remainingDescendants: [{ pid: 42_425, command: "worker", startedAt: "worker-start" }],
         captureComplete: true,
       }),
     );

@@ -66,7 +66,6 @@ import { isOpenCodeV2Client, withOpenCodeV2Client } from "./openCodeV2Client.ts"
 import {
   captureProcessTree,
   inspectProcessTree,
-  isProcessRunning,
   type CapturedProcessTree,
 } from "../platform/processTreeController.ts";
 
@@ -121,6 +120,8 @@ export interface OpenCodeServerProcess {
    */
   readonly processTreeEvidence?: {
     readonly rootPid?: number;
+    /** True only after the owned child's exit was observed. */
+    rootExited?: boolean;
     current?: CapturedProcessTree;
   };
 }
@@ -193,21 +194,24 @@ function missingCliHint(cliSpec: OpenCodeCompatibleCliSpec, detail: string): str
 }
 
 // Union of identities: a fresh snapshot can miss a worker that exited before it
-// was read, and the retained snapshot can miss one started later. Incomplete
-// snapshots are never merged into proof.
+// was read, and the retained snapshot can miss one started later. The union is
+// proof only when the fresh teardown-time snapshot completed; a startup snapshot
+// alone can never certify that later workers are gone.
 function mergeCapturedProcessTrees(
   retained: CapturedProcessTree | undefined,
   fresh: CapturedProcessTree | undefined,
 ): CapturedProcessTree | undefined {
-  const complete = [retained, fresh].filter(
-    (tree): tree is CapturedProcessTree => tree !== undefined && tree.captureComplete !== false,
-  );
-  if (complete.length === 0) return retained ?? fresh;
+  const freshComplete = fresh !== undefined && fresh.captureComplete !== false;
   const byPid = new Map<number, CapturedProcessTree["descendants"][number]>();
-  for (const tree of complete) {
+  for (const tree of [retained, fresh]) {
+    if (tree === undefined) continue;
     for (const descendant of tree.descendants) byPid.set(descendant.pid, descendant);
   }
-  return { descendants: [...byPid.values()], captureComplete: true };
+  if (freshComplete) return { descendants: [...byPid.values()], captureComplete: true };
+  if (retained === undefined && fresh === undefined) return undefined;
+  // Keep the known identities for signalling and inspection, but never let
+  // teardown report success from them.
+  return { descendants: [...byPid.values()], captureComplete: false };
 }
 
 export const runOpenCodeSdk = <A>(
@@ -1389,12 +1393,54 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         }
 
         // Preserve process-tree evidence while the server is alive; a later
-        // post-exit scan cannot see reparented workers.
-        retainedTree = yield* Effect.tryPromise(() =>
-          captureServerProcessTree(Number(child.pid), { requireRoot: true }),
-        ).pipe(
-          Effect.map((tree) => (tree.captureComplete === false ? undefined : tree)),
-          Effect.orElseSucceed(() => undefined),
+        // post-exit scan cannot see reparented workers. Race the scan against
+        // the owned child's exit: readiness can resolve just before the CLI
+        // dies, and a dead URL must never be returned.
+        const exitedDuringCapture = child.exitCode.pipe(
+          Effect.mapError(
+            (cause) =>
+              new OpenCodeRuntimeError({
+                operation: "startOpenCodeServerProcess",
+                detail: `Failed to observe ${cliSpec.displayName} server exit during startup: ${openCodeRuntimeErrorDetail(cause)}`,
+                cause,
+              }),
+          ),
+          Effect.flatMap((code) =>
+            Effect.gen(function* () {
+              const stdout = redactStartupOutput(yield* Ref.get(stdoutRef));
+              const stderr = redactStartupOutput(yield* Ref.get(stderrRef));
+              const exitCode = Number(code);
+              return yield* new OpenCodeRuntimeError({
+                operation: "startOpenCodeServerProcess",
+                detail: formatOpenCodeServerStartupDetail({
+                  displayName: cliSpec.displayName,
+                  summary: `${cliSpec.displayName} server exited during startup (code: ${String(exitCode)}).`,
+                  binaryPath: input.binaryPath,
+                  args,
+                  readyPrefix: cliSpec.serverReadyPrefix,
+                  stdout,
+                  stderr,
+                }),
+                cause: {
+                  exitCode,
+                  stdout,
+                  stderr,
+                  binaryPath: input.binaryPath,
+                  args,
+                  readyPrefix: cliSpec.serverReadyPrefix,
+                },
+              });
+            }),
+          ),
+        );
+        retainedTree = yield* Effect.raceFirst(
+          Effect.tryPromise(() =>
+            captureServerProcessTree(Number(child.pid), { requireRoot: true }),
+          ).pipe(
+            Effect.map((tree) => (tree.captureComplete === false ? undefined : tree)),
+            Effect.orElseSucceed(() => undefined),
+          ),
+          exitedDuringCapture,
         );
         if (retainedTree) processTreeEvidence.current = retainedTree;
 
@@ -1488,6 +1534,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           // be handed to an acquirer even if scope cleanup cannot prove its
           // tree retired. It stays pooled so a replacement remains blocked.
           pooledServer.reusable = false;
+          if (pooledServer.server.processTreeEvidence) {
+            pooledServer.server.processTreeEvidence.rootExited = true;
+          }
           return pooledServerMutex.withPermit(
             Effect.gen(function* () {
               if (pooledServers.get(pooledServer.key) !== pooledServer) {
@@ -1563,25 +1612,23 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 ? () => observer.captureWithin(WINDOWS_CLEANUP_RECHECK_MS)
                 : undefined;
               const windowsOptions = captureWindowsChildren ? { captureWindowsChildren } : {};
-              const rootPid = evidence?.rootPid;
-              const rootRunning =
-                rootPid === undefined
-                  ? true
-                  : yield* Effect.promise(() => isProcessRunning(rootPid, windowsOptions));
+              // A failed OS probe is not root-exit evidence. Only the owned
+              // child's observed exit may open the replacement path.
+              const rootExited = evidence?.rootExited === true;
               const inspection =
                 evidence?.current === undefined
                   ? undefined
                   : yield* Effect.promise(() =>
                       inspectProcessTree(evidence.current!, windowsOptions),
                     );
-              if (rootRunning || inspection?.verified !== true || inspection.survivors.length > 0) {
+              if (!rootExited || inspection?.verified !== true || inspection.survivors.length > 0) {
                 return yield* new OpenCodeRuntimeError({
                   operation: "startOpenCodeServerProcess",
                   detail: `The previous ${(input.cliSpec ?? OPENCODE_CLI_SPEC).displayName} server at ${existing.server.url} exited and its process-tree cleanup is not proven; refusing to reuse it or start a replacement.`,
                 });
               }
-              // Every retained identity is gone: release the dead entry and
-              // let the caller start a fresh server under the same key.
+              // The root exit was observed and every retained identity is gone:
+              // release the dead entry and let the caller start a fresh server.
               yield* detachPooledServer(existing);
             } finally {
               observer?.dispose();
