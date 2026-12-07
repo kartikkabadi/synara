@@ -122,6 +122,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
   spawnUrls: Array<string>;
   spawnCwds?: Array<string | undefined>;
   spawnEnvironments?: Array<NodeJS.ProcessEnv | undefined>;
+  spawnDetached?: Array<boolean | undefined>;
   killUrls: Array<string>;
   processUrls?: Map<number, string>;
   readyPrefix?: string;
@@ -137,7 +138,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
     ChildProcessSpawner.ChildProcessSpawner,
     ChildProcessSpawner.make((command) => {
       const cmd = command as unknown as {
-        options?: { cwd?: string; env?: NodeJS.ProcessEnv };
+        options?: { cwd?: string; env?: NodeJS.ProcessEnv; detached?: boolean };
       };
       const index = state.spawnUrls.length;
       const url = `http://127.0.0.1:${59000 + index}`;
@@ -146,6 +147,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
       state.spawnUrls.push(url);
       state.spawnCwds?.push(cmd.options?.cwd);
       state.spawnEnvironments?.push(cmd.options?.env);
+      state.spawnDetached?.push(cmd.options?.detached);
       state.processUrls?.set(pid, url);
       state.onSpawn?.(url);
       const readyPrefix = state.readyPrefixes?.[index] ?? state.readyPrefix;
@@ -220,9 +222,11 @@ function openCodeRuntimePoolTestLayer(state: {
         findAvailablePort: () => Effect.succeed(59_000),
       },
       fetchImpl: legacyProbeResponse,
-      teardownProcessTree: async ({ rootPid, ownershipSnapshot }) => {
+      teardownProcessTree: async ({ rootPid, ownershipSnapshot, ownershipGroupPid }) => {
         if (ownershipSnapshot !== undefined) state.sawOwnershipSnapshot = true;
         state.ownershipTrees?.push(ownershipSnapshot);
+        const groupProof =
+          ownershipGroupPid !== undefined ? { ownershipGroupUsed: true as const } : {};
         const url = processUrls.get(rootPid);
         if (url) state.killUrls.push(url);
         if (url !== undefined && state.teardownCalls !== undefined) {
@@ -248,9 +252,10 @@ function openCodeRuntimePoolTestLayer(state: {
             signalErrors: [],
             capturedBeforeRootExit: false,
             ...(ownershipSnapshot !== undefined ? { ownershipSnapshotUsed: true } : {}),
+            ...groupProof,
           };
         }
-        return { escalated: false, signalErrors: [] };
+        return { escalated: false, signalErrors: [], ...groupProof };
       },
     }).pipe(Layer.provide(mockPooledOpenCodeServerSpawnerLayer({ ...state, processUrls }))),
     TestClock.layer(),
@@ -1640,7 +1645,7 @@ describe("OpenCodeRuntime local server pool", () => {
       unprovenUrls: new Map([["http://127.0.0.1:59000", Number.POSITIVE_INFINITY]]),
     };
 
-    await Effect.runPromise(
+    const outerExit = await Effect.runPromiseExit(
       Effect.scoped(
         Effect.gen(function* () {
           const runtime = yield* OpenCodeRuntime;
@@ -1682,6 +1687,7 @@ describe("OpenCodeRuntime local server pool", () => {
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
+    expect(Exit.isFailure(outerExit)).toBe(true);
   });
 
   it("does not block a start with a different effective provider home", async () => {
@@ -1691,7 +1697,7 @@ describe("OpenCodeRuntime local server pool", () => {
       unprovenUrls: new Map([["http://127.0.0.1:59000", Number.POSITIVE_INFINITY]]),
     };
 
-    await Effect.runPromise(
+    const outerExit = await Effect.runPromiseExit(
       Effect.scoped(
         Effect.gen(function* () {
           const runtime = yield* OpenCodeRuntime;
@@ -1724,6 +1730,7 @@ describe("OpenCodeRuntime local server pool", () => {
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
+    expect(Exit.isFailure(outerExit)).toBe(true);
   });
 
   it("retains the owned process tree for a teardown that starts after exit", async () => {
@@ -1760,7 +1767,7 @@ describe("OpenCodeRuntime local server pool", () => {
     };
     const sharedData = "/tmp/pr2475-shared-data";
 
-    await Effect.runPromise(
+    const outerExit = await Effect.runPromiseExit(
       Effect.scoped(
         Effect.gen(function* () {
           const runtime = yield* OpenCodeRuntime;
@@ -1811,6 +1818,7 @@ describe("OpenCodeRuntime local server pool", () => {
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
+    expect(Exit.isFailure(outerExit)).toBe(true);
   });
 
   it("clears a quarantine only after a later teardown proves the stop", async () => {
@@ -1875,7 +1883,7 @@ describe("OpenCodeRuntime local server pool", () => {
       isRunningEffects: [Effect.sync(() => serverRunning)],
     };
 
-    await Effect.runPromise(
+    const outerExit = await Effect.runPromiseExit(
       Effect.scoped(
         Effect.gen(function* () {
           const runtime = yield* OpenCodeRuntime;
@@ -1909,6 +1917,7 @@ describe("OpenCodeRuntime local server pool", () => {
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
+    expect(Exit.isFailure(outerExit)).toBe(true);
   });
 
   it("recovers a ready provider exit once its retained tree is proven", async () => {
@@ -1964,7 +1973,7 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
-  it("keeps an early server exit quarantined because a launch snapshot cannot cover startup", async () => {
+  it("recovers an early server exit once its process group is proven empty", async () => {
     const firstUrl = "http://127.0.0.1:59000";
     const state = {
       spawnUrls: [] as Array<string>,
@@ -1991,20 +2000,17 @@ describe("OpenCodeRuntime local server pool", () => {
           );
           expect(Exit.isFailure(firstExit)).toBe(true);
 
-          // The launch snapshot predates readiness, so a helper spawned during
-          // startup could be missed: it must not clear the quarantine.
+          // The owned process group outlives the root and is proven empty, so a
+          // fixed configuration can start again without a runtime restart.
           const secondScope = yield* Scope.make();
-          const secondExit = yield* Effect.exit(
-            runtime
-              .connectToOpenCodeServer({
-                binaryPath: "opencode",
-                cwd: "/repo",
-                poolIsolationKey: "synara-thread-early-b",
-              })
-              .pipe(Effect.provideService(Scope.Scope, secondScope)),
-          );
-          expect(Exit.isFailure(secondExit)).toBe(true);
-          expect(state.spawnUrls).toEqual([firstUrl]);
+          const second = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-early-b",
+            })
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+          expect(second.url).toBe("http://127.0.0.1:59001");
           yield* Scope.close(firstScope, Exit.void);
           yield* Scope.close(secondScope, Exit.void);
         }),
@@ -2024,7 +2030,7 @@ describe("OpenCodeRuntime local server pool", () => {
       ]),
     };
 
-    await Effect.runPromise(
+    const outerExit = await Effect.runPromiseExit(
       Effect.scoped(
         Effect.gen(function* () {
           const runtime = yield* OpenCodeRuntime;
@@ -2068,6 +2074,7 @@ describe("OpenCodeRuntime local server pool", () => {
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
+    expect(Exit.isFailure(outerExit)).toBe(true);
   });
 
   it("reuses an in-flight teardown proof after the waiting launch is canceled", async () => {
@@ -2397,7 +2404,7 @@ describe("OpenCodeRuntime local server pool", () => {
       onUnprovenTeardown: () => Deferred.doneUnsafe(teardownStarted, Effect.void),
     };
 
-    await Effect.runPromise(
+    const outerExit = await Effect.runPromiseExit(
       Effect.scoped(
         Effect.gen(function* () {
           const runtime = yield* OpenCodeRuntime;
@@ -2435,6 +2442,7 @@ describe("OpenCodeRuntime local server pool", () => {
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
+    expect(Exit.isFailure(outerExit)).toBe(true);
   });
 
   it("does not spawn or pool when an external OpenCode server URL is configured", async () => {
@@ -2654,6 +2662,7 @@ describe("OpenCodeRuntime local server pool", () => {
     const state = {
       spawnUrls: [] as Array<string>,
       spawnCwds: [] as Array<string | undefined>,
+      spawnDetached: [] as Array<boolean | undefined>,
       killUrls: [] as Array<string>,
     };
 
@@ -2679,6 +2688,11 @@ describe("OpenCodeRuntime local server pool", () => {
           expect(second.url).toBe("http://127.0.0.1:59001");
           expect(third.url).toBe(first.url);
           expect(state.spawnCwds).toEqual(["/repo/alpha", "/repo/beta"]);
+          // POSIX servers own a process group; Windows keeps the attached tree.
+          expect(state.spawnDetached).toEqual([
+            process.platform !== "win32",
+            process.platform !== "win32",
+          ]);
 
           yield* Scope.close(firstScope, Exit.void);
           yield* Scope.close(secondScope, Exit.void);

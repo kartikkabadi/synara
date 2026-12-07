@@ -64,7 +64,9 @@ import {
   teardownEffectProcessTree,
   teardownProviderProcessTree,
   prepareProviderProcessTeardown,
+  ownsProviderProcessGroup,
   type ProviderProcessTeardownPreparationOptions,
+  type SupervisedProcessTeardownResult,
 } from "./supervisedProcessTeardown.ts";
 import { isWindowsShellCommandMissingResult } from "../shell-command-detection.ts";
 import { parseOpenCodeReasoningOptions } from "./openCodeReasoningOptions.ts";
@@ -272,6 +274,17 @@ export interface OpenCodeRuntimeShape {
      */
     readonly poolIsolationKey?: string;
   }) => Effect.Effect<OpenCodeServerConnection, OpenCodeRuntimeError, Scope.Scope>;
+  /**
+   * Retries a retained unproven server teardown for this provider state.
+   * Resolves only when every pending proof has been proven.
+   */
+  readonly retryServerTeardown?: (input: {
+    readonly cliSpec?: OpenCodeCompatibleCliSpec;
+    readonly environment?: Readonly<Record<string, string>>;
+    readonly instanceId?: string;
+    readonly homeDir?: string;
+    readonly isolationRootDir?: string;
+  }) => Effect.Effect<void, OpenCodeRuntimeError>;
   readonly runOpenCodeCommand: (input: {
     readonly binaryPath: string;
     readonly cliSpec?: OpenCodeCompatibleCliSpec;
@@ -521,12 +534,32 @@ function retainUnprovenDescendants(
 }
 
 /**
+ * Accepts a post-exit teardown only when the evidence covers the server's
+ * lifetime: a POSIX process group is lifetime-scoped, while a retained snapshot
+ * at best covers startup. Windows has no enumerable group, so it keeps the
+ * conservative retained-snapshot recovery.
+ */
+function acceptsPostExitProof(
+  result: SupervisedProcessTeardownResult,
+  ownershipSnapshot: OwnershipSnapshot | null,
+  groupOwned: boolean,
+): boolean {
+  if (result.capturedBeforeRootExit !== false) return true;
+  if (groupOwned) return result.ownershipGroupUsed === true;
+  return result.ownershipSnapshotUsed === true && ownershipSnapshot?.afterReady === true;
+}
+
+/** The child owns its POSIX process group; Windows has no enumerable group. */
+function ownershipGroupPid(child: ChildProcessSpawner.ChildProcessHandle): number | undefined {
+  return ownsProviderProcessGroup() ? Number(child.pid) : undefined;
+}
+
+/**
  * Retries a detached server's teardown. Without retained ownership evidence the
  * proof is only valid while the root is alive, where a complete capture still
- * sees the real tree. A retained pre-exit snapshot can verify its identities
- * after the root exited, but only a snapshot taken at/after readiness covers the
- * whole startup interval: a launch snapshot cannot see a helper spawned between
- * launch and readiness. Survivors of every attempt are kept in the snapshot.
+ * sees the real tree. With a group, membership survives reparenting and covers
+ * the lifetime; retained snapshots are checked as well. Survivors of every
+ * attempt are kept in the snapshot.
  */
 function retryProviderTeardownProof(
   child: ChildProcessSpawner.ChildProcessHandle,
@@ -535,10 +568,12 @@ function retryProviderTeardownProof(
 ): Effect.Effect<boolean, OpenCodeRuntimeError> {
   return Effect.gen(function* () {
     const ownershipSnapshot = yield* Ref.get(ownershipSnapshotRef);
+    const groupPid = ownershipGroupPid(child);
     const running = yield* child.isRunning.pipe(Effect.orElseSucceed(() => false));
-    if (!running && ownershipSnapshot === null) return false;
+    if (!running && ownershipSnapshot === null && groupPid === undefined) return false;
     const result = yield* Effect.tryPromise({
-      try: () => teardownEffectProcessTree(child, teardownProcessTree, ownershipSnapshot?.tree),
+      try: () =>
+        teardownEffectProcessTree(child, teardownProcessTree, ownershipSnapshot?.tree, groupPid),
       catch: (cause) =>
         new OpenCodeRuntimeError({
           operation: "stopOpenCodeServerProcess",
@@ -546,11 +581,7 @@ function retryProviderTeardownProof(
           cause,
         }),
     }).pipe(Effect.tapError((error) => retainUnprovenDescendants(ownershipSnapshotRef, error)));
-    // A late snapshot alone is not proof; retained pre-exit identities are.
-    return (
-      result.capturedBeforeRootExit !== false ||
-      (result.ownershipSnapshotUsed === true && ownershipSnapshot?.afterReady === true)
-    );
+    return acceptsPostExitProof(result, ownershipSnapshot, groupPid !== undefined);
   });
 }
 
@@ -1140,6 +1171,8 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         {
           readonly prove: Effect.Effect<boolean, OpenCodeRuntimeError>;
           fiber?: Fiber.Fiber<boolean, never> | undefined;
+          /** Last reported failure, so shutdown can propagate it instead of a generic error. */
+          failure?: unknown;
         }
       >
     >();
@@ -1377,19 +1410,27 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         const remainingStartupBudget = Clock.currentTimeMillis.pipe(
           Effect.map((now) => Math.max(0, startupDeadline - now)),
         );
-        const captureOwnedProcessTree = (rootPid: number) =>
-          Effect.gen(function* () {
-            const remainingMs = yield* remainingStartupBudget;
-            if (remainingMs <= 0) return null;
-            return yield* captureOwnershipSnapshot(rootPid).pipe(
-              Effect.timeoutOption(remainingMs),
-              Effect.map(Option.getOrElse(() => null)),
-            );
-          });
         const preparedTeardown = yield* Effect.acquireRelease(
           Effect.sync(() => prepareProviderProcessTeardown(options, timeoutMs)),
           (prepared) => Effect.sync(() => prepared.dispose()),
         ).pipe(Effect.provideService(Scope.Scope, runtimeScope));
+        const captureOwnedProcessTree = (rootPid: number) =>
+          Effect.gen(function* () {
+            const remainingMs = yield* remainingStartupBudget;
+            if (remainingMs <= 0) return null;
+            const capture = preparedTeardown.captureOwnedProcessTree;
+            const scanned =
+              capture !== undefined
+                ? Effect.tryPromise({
+                    try: () => capture(rootPid, remainingMs),
+                    catch: (cause) => cause,
+                  }).pipe(Effect.catch(() => Effect.succeed(null)))
+                : captureOwnershipSnapshot(rootPid);
+            return yield* scanned.pipe(
+              Effect.timeoutOption(remainingMs),
+              Effect.map(Option.getOrElse(() => null)),
+            );
+          });
         const waitUntilReady = preparedTeardown.waitUntilReady;
         let remainingStartupTimeoutMs = timeoutMs;
         if (waitUntilReady) {
@@ -1423,6 +1464,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 Effect.acquireRelease(spawner.spawn(command), (child) =>
                   Effect.gen(function* () {
                     const ownershipSnapshot = yield* Ref.get(ownershipSnapshotRef);
+                    const groupPid = ownershipGroupPid(child);
                     const teardown = Effect.gen(function* () {
                       const result = yield* Effect.tryPromise({
                         try: async () => {
@@ -1431,6 +1473,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                               child,
                               preparedTeardown.teardownProcessTree,
                               ownershipSnapshot?.tree,
+                              groupPid,
                             );
                           } finally {
                             preparedTeardown.dispose();
@@ -1445,13 +1488,10 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                       });
                       // A snapshot taken after the root exited cannot prove that
                       // its reparented descendants are gone, even when the kill
-                      // succeeded. A launch snapshot never covers the whole
-                      // startup interval, so only a readiness snapshot can
-                      // support a post-exit proof.
+                      // succeeded. Only lifetime-scoped evidence (the owned
+                      // process group, or a Windows readiness snapshot) can.
                       if (
-                        result.capturedBeforeRootExit === false &&
-                        (result.ownershipSnapshotUsed !== true ||
-                          ownershipSnapshot?.afterReady !== true)
+                        !acceptsPostExitProof(result, ownershipSnapshot, groupPid !== undefined)
                       ) {
                         return yield* new OpenCodeRuntimeError({
                           operation: "stopOpenCodeServerProcess",
@@ -1478,6 +1518,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                           teardownProcessTree,
                           ownershipSnapshotRef,
                         ),
+                        failure: Cause.squash(closeExit.cause),
                       });
                       pendingTeardownProofs.set(serverStateIdentity, proofs);
                       // A finalizer cannot fail with a typed error; keep the
@@ -1492,7 +1533,10 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             {
               env: childEnv,
               ...(input.cwd ? { cwd: expandHomePath(input.cwd) } : {}),
-              detached: false,
+              // POSIX: own a process group so group membership survives root exit
+              // and can prove the whole server tree stopped. Windows keeps the
+              // attached launch its taskkill /T tree control depends on.
+              detached: ownsProviderProcessGroup(),
               killSignal: "SIGKILL",
               forceKillAfter: "1500 millis",
             },
@@ -1951,6 +1995,36 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             const closeExit = yield* Effect.exit(closePooledServer(pooledServer));
             if (Exit.isFailure(closeExit)) failures.push(closeExit.cause);
           }
+          // Detached entries left their proof here; shutdown cannot report a
+          // clean end while one of those provider trees is still unproven.
+          if (unretiredServerIdentities.size > 0) {
+            let propagated = false;
+            for (const proofs of pendingTeardownProofs.values()) {
+              for (const proof of proofs.values()) {
+                failures.push(
+                  Cause.die(
+                    proof.failure ??
+                      new OpenCodeRuntimeError({
+                        operation: "stopOpenCodeServerProcess",
+                        detail:
+                          "Runtime shutdown left a provider state without process-exit proof.",
+                      }),
+                  ),
+                );
+                propagated = true;
+              }
+            }
+            if (!propagated) {
+              failures.push(
+                Cause.die(
+                  new OpenCodeRuntimeError({
+                    operation: "stopOpenCodeServerProcess",
+                    detail: `Runtime shutdown left ${unretiredServerIdentities.size} provider state(s) without process-exit proof.`,
+                  }),
+                ),
+              );
+            }
+          }
           if (failures.length > 0) {
             return yield* Effect.failCause(
               failures.reduce((combined, cause) => Cause.combine(combined, cause)),
@@ -2254,9 +2328,22 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         );
       };
 
+    const retryServerTeardown: NonNullable<OpenCodeRuntimeShape["retryServerTeardown"]> = (input) =>
+      Effect.gen(function* () {
+        const stateIdentity = yield* pooledServerStateIdentity(input);
+        const gate = yield* stateIdentityGate(stateIdentity);
+        yield* gate.mutex.withPermit(
+          ensureProviderStateRetired(
+            stateIdentity,
+            (input.cliSpec ?? OPENCODE_CLI_SPEC).displayName,
+          ),
+        );
+      });
+
     return {
       startOpenCodeServerProcess,
       connectToOpenCodeServer,
+      retryServerTeardown,
       runOpenCodeCommand,
       createOpenCodeSdkClient,
       loadOpenCodeInventory,
