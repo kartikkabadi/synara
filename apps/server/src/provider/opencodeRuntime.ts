@@ -1025,7 +1025,12 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
     // A later start must not spawn a second server over the same provider state
     // until a retried teardown proves the old tree stopped.
     const unretiredServerIdentities = new Set<string>();
-    const pendingTeardownProofs = new Map<string, Effect.Effect<boolean, OpenCodeRuntimeError>>();
+    // Every outstanding unproven teardown per identity, deduped by process id and
+    // dropped once proven. The identity clears only when all of them prove.
+    const pendingTeardownProofs = new Map<
+      string,
+      Map<number, Effect.Effect<boolean, OpenCodeRuntimeError>>
+    >();
     const teardownProcessTree = options?.teardownProcessTree ?? teardownProviderProcessTree;
 
     const runOpenCodeCommand: OpenCodeRuntimeShape["runOpenCodeCommand"] = (input) =>
@@ -1200,10 +1205,12 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                   Effect.onError(() =>
                     Effect.sync(() => {
                       unretiredServerIdentities.add(serverStateIdentity);
-                      pendingTeardownProofs.set(
-                        serverStateIdentity,
+                      const proofs = pendingTeardownProofs.get(serverStateIdentity) ?? new Map();
+                      proofs.set(
+                        Number(child.pid),
                         retryProviderTeardownProof(child, teardownProcessTree),
                       );
+                      pendingTeardownProofs.set(serverStateIdentity, proofs);
                     }),
                   ),
                   Effect.orDie,
@@ -1559,13 +1566,16 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             return existing;
           }
           if (unretiredServerIdentities.has(stateIdentity)) {
-            // Retry the retained proof. Only a successful teardown clears the
-            // quarantine; an exited root or another failure stays blocked.
-            const retry = pendingTeardownProofs.get(stateIdentity);
-            const proved =
-              retry !== undefined &&
-              (yield* retry.pipe(Effect.catchCause(() => Effect.succeed(false))));
-            if (!proved) {
+            // Retry every retained proof. Only when all of them succeed does the
+            // quarantine clear; an exited root or another failure stays blocked.
+            const proofs = pendingTeardownProofs.get(stateIdentity);
+            if (proofs !== undefined) {
+              for (const [pid, prove] of [...proofs]) {
+                const proved = yield* prove.pipe(Effect.catchCause(() => Effect.succeed(false)));
+                if (proved) proofs.delete(pid);
+              }
+            }
+            if (proofs === undefined || proofs.size > 0) {
               // Fail closed: the previous tree may still hold this provider state.
               return yield* new OpenCodeRuntimeError({
                 operation: "stopOpenCodeServerProcess",

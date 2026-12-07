@@ -179,15 +179,13 @@ function openCodeRuntimePoolTestLayer(state: {
   killUrls: Array<string>;
   readyPrefix?: string;
   serverExits?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
-  /** Server URL whose teardown cannot prove process-tree exit. */
-  unprovenUrl?: string;
-  /** How many teardowns of that URL stay unproven; unlimited when omitted. */
-  unprovenAttempts?: number;
+  /** Server URL -> remaining unproven teardowns (omit the value for unlimited). */
+  unprovenUrls?: ReadonlyMap<string, number>;
   /** Runs when the unproven teardown starts, so a test can await it deterministically. */
   onUnprovenTeardown?: () => void;
 }) {
   const processUrls = new Map<number, string>();
-  let remainingUnprovenAttempts = state.unprovenAttempts ?? Number.POSITIVE_INFINITY;
+  const remainingUnproven = new Map(state.unprovenUrls ?? []);
   return Layer.merge(
     makeOpenCodeRuntimeLive({
       netService: {
@@ -200,8 +198,9 @@ function openCodeRuntimePoolTestLayer(state: {
       teardownProcessTree: async ({ rootPid }) => {
         const url = processUrls.get(rootPid);
         if (url) state.killUrls.push(url);
-        if (url !== undefined && url === state.unprovenUrl && remainingUnprovenAttempts > 0) {
-          remainingUnprovenAttempts -= 1;
+        const remaining = url === undefined ? undefined : remainingUnproven.get(url);
+        if (url !== undefined && remaining !== undefined && remaining > 0) {
+          remainingUnproven.set(url, remaining - 1);
           state.onUnprovenTeardown?.();
           throw new ProviderProcessExitUnprovenError({
             rootPid,
@@ -1598,7 +1597,7 @@ describe("OpenCodeRuntime local server pool", () => {
     const state = {
       spawnUrls: [] as Array<string>,
       killUrls: [] as Array<string>,
-      unprovenUrl: "http://127.0.0.1:59000",
+      unprovenUrls: new Map([["http://127.0.0.1:59000", Number.POSITIVE_INFINITY]]),
     };
 
     await Effect.runPromise(
@@ -1642,7 +1641,7 @@ describe("OpenCodeRuntime local server pool", () => {
     const state = {
       spawnUrls: [] as Array<string>,
       killUrls: [] as Array<string>,
-      unprovenUrl: "http://127.0.0.1:59000",
+      unprovenUrls: new Map([["http://127.0.0.1:59000", Number.POSITIVE_INFINITY]]),
     };
 
     await Effect.runPromise(
@@ -1684,7 +1683,7 @@ describe("OpenCodeRuntime local server pool", () => {
     const state = {
       spawnUrls: [] as Array<string>,
       killUrls: [] as Array<string>,
-      unprovenUrl: "http://127.0.0.1:59000",
+      unprovenUrls: new Map([["http://127.0.0.1:59000", Number.POSITIVE_INFINITY]]),
     };
     const sharedData = "/tmp/pr2475-shared-data";
 
@@ -1745,8 +1744,7 @@ describe("OpenCodeRuntime local server pool", () => {
     const state = {
       spawnUrls: [] as Array<string>,
       killUrls: [] as Array<string>,
-      unprovenUrl: "http://127.0.0.1:59000",
-      unprovenAttempts: 2,
+      unprovenUrls: new Map([["http://127.0.0.1:59000", 2]]),
     };
 
     await Effect.runPromise(
@@ -1799,7 +1797,7 @@ describe("OpenCodeRuntime local server pool", () => {
     const state = {
       spawnUrls: [] as Array<string>,
       killUrls: [] as Array<string>,
-      unprovenUrl: "http://127.0.0.1:59000",
+      unprovenUrls: new Map([["http://127.0.0.1:59000", Number.POSITIVE_INFINITY]]),
       serverRunning: false,
     };
 
@@ -1834,6 +1832,64 @@ describe("OpenCodeRuntime local server pool", () => {
           expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
           expect(state.killUrls).toEqual(["http://127.0.0.1:59000"]);
           yield* Scope.close(secondScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
+  it("keeps a quarantine until every unproven teardown proves", async () => {
+    const firstUrl = "http://127.0.0.1:59000";
+    const secondUrl = "http://127.0.0.1:59001";
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrls: new Map([
+        [firstUrl, Number.POSITIVE_INFINITY],
+        [secondUrl, 1],
+      ]),
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          const secondScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-pair-a",
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-pair-b",
+            })
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+
+          // Two distinct server trees fail to prove their exit under one identity.
+          const firstClose = yield* Effect.exit(Scope.close(firstScope, Exit.void));
+          expect(Exit.isFailure(firstClose)).toBe(true);
+          const secondClose = yield* Effect.exit(Scope.close(secondScope, Exit.void));
+          expect(Exit.isFailure(secondClose)).toBe(true);
+
+          // The retry proves only the second tree: the first must keep it blocked.
+          const retryScope = yield* Scope.make();
+          const retryExit = yield* Effect.exit(
+            runtime
+              .connectToOpenCodeServer({
+                binaryPath: "opencode",
+                cwd: "/repo",
+                poolIsolationKey: "synara-thread-pair-c",
+              })
+              .pipe(Effect.provideService(Scope.Scope, retryScope)),
+          );
+          expect(Exit.isFailure(retryExit)).toBe(true);
+          expect(state.spawnUrls).toEqual([firstUrl, secondUrl]);
+          yield* Scope.close(retryScope, Exit.void);
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
@@ -1901,7 +1957,7 @@ describe("OpenCodeRuntime local server pool", () => {
     const state = {
       spawnUrls: [] as Array<string>,
       killUrls: [] as Array<string>,
-      unprovenUrl: "http://127.0.0.1:59000",
+      unprovenUrls: new Map([["http://127.0.0.1:59000", Number.POSITIVE_INFINITY]]),
       serverExits: [Deferred.await(serverExit)],
       onUnprovenTeardown: () => Deferred.doneUnsafe(teardownStarted, Effect.void),
     };
