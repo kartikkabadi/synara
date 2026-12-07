@@ -80,6 +80,29 @@ export interface ProviderProcessTeardownPreparationOptions {
   readonly createWindowsTeardownObserver?: () => TeardownProcessChildrenSnapshotObserver;
 }
 
+/**
+ * Creates one bounded Windows snapshot observer for a teardown owner, or none
+ * on other platforms. Provider adapters use the same observer for a pre-close
+ * capture and every later proof inspection.
+ */
+export function createProviderTeardownSnapshotObserver():
+  | TeardownProcessChildrenSnapshotObserver
+  | undefined {
+  return process.platform === "win32" ? createWindowsTeardownProcessSnapshotObserver() : undefined;
+}
+
+/** Owns one observer for the duration of `use`, disposing it afterwards. */
+export function withProviderTeardownSnapshotObserver<A, E>(
+  enabled: boolean,
+  use: (observer: TeardownProcessChildrenSnapshotObserver | undefined) => Effect.Effect<A, E>,
+): Effect.Effect<A, E> {
+  return Effect.acquireUseRelease(
+    Effect.sync(() => (enabled ? createProviderTeardownSnapshotObserver() : undefined)),
+    use,
+    (observer) => Effect.sync(() => observer?.dispose()),
+  );
+}
+
 /** Owns platform preparation before process spawn until its teardown settles. */
 export function prepareProviderProcessTeardown(
   options: ProviderProcessTeardownPreparationOptions = {},
@@ -294,11 +317,15 @@ export async function teardownProviderProcessTree(
 
   const platform = dependencies.platform ?? process.platform;
   const processTreeKiller = dependencies.processTreeKiller ?? defaultProcessTreeKiller;
+  // A borrowed observer stays authoritative for inspection and liveness even
+  // when the caller already captured the tree: passing a capture override alone
+  // would otherwise fall back to a fresh PowerShell/CIM worker per proof check.
   const windowsObserver =
     platform === "win32" &&
-    dependencies.captureProcessTree === undefined &&
     dependencies.inspectProcessTree === undefined &&
-    dependencies.processTreeKiller === undefined
+    dependencies.processTreeKiller === undefined &&
+    (dependencies.captureProcessTree === undefined ||
+      dependencies.windowsProcessSnapshotObserver !== undefined)
       ? (dependencies.windowsProcessSnapshotObserver ??
         createWindowsTeardownProcessSnapshotObserver())
       : null;

@@ -99,6 +99,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   public getContextUsageCalls = 0;
   public getContextUsageDetails: Array<"summary" | "full" | undefined> = [];
   public iteratorNextCalls = 0;
+  public iteratorReturnCalls = 0;
   private contextUsageResponse: SDKControlGetContextUsageResponse | undefined;
   private contextUsageNeverResolves = false;
   public closeCalls = 0;
@@ -258,6 +259,7 @@ class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
       // `next()` does, so a consumer that awaits it while Claude is idle waits until
       // something else (close, a message) settles that read.
       return: async () => {
+        this.iteratorReturnCalls += 1;
         await this.pendingNext?.catch(() => undefined);
         return { done: true, value: undefined };
       },
@@ -6452,7 +6454,9 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     const layer = makeClaudeAdapterLive({
       spawnClaudeCodeProcess: () => ownedProcess,
       captureProcessTree: async (pid) => {
-        order.push(`capture:${pid}:closeCalls=${query.closeCalls}`);
+        order.push(
+          `capture:${pid}:closeCalls=${query.closeCalls}:returns=${query.iteratorReturnCalls}`,
+        );
         return { descendants: [], captureComplete: true };
       },
       teardownProcessTree: async (input, dependencies) => {
@@ -6512,9 +6516,9 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
       assert.equal(query.closeCalls, 1);
       assert.equal(teardownCalls, 1);
-      // The tree is captured while the query still owns the CLI, and teardown
-      // reuses that retained snapshot.
-      assert.deepEqual(order, ["capture:73311:closeCalls=0", "teardown"]);
+      // The tree is captured while the query still owns the CLI and before the
+      // message stream is interrupted, and teardown reuses that retained snapshot.
+      assert.deepEqual(order, ["capture:73311:closeCalls=0:returns=0", "teardown"]);
       assert.deepEqual(retainedTree, { descendants: [], captureComplete: true });
       assert.equal((yield* adapter.listSessions()).length, 1);
       assert.deepEqual(
@@ -6569,6 +6573,12 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
   it.effect("retains Claude ownership and retries when teardown proof fails", () => {
     const query = new FakeClaudeQuery();
     let teardownCalls = 0;
+    let captureCalls = 0;
+    const retainedTrees: unknown[] = [];
+    const capturedTree = {
+      descendants: [{ pid: 73_313, command: "worker", startedAt: "worker-start" }],
+      captureComplete: true,
+    };
     const ownedProcess = {
       pid: 73_312,
       exitCode: 0,
@@ -6576,8 +6586,13 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     } as unknown as ClaudeOwnedProcess;
     const layer = makeClaudeAdapterLive({
       spawnClaudeCodeProcess: () => ownedProcess,
-      teardownProcessTree: async () => {
+      captureProcessTree: async () => {
+        captureCalls += 1;
+        return capturedTree;
+      },
+      teardownProcessTree: async (input, dependencies) => {
         teardownCalls += 1;
+        retainedTrees.push(await dependencies?.captureProcessTree?.(input.rootPid));
         if (teardownCalls === 1) {
           throw new Error("rootExited=false; surviving process remains");
         }
@@ -6612,6 +6627,10 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
 
       yield* adapter.stopSession(THREAD_ID);
       assert.equal(teardownCalls, 2);
+      // The pre-close tree survives the failed attempt: no rescan of an exited
+      // root, and the retry proves exit against the same identities.
+      assert.equal(captureCalls, 1);
+      assert.deepEqual(retainedTrees, [capturedTree, capturedTree]);
       assert.equal((yield* adapter.listSessions()).length, 0);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
@@ -6762,6 +6781,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     const query = new FakeClaudeQuery();
     let spawnCalls = 0;
     let teardownCalls = 0;
+    const captureCloseCalls: number[] = [];
     const ownedProcess = {
       pid: 73_314,
       exitCode: null,
@@ -6773,6 +6793,10 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       spawnClaudeCodeProcess: () => {
         spawnCalls += 1;
         return ownedProcess;
+      },
+      captureProcessTree: async () => {
+        captureCloseCalls.push(query.closeCalls);
+        return { descendants: [], captureComplete: true };
       },
       teardownProcessTree: async () => {
         teardownCalls += 1;
@@ -6810,6 +6834,8 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       assert.isTrue(Exit.isFailure(yield* Effect.exit(listCommands(input))));
       assert.equal(spawnCalls, 1);
       assert.equal(teardownCalls, 1);
+      // The temporary query's tree is captured before its query is closed.
+      assert.deepEqual(captureCloseCalls, [0]);
 
       // The retry must fail while reaping the retained owner, before another
       // temporary process can be spawned.

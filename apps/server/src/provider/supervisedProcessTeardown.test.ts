@@ -73,6 +73,41 @@ describe("teardownProviderProcessTree", () => {
     }
   });
 
+  it("keeps the borrowed Windows observer when a retained capture is supplied", async () => {
+    const rootExit = deferred<void>();
+    const current = new Map();
+    const observer: TeardownProcessChildrenSnapshotObserver = {
+      capture: vi.fn(async () => current),
+      captureWithin: vi.fn(async () => current),
+      retryDelayMs: () => 0,
+      dispose: vi.fn(),
+    };
+    const signal = vi.spyOn(defaultProcessTreeKiller, "signal").mockImplementation(() => {
+      rootExit.resolve(undefined);
+    });
+    try {
+      const result = await teardownProviderProcessTree(
+        { rootPid: 91, rootExited: rootExit.promise, termGraceMs: 50, forceExitMs: 50 },
+        {
+          platform: "win32",
+          windowsProcessSnapshotObserver: observer,
+          captureProcessTree: async () => ({
+            descendants: [{ pid: 92, command: "worker.exe", startedAt: "worker-start" }],
+            captureComplete: true,
+          }),
+          ...deterministicClock(),
+        },
+      );
+      expect(result.escalated).toBe(false);
+      // The retained capture must not disable the observer used by liveness
+      // and every proof inspection.
+      expect(observer.captureWithin).toHaveBeenCalled();
+    } finally {
+      signal.mockRestore();
+      observer.dispose();
+    }
+  });
+
   it("keeps failed borrowed Windows snapshots unproven after the root exits", async () => {
     const observer: TeardownProcessChildrenSnapshotObserver = {
       capture: vi.fn(async () => null),

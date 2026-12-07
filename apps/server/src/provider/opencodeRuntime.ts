@@ -122,6 +122,8 @@ interface PooledOpenCodeServer {
   readonly scope: Scope.Closeable;
   readonly closeOnRelease: boolean;
   refCount: number;
+  /** False once the server root exits; the entry is never handed out again. */
+  reusable: boolean;
   idleCloseFiber: Fiber.Fiber<void, never> | null;
   exitWatchFiber: Fiber.Fiber<void, never> | null;
 }
@@ -1397,8 +1399,12 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       pooledServer: PooledOpenCodeServer,
     ) {
       const exitWatchFiber = yield* pooledServer.server.exitCode.pipe(
-        Effect.flatMap(() =>
-          pooledServerMutex.withPermit(
+        Effect.flatMap(() => {
+          // Observed before waiting for the pool lock: the dead entry must not
+          // be handed to an acquirer even if scope cleanup cannot prove its
+          // tree retired. It stays pooled so a replacement remains blocked.
+          pooledServer.reusable = false;
+          return pooledServerMutex.withPermit(
             Effect.gen(function* () {
               if (pooledServers.get(pooledServer.key) !== pooledServer) {
                 return;
@@ -1407,8 +1413,8 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               yield* Scope.close(pooledServer.scope, Exit.void);
               yield* detachPooledServer(pooledServer);
             }),
-          ),
-        ),
+          );
+        }),
         Effect.ignore,
         Effect.forkIn(pooledServerScope),
       );
@@ -1451,6 +1457,15 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           const key = pooledOpenCodeServerKey(pooledInput);
           const existing = pooledServers.get(key);
           if (existing) {
+            if (!existing.reusable) {
+              // Its root exited and scope cleanup did not prove the tree retired.
+              // Fail closed instead of handing out a dead server or starting a
+              // second one while the old process tree is unproven.
+              return yield* new OpenCodeRuntimeError({
+                operation: "startOpenCodeServerProcess",
+                detail: `The previous ${(input.cliSpec ?? OPENCODE_CLI_SPEC).displayName} server at ${existing.server.url} exited and its process-tree cleanup is not proven; refusing to reuse it or start a replacement.`,
+              });
+            }
             yield* cancelPooledServerIdleClose(existing);
             existing.refCount += 1;
             return existing;
@@ -1479,6 +1494,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 scope: serverScope,
                 closeOnRelease: pooledInput.poolIsolationKey !== undefined,
                 refCount: 1,
+                reusable: true,
                 idleCloseFiber: null,
                 exitWatchFiber: null,
               };

@@ -121,6 +121,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
   killUrls: Array<string>;
   processUrls?: Map<number, string>;
   readyPrefix?: string;
+  exitCodes?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
 }) {
   return Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
@@ -128,8 +129,9 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
       const cmd = command as unknown as {
         options?: { cwd?: string; env?: NodeJS.ProcessEnv };
       };
-      const url = `http://127.0.0.1:${59000 + state.spawnUrls.length}`;
-      const pid = 59_000 + state.spawnUrls.length;
+      const index = state.spawnUrls.length;
+      const url = `http://127.0.0.1:${59000 + index}`;
+      const pid = 59_000 + index;
       state.spawnUrls.push(url);
       state.spawnCwds?.push(cmd.options?.cwd);
       state.spawnEnvironments?.push(cmd.options?.env);
@@ -139,6 +141,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
           stdout: `${state.readyPrefix ?? OPENCODE_CLI_SPEC.serverReadyPrefix} on ${url}\n`,
           stderr: "",
           pid,
+          ...(state.exitCodes?.[index] ? { exitCode: state.exitCodes[index] } : {}),
           kill: () =>
             Effect.sync(() => {
               state.killUrls.push(url);
@@ -167,6 +170,8 @@ function openCodeRuntimePoolTestLayer(state: {
   spawnEnvironments?: Array<NodeJS.ProcessEnv | undefined>;
   killUrls: Array<string>;
   readyPrefix?: string;
+  exitCodes?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
+  teardown?: (rootPid: number) => Promise<{ escalated: boolean; signalErrors: Error[] }>;
 }) {
   const processUrls = new Map<number, string>();
   return Layer.merge(
@@ -179,6 +184,7 @@ function openCodeRuntimePoolTestLayer(state: {
       },
       fetchImpl: legacyProbeResponse,
       teardownProcessTree: async ({ rootPid }) => {
+        if (state.teardown) return state.teardown(rootPid);
         const url = processUrls.get(rootPid);
         if (url) state.killUrls.push(url);
         return { escalated: false, signalErrors: [] };
@@ -1526,6 +1532,52 @@ describe("OpenCodeRuntime local server pool", () => {
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
+  });
+
+  it("never reuses a pooled server after its root exits with unproven cleanup", async () => {
+    const exit = Effect.runSync(Deferred.make<ChildProcessSpawner.ExitCode>());
+    const teardownStarted = Effect.runSync(Deferred.make<void>());
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      exitCodes: [Deferred.await(exit)],
+      teardown: async () => {
+        Effect.runSync(Deferred.succeed(teardownStarted, undefined));
+        throw new Error("process snapshot incomplete; root exited");
+      },
+    };
+
+    const outcome = await Effect.runPromiseExit(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          const first = yield* runtime
+            .connectToOpenCodeServer({ binaryPath: "opencode" })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+          expect(first.url).toBe("http://127.0.0.1:59000");
+
+          yield* Deferred.succeed(exit, 0 as ChildProcessSpawner.ExitCode);
+          yield* Deferred.await(teardownStarted);
+
+          // The dead entry is not reusable even though its scope cleanup failed,
+          // and no replacement may start while that cleanup is unproven.
+          const replacement = yield* runtime
+            .connectToOpenCodeServer({ binaryPath: "opencode" })
+            .pipe(Effect.exit);
+          expect(Exit.isFailure(replacement)).toBe(true);
+          if (Exit.isFailure(replacement)) {
+            const error = Cause.squash(replacement.cause);
+            expect(error).toBeInstanceOf(OpenCodeRuntimeError);
+            expect((error as OpenCodeRuntimeError).detail).toContain("cleanup is not proven");
+          }
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
+
+          yield* Scope.close(firstScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+    expect(Exit.isSuccess(outcome)).toBe(true);
   });
 
   it("isolates same-cwd owners and closes private servers immediately on release", async () => {
