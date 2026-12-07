@@ -482,19 +482,6 @@ export function pooledServerStateIdentity(input: {
   });
 }
 
-/**
- * Process ownership retained for a teardown that may start after the root
- * exited. `afterReady` records that the snapshot was taken once the server
- * finished starting: it covers the whole startup interval, but not children
- * spawned later in its lifetime. The tree accumulates every identity verified
- * during the server's life, so a retry never forgets a worker an earlier stop
- * found.
- */
-interface OwnershipSnapshot {
-  readonly tree: CapturedProcessTree;
-  readonly afterReady: boolean;
-}
-
 /** Union verified owned identities into the retained tree; a pid's latest identity wins. */
 function mergeOwnedDescendants(
   tree: CapturedProcessTree,
@@ -511,7 +498,7 @@ function mergeOwnedDescendants(
  * them too instead of clearing the quarantine from an older snapshot.
  */
 function retainUnprovenDescendants(
-  ownershipSnapshotRef: Ref.Ref<OwnershipSnapshot | null>,
+  ownershipSnapshotRef: Ref.Ref<CapturedProcessTree | null>,
   cause: unknown,
 ): Effect.Effect<void> {
   const unproven =
@@ -525,28 +512,22 @@ function retainUnprovenDescendants(
   if (unproven === null || remaining === null || remaining.length === 0) return Effect.void;
   return Ref.update(ownershipSnapshotRef, (current) =>
     current === null
-      ? {
-          tree: { descendants: [...remaining], captureComplete: unproven.captureComplete },
-          afterReady: false,
-        }
-      : { ...current, tree: mergeOwnedDescendants(current.tree, remaining) },
+      ? { descendants: [...remaining], captureComplete: unproven.captureComplete }
+      : mergeOwnedDescendants(current, remaining),
   );
 }
 
 /**
  * Accepts a post-exit teardown only when the evidence covers the server's
- * lifetime: a POSIX process group is lifetime-scoped, while a retained snapshot
- * at best covers startup. Windows has no enumerable group, so it keeps the
- * conservative retained-snapshot recovery.
+ * lifetime. A POSIX process group is lifetime-scoped; a retained snapshot only
+ * covers startup, so Windows (which has no enumerable group) stays blocked.
  */
 function acceptsPostExitProof(
   result: SupervisedProcessTeardownResult,
-  ownershipSnapshot: OwnershipSnapshot | null,
   groupOwned: boolean,
 ): boolean {
   if (result.capturedBeforeRootExit !== false) return true;
-  if (groupOwned) return result.ownershipGroupUsed === true;
-  return result.ownershipSnapshotUsed === true && ownershipSnapshot?.afterReady === true;
+  return groupOwned && result.ownershipGroupUsed === true;
 }
 
 /** The child owns its POSIX process group; Windows has no enumerable group. */
@@ -564,7 +545,7 @@ function ownershipGroupPid(child: ChildProcessSpawner.ChildProcessHandle): numbe
 function retryProviderTeardownProof(
   child: ChildProcessSpawner.ChildProcessHandle,
   teardownProcessTree: typeof teardownProviderProcessTree,
-  ownershipSnapshotRef: Ref.Ref<OwnershipSnapshot | null>,
+  ownershipSnapshotRef: Ref.Ref<CapturedProcessTree | null>,
 ): Effect.Effect<boolean, OpenCodeRuntimeError> {
   return Effect.gen(function* () {
     const ownershipSnapshot = yield* Ref.get(ownershipSnapshotRef);
@@ -573,7 +554,12 @@ function retryProviderTeardownProof(
     if (!running && ownershipSnapshot === null && groupPid === undefined) return false;
     const result = yield* Effect.tryPromise({
       try: () =>
-        teardownEffectProcessTree(child, teardownProcessTree, ownershipSnapshot?.tree, groupPid),
+        teardownEffectProcessTree(
+          child,
+          teardownProcessTree,
+          ownershipSnapshot ?? undefined,
+          groupPid,
+        ),
       catch: (cause) =>
         new OpenCodeRuntimeError({
           operation: "stopOpenCodeServerProcess",
@@ -581,7 +567,7 @@ function retryProviderTeardownProof(
           cause,
         }),
     }).pipe(Effect.tapError((error) => retainUnprovenDescendants(ownershipSnapshotRef, error)));
-    return acceptsPostExitProof(result, ownershipSnapshot, groupPid !== undefined);
+    return acceptsPostExitProof(result, groupPid !== undefined);
   });
 }
 
@@ -1353,7 +1339,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         const cliSpec = input.cliSpec ?? OPENCODE_CLI_SPEC;
         const serverStateIdentity = yield* pooledServerStateIdentity(input);
         // Pre-exit descendants retained for a teardown that may start after exit.
-        const ownershipSnapshotRef = yield* Ref.make<OwnershipSnapshot | null>(null);
+        const ownershipSnapshotRef = yield* Ref.make<CapturedProcessTree | null>(null);
 
         const hostname = input.hostname ?? DEFAULT_HOSTNAME;
         const port =
@@ -1472,7 +1458,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                             return await teardownEffectProcessTree(
                               child,
                               preparedTeardown.teardownProcessTree,
-                              ownershipSnapshot?.tree,
+                              ownershipSnapshot ?? undefined,
                               groupPid,
                             );
                           } finally {
@@ -1489,10 +1475,8 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                       // A snapshot taken after the root exited cannot prove that
                       // its reparented descendants are gone, even when the kill
                       // succeeded. Only lifetime-scoped evidence (the owned
-                      // process group, or a Windows readiness snapshot) can.
-                      if (
-                        !acceptsPostExitProof(result, ownershipSnapshot, groupPid !== undefined)
-                      ) {
+                      // process group) can.
+                      if (!acceptsPostExitProof(result, groupPid !== undefined)) {
                         return yield* new OpenCodeRuntimeError({
                           operation: "stopOpenCodeServerProcess",
                           detail: `Failed to prove ${cliSpec.displayName} server process-tree exit: the process snapshot was taken after the root exited.`,
@@ -1623,10 +1607,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         // reaches the readiness snapshot below. The scan is bounded by what is
         // left of the startup budget and runs after monitoring started.
         const launchSnapshot = yield* captureOwnedProcessTree(Number(child.pid));
-        yield* Ref.set(
-          ownershipSnapshotRef,
-          launchSnapshot === null ? null : { tree: launchSnapshot, afterReady: false },
-        );
+        yield* Ref.set(ownershipSnapshotRef, launchSnapshot);
         remainingStartupTimeoutMs = yield* remainingStartupBudget;
 
         const readyExit = yield* Effect.exit(
@@ -1762,13 +1743,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             detail: `${cliSpec.displayName} server exited during the post-readiness process scan.`,
           });
         }
-        yield* Ref.update(ownershipSnapshotRef, (current) => {
-          const tree = readinessSnapshot ?? current?.tree;
-          if (tree === undefined) return null;
-          // A failed readiness scan keeps the launch snapshot, which does not
-          // cover startup: never promote it to post-readiness evidence.
-          return { tree, afterReady: readinessSnapshot !== null };
-        });
+        // Keep the readiness scan when it worked; a failed scan leaves the
+        // launch snapshot, and neither is lifetime proof by itself.
+        yield* Ref.update(ownershipSnapshotRef, (current) => readinessSnapshot ?? current);
 
         return {
           url: readyOption.value,
