@@ -197,6 +197,8 @@ function createMockOpenCodeRuntime(options?: {
   readonly sessionUpdate?: (input: Record<string, unknown>) => Promise<unknown>;
   /** A finalizer on the caller's scope dies with this error during cleanup. */
   readonly scopeCloseError?: Error;
+  /** A finalizer on the caller's scope that can suspend cleanup. */
+  readonly scopeCloseBarrier?: Effect.Effect<void>;
   readonly connectUnprovenTeardown?: boolean;
   readonly connectBarrier?: Effect.Effect<void>;
   readonly abortBarrier?: () => Promise<void>;
@@ -372,6 +374,10 @@ function createMockOpenCodeRuntime(options?: {
         if (options?.scopeCloseError) {
           const scope = yield* Scope.Scope;
           yield* Scope.addFinalizer(scope, Effect.die(options.scopeCloseError));
+        }
+        if (options?.scopeCloseBarrier) {
+          const scope = yield* Scope.Scope;
+          yield* Scope.addFinalizer(scope, options.scopeCloseBarrier);
         }
         if (options?.onScopeClose) {
           const scope = yield* Scope.Scope;
@@ -2771,6 +2777,29 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
     );
   });
 
+  it("surfaces a failed retirement on a later stop", async () => {
+    const runtime = createMockOpenCodeRuntime({
+      scopeCloseError: new OpenCodeRuntimeError({
+        operation: "stopOpenCodeServerProcess",
+        detail: "Failed to prove OpenCode server process-tree exit: ps failed",
+      }),
+    });
+    const threadId = asThreadId("thread-restart-stop");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        yield* startFullAccess(adapter, threadId);
+        const restartExit = yield* Effect.exit(startFullAccess(adapter, threadId));
+        expect(Exit.isFailure(restartExit)).toBe(true);
+        // The retained context stays stopped, so a later Stop must surface the
+        // unproven teardown instead of deleting it and reporting success.
+        const stopExit = yield* Effect.exit(adapter.stopSession(threadId));
+        expect(Exit.isFailure(stopExit)).toBe(true);
+      }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
+    );
+  });
+
   it("keeps a failed start uncertain when its acquire could not prove a stop", async () => {
     const runtime = createMockOpenCodeRuntime({ connectUnprovenTeardown: true });
 
@@ -2806,6 +2835,61 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
     );
 
     expect(runtime.connectCalls).toHaveLength(1);
+  });
+
+  it("does not declare a startup rejection when the server is shared", async () => {
+    // No gateway connection: the pooled server is shared, so releasing the
+    // session lease is not evidence that its process stopped.
+    const runtime = createMockOpenCodeRuntime({
+      sessionCreateError: new Error("session create failed"),
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        const error = yield* Effect.flip(
+          startFullAccess(adapter, asThreadId("thread-startup-shared")),
+        );
+        expect(error).toMatchObject({ _tag: "ProviderAdapterProcessError" });
+        expect((error as { reason?: string }).reason).toBeUndefined();
+      }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
+    );
+  });
+
+  it("finishes failed-start cleanup when the start is interrupted", async () => {
+    const barrierStarted = Deferred.makeUnsafe<void>();
+    const releaseBarrier = Deferred.makeUnsafe<void>();
+    let closed = 0;
+    const runtime = createMockOpenCodeRuntime({
+      sessionCreateError: new Error("session create failed"),
+      scopeCloseBarrier: Effect.gen(function* () {
+        yield* Deferred.succeed(barrierStarted, undefined);
+        yield* Deferred.await(releaseBarrier);
+        yield* Effect.sync(() => {
+          closed += 1;
+        });
+      }),
+    });
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        const startFiber = yield* startFullAccess(
+          adapter,
+          asThreadId("thread-interrupted-cleanup"),
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(barrierStarted);
+        // The close may wait on the pool mutex: an interrupt must not abort it
+        // after Effect has already marked the scope closed.
+        const interrupting = yield* Fiber.interrupt(startFiber).pipe(Effect.forkChild);
+        // Let the interrupt reach the suspended cleanup before it can resume.
+        yield* Effect.forEach([1, 2, 3], () => Effect.yieldNow, { discard: true });
+        yield* Deferred.succeed(releaseBarrier, undefined);
+        yield* Fiber.join(interrupting);
+      }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
+    );
+
+    expect(closed).toBe(1);
   });
 
   it("closes the private server scope and revokes its lease when startup is interrupted", async () => {

@@ -279,6 +279,8 @@ interface OpenCodeSessionContext extends OpenCodeMessageState<Part> {
   activeAgent: string | undefined;
   activeVariant: string | undefined;
   readonly stopped: Ref.Ref<boolean>;
+  /** Set when retirement could not prove the server tree stopped; cleared only by deletion. */
+  retirementFailure?: Cause.Cause<never>;
   readonly eventsAbortController: AbortController;
   readonly eventsReady: Deferred.Deferred<void>;
   nativeTranscriptNeedsReconciliation: boolean;
@@ -4346,7 +4348,8 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             );
             if (Exit.isFailure(retireExit)) {
               // Keep the context owned: its event consumers and server scope may
-              // still need cleanup, and stopSession must still reach it.
+              // still need cleanup, and a later Stop must surface this failure.
+              existing.retirementFailure = retireExit.cause;
               if (Cause.hasInterrupts(retireExit.cause)) {
                 return yield* Effect.failCause(retireExit.cause);
               }
@@ -4376,6 +4379,9 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             });
           }
           const poolIsolationKey = agentGatewayConnection ? randomUUID() : undefined;
+          // Only a private (closeOnRelease) pooled server is torn down by the
+          // session scope. Releasing a shared server lease is not exit proof.
+          const sessionOwnsServerProcess = poolIsolationKey !== undefined;
 
           let sessionScopeTransferred = false;
           const installed = yield* Effect.acquireUseRelease(
@@ -4534,7 +4540,12 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                   // rejection only once the server tree is proven stopped. The
                   // failed acquire can own an unproven teardown even when this
                   // session scope closes cleanly, so inspect its whole cause too.
-                  const stopped = yield* Effect.exit(Scope.close(sessionScope, Exit.void));
+                  // The close runs the release finalizer, which may wait for the
+                  // pool mutex. An interrupt there would leak the pool lease: the
+                  // scope is already marked closed and would never run it again.
+                  const stopped = yield* Effect.uninterruptible(
+                    Effect.exit(Scope.close(sessionScope, Exit.void)),
+                  );
                   const teardownUnproven = causeHasUnprovenTeardown(startedExit.cause);
                   if (Exit.isFailure(stopped) || teardownUnproven) {
                     yield* Effect.logError(
@@ -4551,7 +4562,9 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                   return yield* toAdapterProcessError(
                     input.threadId,
                     startError,
-                    Exit.isSuccess(stopped) && !teardownUnproven ? "startup-failed" : undefined,
+                    Exit.isSuccess(stopped) && !teardownUnproven && sessionOwnsServerProcess
+                      ? "startup-failed"
+                      : undefined,
                   );
                 }
 
@@ -5157,6 +5170,11 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         function* (threadId) {
           const context = sessions.get(threadId);
           if (!context) return;
+          if (context.retirementFailure !== undefined) {
+            // A later Stop must not report success for a retirement that could
+            // not prove the server tree stopped.
+            return yield* Effect.failCause(context.retirementFailure);
+          }
           const wasStopped = yield* Ref.get(context.stopped);
           yield* stopOpenCodeContextTree(
             context,
