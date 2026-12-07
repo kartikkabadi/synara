@@ -1920,7 +1920,11 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           );
           return;
         }
-        sessions.delete(context.session.threadId);
+        if (sessions.get(context.session.threadId) === context) {
+          // A restart may have installed a replacement during the release; the
+          // old watcher must never delete it.
+          sessions.delete(context.session.threadId);
+        }
       });
 
       const emitAssistantTextDelta = Effect.fn("emitAssistantTextDelta")(function* (
@@ -4354,6 +4358,23 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           // leave the stopped context reachable for a later Stop.
           let retiringContext: OpenCodeSessionContext | undefined;
           if (existing) {
+            // A previous retire may have failed after the context was already
+            // marked stopped. Retry its server teardown before replacing it, or
+            // a different data directory would let the old tree stay behind.
+            if (existing.retirementFailure !== undefined) {
+              const retried =
+                existing.serverInput !== undefined &&
+                openCodeRuntime.retryServerTeardown !== undefined
+                  ? yield* Effect.exit(openCodeRuntime.retryServerTeardown(existing.serverInput))
+                  : undefined;
+              if (retried === undefined || Exit.isFailure(retried)) {
+                return yield* toAdapterProcessError(
+                  input.threadId,
+                  Cause.squash(existing.retirementFailure),
+                );
+              }
+              existing.retirementFailure = undefined;
+            }
             // The previous session is being retired, not resumed. Never start a
             // replacement server while the old tree may still run: an unproven
             // teardown fails this start instead of being logged and abandoned.
