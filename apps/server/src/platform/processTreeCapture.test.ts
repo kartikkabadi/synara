@@ -29,8 +29,9 @@ describe("asynchronous POSIX process capture", () => {
       await vi.runAllTimersAsync();
       const tree = await pending;
       expect(scan).toHaveBeenCalledTimes(Math.min(failures + 1, 3));
+      // Each scan is capped by the shared timeout; the retries share the total budget.
       expect(scan.mock.calls.map((call) => call[2].timeout)).toEqual(
-        [5_000, 4_950, 4_850].slice(0, scan.mock.calls.length),
+        [1_000, 1_000, 1_000].slice(0, scan.mock.calls.length),
       );
       expect(tree).toEqual(
         failures === 3
@@ -43,7 +44,7 @@ describe("asynchronous POSIX process capture", () => {
     },
   );
 
-  it("does not retry after the shared scan budget is exhausted", async () => {
+  it("bounds the retries by the shared scan budget", async () => {
     vi.useFakeTimers();
     const scan = vi
       .spyOn(processRuntime, "execProcessFile")
@@ -61,7 +62,8 @@ describe("asynchronous POSIX process capture", () => {
       });
     const pending = captureProcessTree(100, { platform: "darwin" });
     await vi.runAllTimersAsync();
-    expect(scan).toHaveBeenCalledTimes(1);
+    // The first scan spends the shared timeout, the second only the remainder.
+    expect(scan.mock.calls.map((call) => call[2].timeout)).toEqual([1_000, 950]);
     await expect(pending).resolves.toEqual({
       descendants: [],
       captureComplete: false,

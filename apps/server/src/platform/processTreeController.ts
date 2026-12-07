@@ -125,7 +125,10 @@ export function collectDescendantProcesses(
 
 const PROCESS_TABLE_SCAN_ARGS = ["-eo", "pid=,ppid=,lstart=,command="] as const;
 
-const ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS = 5_000;
+// Same total budget as the previous bounded async capture: each scan is capped by
+// the shared timeout, and the retries share the sum of the configured attempts.
+const ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS =
+  PROCESS_TREE_SCAN_TIMEOUT_MS * PROCESS_TREE_CAPTURE_ATTEMPTS;
 
 function processTableScanOptions(timeout = PROCESS_TREE_SCAN_TIMEOUT_MS) {
   return {
@@ -392,11 +395,11 @@ export async function captureProcessTree(
   if (platform !== "win32") {
     if (options.processTreeKiller) return options.processTreeKiller.capture(rootPid);
     const deadline = Date.now() + ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS;
-    let snapshot = await captureProcessChildrenMap(ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS);
+    let snapshot = await captureProcessChildrenMap(PROCESS_TREE_SCAN_TIMEOUT_MS);
     for (const delay of [50, 100]) {
       if (typeof snapshot !== "string" || Date.now() + delay >= deadline) break;
       await new Promise<void>((resolve) => setTimeout(resolve, delay));
-      const remainingMs = deadline - Date.now();
+      const remainingMs = Math.min(PROCESS_TREE_SCAN_TIMEOUT_MS, deadline - Date.now());
       if (remainingMs <= 0) break;
       snapshot = await captureProcessChildrenMap(remainingMs);
     }
