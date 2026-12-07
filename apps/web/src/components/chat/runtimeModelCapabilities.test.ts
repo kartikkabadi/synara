@@ -5,7 +5,10 @@ import { providerModelSupportsAutoRuntimeMode } from "../../lib/runtimeMode";
 import { mergeDynamicModelOptions, type ProviderOptions } from "../../providerModelOptions";
 import { getComposerProviderState } from "./composerProviderRegistry";
 import { getComposerTraitSelection, resolveComposerOrderedEffortLadder } from "./composerTraits";
-import { resolveRuntimeModelDescriptor } from "./runtimeModelCapabilities";
+import {
+  resolveOpenCodeVariantKey,
+  resolveRuntimeModelDescriptor,
+} from "./runtimeModelCapabilities";
 
 describe("resolveRuntimeModelDescriptor", () => {
   it("matches a Claude model by its resolved canonical id", () => {
@@ -200,5 +203,45 @@ describe("runtime reasoning semantics", () => {
     expect(selection.reasoningControl.activeKind).toBe("mode");
     expect(selection.reasoningControl.activeLevelValue).toBeNull();
     expect(resolveComposerOrderedEffortLadder(selection)).toBeNull();
+  });
+});
+
+describe("resolveOpenCodeVariantKey", () => {
+  const runtimeModel: ProviderModelDescriptor = {
+    slug: "openai/gpt-5.6",
+    name: "GPT-5.6",
+    supportedReasoningEfforts: [
+      { value: "fast", label: "Fast", kind: "level", rank: 5, apiEffortValue: "high" },
+      { value: "deep", label: "Deep", kind: "level", rank: 6, apiEffortValue: "xhigh" },
+    ],
+    defaultReasoningEffort: "deep",
+  };
+
+  it("maps a saved inner effort to its variant key", () => {
+    expect(resolveOpenCodeVariantKey("high", runtimeModel)).toBe("fast");
+  });
+
+  it("keeps a saved variant key unchanged", () => {
+    expect(resolveOpenCodeVariantKey("deep", runtimeModel)).toBe("deep");
+  });
+
+  it("prefers an exact variant key over another variant's effort", () => {
+    const collision: ProviderModelDescriptor = {
+      ...runtimeModel,
+      supportedReasoningEfforts: [
+        { value: "fast", kind: "level", rank: 5, apiEffortValue: "high" },
+        { value: "high", kind: "level", rank: 4, apiEffortValue: "medium" },
+      ],
+    };
+
+    expect(resolveOpenCodeVariantKey("high", collision)).toBe("high");
+  });
+
+  it("keeps an unknown value unchanged", () => {
+    expect(resolveOpenCodeVariantKey("turbo", runtimeModel)).toBe("turbo");
+  });
+
+  it("keeps a value when the catalog is unavailable", () => {
+    expect(resolveOpenCodeVariantKey("high", undefined)).toBe("high");
   });
 });

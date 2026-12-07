@@ -704,6 +704,11 @@ function parseOpenCodeCliModelJson(
         ...(effort.description ? { description: effort.description } : {}),
         ...(effort.kind ? { kind: effort.kind } : {}),
         ...(effort.rank !== undefined ? { rank: effort.rank } : {}),
+        // The effort a variant runs at; read back when a saved value predates
+        // dispatching the variant key.
+        ...(effort.kind === "level" && effort.effort && effort.effort !== effort.value
+          ? { apiEffortValue: effort.effort }
+          : {}),
       }))
       .toSorted(
         (left, right) =>

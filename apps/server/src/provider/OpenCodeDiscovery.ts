@@ -431,6 +431,13 @@ function toOpenCodeModelDescriptor(input: {
             ...(descriptor.description ? { description: descriptor.description } : {}),
             ...(descriptor.kind ? { kind: descriptor.kind } : {}),
             ...(descriptor.rank !== undefined ? { rank: descriptor.rank } : {}),
+            // The effort a variant runs at; read back when a saved value predates
+            // dispatching the variant key.
+            ...(descriptor.kind === "level" &&
+            descriptor.effort &&
+            descriptor.effort !== descriptor.value
+              ? { apiEffortValue: descriptor.effort }
+              : {}),
           })),
         }
       : {}),

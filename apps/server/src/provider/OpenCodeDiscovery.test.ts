@@ -623,8 +623,8 @@ describe("flattenOpenCodeModels", () => {
     });
 
     expect(models[0]?.supportedReasoningEfforts).toEqual([
-      { value: "fast", kind: "level", rank: 5 },
-      { value: "deep", kind: "level", rank: 6 },
+      { value: "fast", kind: "level", rank: 5, apiEffortValue: "high" },
+      { value: "deep", kind: "level", rank: 6, apiEffortValue: "xhigh" },
     ]);
     expect(models[0]?.defaultReasoningEffort).toBe("fast");
   });

@@ -6,6 +6,7 @@
 import {
   CLAUDE_CODE_MODE_OPTIONS,
   type CodexModelOptions,
+  type OpenCodeModelOptions,
   type ProviderOptionDescriptor,
   type ProviderKind,
   type ProviderModelDescriptor,
@@ -20,7 +21,10 @@ import {
 } from "@synara/shared/model";
 
 import { buildProviderOptionPatch, type ProviderOptions } from "../../providerModelOptions";
-import { getRuntimeAwareModelCapabilities } from "./runtimeModelCapabilities";
+import {
+  getRuntimeAwareModelCapabilities,
+  resolveOpenCodeVariantKey,
+} from "./runtimeModelCapabilities";
 import { t } from "~/i18n";
 
 const ULTRATHINK_PROMPT_PREFIX = "Ultrathink:\n";
@@ -225,10 +229,22 @@ export function getComposerTraitSelection(
   translate: typeof t = t,
 ) {
   const caps = getRuntimeAwareModelCapabilities({ provider, model, runtimeModel });
+  const openCodeVariant =
+    provider === "opencode"
+      ? resolveOpenCodeVariantKey(
+          (modelOptions as OpenCodeModelOptions | undefined)?.variant,
+          runtimeModel,
+        )
+      : undefined;
+  const effectiveModelOptions =
+    openCodeVariant &&
+    openCodeVariant !== (modelOptions as OpenCodeModelOptions | undefined)?.variant
+      ? { ...(modelOptions as OpenCodeModelOptions), variant: openCodeVariant }
+      : modelOptions;
   const descriptors = getProviderOptionDescriptors({
     provider,
     caps,
-    selections: modelOptions as Record<string, unknown> | undefined,
+    selections: effectiveModelOptions as Record<string, unknown> | undefined,
   }).map((descriptor) => presentTraitDescriptor(descriptor, provider, runtimeModel, translate));
   const primarySelectDescriptor = primaryTraitSelectDescriptor(descriptors);
   const contextWindowDescriptor = asSelectDescriptor(
@@ -289,7 +305,7 @@ export function getComposerTraitSelection(
     provider === "codex" && runtimeModel?.supportsUltrafastMode === true;
   const ultrafastModeEnabled =
     supportsUltrafastMode &&
-    (modelOptions as CodexModelOptions | undefined)?.serviceTier === "ultrafast";
+    (effectiveModelOptions as CodexModelOptions | undefined)?.serviceTier === "ultrafast";
 
   const contextWindow = resolvedContextWindow ?? defaultContextWindow;
 

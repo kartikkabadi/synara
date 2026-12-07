@@ -106,6 +106,28 @@ export function resolveRuntimeModelDescriptor(input: {
   );
 }
 
+/**
+ * A persisted OpenCode `variant` may predate dispatching the variant key: older
+ * catalogs listed the inner effort as the option value. Keep the saved key when
+ * it is still a real variant; otherwise map its effort back to the owning
+ * variant instead of dropping the selection. Unchanged input is returned as-is.
+ */
+export function resolveOpenCodeVariantKey(
+  variant: string | null | undefined,
+  runtimeModel: ProviderModelDescriptor | undefined,
+): string | undefined {
+  const saved = variant?.trim();
+  if (!saved) return undefined;
+  const efforts = runtimeModel?.supportedReasoningEfforts;
+  if (!efforts || efforts.length === 0) return saved;
+  // A real variant key always wins, even when another variant shares its name.
+  if (efforts.some((effort) => effort.value === saved)) return saved;
+  const matches = efforts.filter((effort) => effort.apiEffortValue === saved);
+  const match =
+    matches.find((effort) => effort.value === runtimeModel?.defaultReasoningEffort) ?? matches[0];
+  return match?.value ?? saved;
+}
+
 // Older hosts publish Claude effort descriptors without a default. Composer normalization
 // drops the default level, so without it an unset effort reads as the first level.
 function withClaudeEffortDefault(

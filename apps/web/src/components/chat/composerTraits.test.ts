@@ -1,3 +1,4 @@
+import { type ProviderModelDescriptor } from "@synara/contracts";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -428,6 +429,38 @@ describe("resolveComposerOrderedEffortLadder", () => {
     expect(
       resolveComposerOrderedEffortLadder(selection)?.levels.map((level) => level.value),
     ).toEqual(["low", "high"]);
+  });
+
+  it("resolves a persisted OpenCode inner effort to its variant key", () => {
+    const runtimeModel: ProviderModelDescriptor = {
+      slug: "acme/model",
+      name: "Model",
+      supportedReasoningEfforts: [
+        { value: "fast", label: "Fast", kind: "level", rank: 5, apiEffortValue: "high" },
+        { value: "deep", label: "Deep", kind: "level", rank: 6, apiEffortValue: "xhigh" },
+      ],
+      defaultReasoningEffort: "deep",
+    };
+
+    const oldSelection = getComposerTraitSelection(
+      "opencode",
+      "acme/model",
+      "",
+      { variant: "high" },
+      runtimeModel,
+    );
+    const newSelection = getComposerTraitSelection(
+      "opencode",
+      "acme/model",
+      "",
+      { variant: "deep" },
+      runtimeModel,
+    );
+
+    expect(oldSelection.effort).toBe("fast");
+    expect(oldSelection.reasoningControl.activeValue).toBe("fast");
+    expect(newSelection.effort).toBe("deep");
+    expect(newSelection.reasoningControl.activeValue).toBe("deep");
   });
 
   it("sorts legacy canonical levels into ascending order", () => {
