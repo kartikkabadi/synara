@@ -3,7 +3,7 @@
 // Layer: Provider runtime tests
 // Exports: Vitest suites for opencodeRuntime.ts
 
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -128,6 +128,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
   readyPrefixes?: Array<string | undefined>;
   serverExits?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
   serverRunning?: boolean;
+  onSpawn?: (url: string) => void;
 }) {
   return Layer.succeed(
     ChildProcessSpawner.ChildProcessSpawner,
@@ -143,6 +144,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
       state.spawnCwds?.push(cmd.options?.cwd);
       state.spawnEnvironments?.push(cmd.options?.env);
       state.processUrls?.set(pid, url);
+      state.onSpawn?.(url);
       const readyPrefix = state.readyPrefixes?.[index] ?? state.readyPrefix;
       return Effect.succeed(
         mockOpenCodeServerHandle({
@@ -188,6 +190,10 @@ function openCodeRuntimePoolTestLayer(state: {
   postExitSnapshotUrls?: ReadonlySet<string>;
   /** Runs when the unproven teardown starts, so a test can await it deterministically. */
   onUnprovenTeardown?: () => void;
+  /** Per-URL teardown call count, so a test can prove a retry was reused. */
+  teardownCalls?: Map<string, number>;
+  /** Runs for every teardown call; can block a retry deterministically. */
+  onTeardown?: (url: string, call: number) => Promise<void>;
   /** Set when a teardown receives the retained pre-exit process tree. */
   sawOwnershipSnapshot?: boolean;
 }) {
@@ -206,6 +212,11 @@ function openCodeRuntimePoolTestLayer(state: {
         if (ownershipSnapshot !== undefined) state.sawOwnershipSnapshot = true;
         const url = processUrls.get(rootPid);
         if (url) state.killUrls.push(url);
+        if (url !== undefined && state.teardownCalls !== undefined) {
+          const call = (state.teardownCalls.get(url) ?? 0) + 1;
+          state.teardownCalls.set(url, call);
+          await state.onTeardown?.(url, call);
+        }
         const remaining = url === undefined ? undefined : remainingUnproven.get(url);
         if (url !== undefined && remaining !== undefined && remaining > 0) {
           remainingUnproven.set(url, remaining - 1);
@@ -1885,12 +1896,17 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
-  it("does not accept a post-readiness startup snapshot as exit proof", async () => {
+  it("recovers a ready provider exit once its retained tree is proven", async () => {
     const url = "http://127.0.0.1:59000";
+    const serverExit = Deferred.makeUnsafe<ChildProcessSpawner.ExitCode>();
+    const teardownStarted = Deferred.makeUnsafe<void>();
     const state = {
       spawnUrls: [] as Array<string>,
       killUrls: [] as Array<string>,
+      unprovenUrls: new Map([[url, 1]]),
       postExitSnapshotUrls: new Set([url]),
+      serverExits: [Deferred.await(serverExit)],
+      onUnprovenTeardown: () => Deferred.doneUnsafe(teardownStarted, Effect.void),
     };
 
     await Effect.runPromise(
@@ -1902,34 +1918,38 @@ describe("OpenCodeRuntime local server pool", () => {
             .connectToOpenCodeServer({
               binaryPath: "opencode",
               cwd: "/repo",
-              poolIsolationKey: "synara-thread-post-exit-a",
+              poolIsolationKey: "synara-thread-ready-exit",
             })
             .pipe(Effect.provideService(Scope.Scope, firstScope));
 
-          // The teardown resolved, but its snapshot came after the root exited,
-          // so reparented descendants are invisible: that is not proof.
-          const closeExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
-          expect(Exit.isFailure(closeExit)).toBe(true);
+          // The ready server exits on its own. The first teardown cannot prove
+          // the retained tree stopped, so the identity is quarantined.
+          yield* Deferred.succeed(serverExit, ChildProcessSpawner.ExitCode(0));
+          yield* Deferred.await(teardownStarted);
 
+          // The retained readiness snapshot is verified on retry, so a new
+          // server may start over the same provider state without a restart.
           const secondScope = yield* Scope.make();
-          const secondExit = yield* Effect.exit(
-            runtime
-              .connectToOpenCodeServer({
-                binaryPath: "opencode",
-                cwd: "/repo",
-                poolIsolationKey: "synara-thread-post-exit-b",
-              })
-              .pipe(Effect.provideService(Scope.Scope, secondScope)),
-          );
-          expect(Exit.isFailure(secondExit)).toBe(true);
-          expect(state.spawnUrls).toEqual([url]);
+          const second = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-ready-exit",
+            })
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+          expect(second.url).toBe("http://127.0.0.1:59001");
+          expect(state.spawnUrls).toEqual([url, "http://127.0.0.1:59001"]);
+
+          // The lease of the detached entry keeps its failed exit proof.
+          const firstCloseExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
+          expect(Exit.isFailure(firstCloseExit)).toBe(true);
           yield* Scope.close(secondScope, Exit.void);
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
   });
 
-  it("recovers an early server exit once its owned tree is proven", async () => {
+  it("keeps an early server exit quarantined because a launch snapshot cannot cover startup", async () => {
     const firstUrl = "http://127.0.0.1:59000";
     const state = {
       spawnUrls: [] as Array<string>,
@@ -1956,17 +1976,20 @@ describe("OpenCodeRuntime local server pool", () => {
           );
           expect(Exit.isFailure(firstExit)).toBe(true);
 
-          // The CLI exited before readiness, so the launch snapshot covers it and
-          // a fixed configuration can start again without a runtime restart.
+          // The launch snapshot predates readiness, so a helper spawned during
+          // startup could be missed: it must not clear the quarantine.
           const secondScope = yield* Scope.make();
-          const second = yield* runtime
-            .connectToOpenCodeServer({
-              binaryPath: "opencode",
-              cwd: "/repo",
-              poolIsolationKey: "synara-thread-early-b",
-            })
-            .pipe(Effect.provideService(Scope.Scope, secondScope));
-          expect(second.url).toBe("http://127.0.0.1:59001");
+          const secondExit = yield* Effect.exit(
+            runtime
+              .connectToOpenCodeServer({
+                binaryPath: "opencode",
+                cwd: "/repo",
+                poolIsolationKey: "synara-thread-early-b",
+              })
+              .pipe(Effect.provideService(Scope.Scope, secondScope)),
+          );
+          expect(Exit.isFailure(secondExit)).toBe(true);
+          expect(state.spawnUrls).toEqual([firstUrl]);
           yield* Scope.close(firstScope, Exit.void);
           yield* Scope.close(secondScope, Exit.void);
         }),
@@ -2032,26 +2055,116 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
-  it("keys the quarantine identity on the effective data directory", () => {
+  it("reuses an in-flight teardown proof after the waiting launch is canceled", async () => {
+    const url = "http://127.0.0.1:59000";
+    const teardownCalls = new Map<string, number>();
+    let retryStartedResolve!: () => void;
+    const retryStarted = new Promise<void>((resolve) => {
+      retryStartedResolve = resolve;
+    });
+    let retryGateResolve!: () => void;
+    const retryGate = new Promise<void>((resolve) => {
+      retryGateResolve = resolve;
+    });
+    let duplicateStarted = false;
+    let secondSpawnResolve!: () => void;
+    const secondSpawned = new Promise<void>((resolve) => {
+      secondSpawnResolve = resolve;
+    });
+
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrls: new Map([[url, 1]]),
+      teardownCalls,
+      onTeardown: async (teardownUrl: string, call: number) => {
+        if (teardownUrl !== url) return;
+        if (call === 2) {
+          retryStartedResolve();
+          await retryGate;
+          return;
+        }
+        if (call >= 3) {
+          duplicateStarted = true;
+          throw new Error("duplicate teardown for the same child");
+        }
+      },
+      onSpawn: (spawnedUrl: string) => {
+        if (spawnedUrl === "http://127.0.0.1:59001") secondSpawnResolve();
+      },
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-inflight",
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+          const firstClose = yield* Effect.exit(Scope.close(firstScope, Exit.void));
+          expect(Exit.isFailure(firstClose)).toBe(true);
+
+          // This launch waits for the retry proof, then is canceled midway.
+          const waitingScope = yield* Scope.make();
+          const waiting = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-inflight",
+            })
+            .pipe(Effect.provideService(Scope.Scope, waitingScope), Effect.forkChild);
+          yield* Effect.promise(() => retryStarted);
+          yield* Fiber.interrupt(waiting);
+
+          // The next launch joins that same proof instead of starting a
+          // duplicate teardown for the same child.
+          const nextScope = yield* Scope.make();
+          const next = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-inflight",
+            })
+            .pipe(Effect.provideService(Scope.Scope, nextScope), Effect.forkChild);
+          yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+          expect(duplicateStarted).toBe(false);
+          retryGateResolve();
+          yield* Effect.promise(() => secondSpawned);
+          yield* Fiber.join(next);
+          yield* Scope.close(nextScope, Exit.void);
+          yield* Scope.close(waitingScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
+  it("keys the quarantine identity on the effective data directory", async () => {
+    const identity = (input: Parameters<typeof pooledServerStateIdentity>[0]) =>
+      Effect.runPromise(pooledServerStateIdentity(input));
     const base = { homeDir: "/tmp/pr2475-home", isolationRootDir: "/tmp/pr2475-state" };
-    const accountA = pooledServerStateIdentity({ ...base, instanceId: "account-a" });
+    const accountA = await identity({ ...base, instanceId: "account-a" });
 
     // Deterministic and free of volatile values.
-    expect(pooledServerStateIdentity({})).toBe(pooledServerStateIdentity({}));
-    expect(pooledServerStateIdentity({ ...base, instanceId: "account-a" })).toBe(accountA);
+    expect(await identity({})).toBe(await identity({}));
+    expect(await identity({ ...base, instanceId: "account-a" })).toBe(accountA);
 
     // A different instance is a different provider home and data directory.
-    expect(pooledServerStateIdentity({ ...base, instanceId: "account-b" })).not.toBe(accountA);
+    expect(await identity({ ...base, instanceId: "account-b" })).not.toBe(accountA);
 
     // The shared data directory is the identity even from another HOME.
     const sharedData = "/tmp/pr2475-shared-data";
     expect(
-      pooledServerStateIdentity({
+      await identity({
         ...base,
         environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: sharedData },
       }),
     ).toBe(
-      pooledServerStateIdentity({
+      await identity({
         ...base,
         environment: { HOME: "/tmp/pr2475-home-b", XDG_DATA_HOME: sharedData },
       }),
@@ -2059,12 +2172,12 @@ describe("OpenCodeRuntime local server pool", () => {
 
     // OpenCode and Kilo have separate state roots under the same data directory.
     expect(
-      pooledServerStateIdentity({
+      await identity({
         cliSpec: OPENCODE_CLI_SPEC,
         environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: sharedData },
       }),
     ).not.toBe(
-      pooledServerStateIdentity({
+      await identity({
         cliSpec: KILO_CLI_SPEC,
         environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: sharedData },
       }),
@@ -2072,7 +2185,7 @@ describe("OpenCodeRuntime local server pool", () => {
 
     // OPENCODE_DATA_DIR is not the CLI's data path: it must not change the identity.
     expect(
-      pooledServerStateIdentity({
+      await identity({
         ...base,
         environment: {
           HOME: "/tmp/pr2475-home-a",
@@ -2081,7 +2194,7 @@ describe("OpenCodeRuntime local server pool", () => {
         },
       }),
     ).toBe(
-      pooledServerStateIdentity({
+      await identity({
         ...base,
         environment: { HOME: "/tmp/pr2475-home-b", XDG_DATA_HOME: sharedData },
       }),
@@ -2091,12 +2204,12 @@ describe("OpenCodeRuntime local server pool", () => {
     // even when the data roots differ.
     const sharedDatabase = "/tmp/pr2475-shared/opencode.db";
     expect(
-      pooledServerStateIdentity({
+      await identity({
         ...base,
         environment: { HOME: "/tmp/pr2475-home-a", OPENCODE_DB: sharedDatabase },
       }),
     ).toBe(
-      pooledServerStateIdentity({
+      await identity({
         ...base,
         environment: {
           HOME: "/tmp/pr2475-home-b",
@@ -2108,8 +2221,8 @@ describe("OpenCodeRuntime local server pool", () => {
 
     // The CLI's real fallback is ~/.local/share: an explicit XDG equal to it
     // must not produce a different identity.
-    expect(pooledServerStateIdentity({ environment: { HOME: "/tmp/pr2475-home-a" } })).toBe(
-      pooledServerStateIdentity({
+    expect(await identity({ environment: { HOME: "/tmp/pr2475-home-a" } })).toBe(
+      await identity({
         environment: {
           HOME: "/tmp/pr2475-home-a",
           XDG_DATA_HOME: "/tmp/pr2475-home-a/.local/share",
@@ -2119,17 +2232,54 @@ describe("OpenCodeRuntime local server pool", () => {
 
     // The override is normalized like the default database path.
     expect(
-      pooledServerStateIdentity({
+      await identity({
         environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: "/tmp/pr2475-data" },
       }),
     ).toBe(
-      pooledServerStateIdentity({
+      await identity({
         environment: {
           HOME: "/tmp/pr2475-home-a",
           OPENCODE_DB: "/tmp/pr2475-data/opencode/opencode.db/",
         },
       }),
     );
+
+    // A symlinked alias of the same directory is one identity, including for a
+    // database that does not exist yet (the nearest existing parent is used).
+    const realData = mkdtempSync(join(tmpdir(), "synara-opencode-identity-"));
+    const aliasData = `${realData}-alias`;
+    symlinkSync(realData, aliasData);
+    try {
+      expect(
+        await identity({
+          environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: aliasData },
+        }),
+      ).toBe(
+        await identity({
+          environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: realData },
+        }),
+      );
+      expect(
+        await identity({
+          environment: {
+            HOME: "/tmp/pr2475-home-a",
+            XDG_DATA_HOME: realData,
+            OPENCODE_DB: join(aliasData, "nested", "future.db"),
+          },
+        }),
+      ).toBe(
+        await identity({
+          environment: {
+            HOME: "/tmp/pr2475-home-a",
+            XDG_DATA_HOME: realData,
+            OPENCODE_DB: join(realData, "nested", "future.db"),
+          },
+        }),
+      );
+    } finally {
+      rmSync(aliasData, { force: true });
+      rmSync(realData, { recursive: true, force: true });
+    }
   });
 
   it("reports and blocks a server whose exit-watcher teardown is unproven", async () => {

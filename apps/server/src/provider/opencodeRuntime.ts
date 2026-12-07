@@ -4,7 +4,8 @@
 // Exports: OpenCodeRuntime, OpenCodeRuntimeLive, model/auth parsers, SDK helpers
 
 import { createHash } from "node:crypto";
-import { resolve as resolvePath } from "node:path";
+import { realpath } from "node:fs/promises";
+import { basename, dirname, resolve as resolvePath } from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomBytes } from "node:crypto";
 
@@ -401,6 +402,28 @@ function openCodeProcessEnvDriver(cliSpec: OpenCodeCompatibleCliSpec): "opencode
 }
 
 /**
+ * Resolves the real spelling of the nearest existing ancestor so aliases of the
+ * same path (a symlinked data root, `/var` vs `/private/var`) share one identity.
+ * Metadata only: nothing is created and a missing tail is kept verbatim.
+ */
+const canonicalizeStatePath = (path: string): Effect.Effect<string> =>
+  Effect.gen(function* () {
+    let current = resolvePath(path);
+    const missingTail: string[] = [];
+    for (;;) {
+      const resolved = yield* Effect.tryPromise({
+        try: () => realpath(current),
+        catch: (cause) => cause,
+      }).pipe(Effect.catch(() => Effect.succeed(null)));
+      if (resolved !== null) return resolvePath(resolved, ...missingTail);
+      const parent = dirname(current);
+      if (parent === current) return resolvePath(path);
+      missingTail.unshift(basename(current));
+      current = parent;
+    }
+  });
+
+/**
  * Identity of the provider state a server can mutate: the state the CLI actually
  * opens. The data root is `XDG_DATA_HOME` or the home fallback, with the CLI's
  * `dataDirectoryName` appended, so OpenCode and Kilo never share an identity.
@@ -415,34 +438,37 @@ export function pooledServerStateIdentity(input: {
   readonly instanceId?: string | undefined;
   readonly homeDir?: string | undefined;
   readonly isolationRootDir?: string | undefined;
-}): string {
-  const cliSpec = input.cliSpec ?? OPENCODE_CLI_SPEC;
-  const env = buildProviderProcessEnv({
-    driver: openCodeProcessEnvDriver(cliSpec),
-    ...(input.environment !== undefined ? { environment: input.environment } : {}),
-    ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
-    ...(input.homeDir !== undefined ? { homeDir: input.homeDir } : {}),
-    ...(input.isolationRootDir !== undefined ? { isolationRootDir: input.isolationRootDir } : {}),
-    skipHomePreparation: true,
+}): Effect.Effect<string> {
+  return Effect.gen(function* () {
+    const cliSpec = input.cliSpec ?? OPENCODE_CLI_SPEC;
+    const env = buildProviderProcessEnv({
+      driver: openCodeProcessEnvDriver(cliSpec),
+      ...(input.environment !== undefined ? { environment: input.environment } : {}),
+      ...(input.instanceId !== undefined ? { instanceId: input.instanceId } : {}),
+      ...(input.homeDir !== undefined ? { homeDir: input.homeDir } : {}),
+      ...(input.isolationRootDir !== undefined ? { isolationRootDir: input.isolationRootDir } : {}),
+      skipHomePreparation: true,
+    });
+    // The CLI falls back to ~/.local/share, so an explicit XDG_DATA_HOME equal to
+    // that path must produce the same identity as no override at all.
+    const home = (env.HOME ?? env.USERPROFILE ?? "").trim();
+    const dataRoot = env.XDG_DATA_HOME?.trim() || (home ? resolvePath(home, ".local/share") : "");
+    const dataPath = dataRoot
+      ? resolvePath(dataRoot, cliSpec.dataDirectoryName)
+      : cliSpec.dataDirectoryName;
+    if (cliSpec.dataDirectoryName !== "opencode") return yield* canonicalizeStatePath(dataPath);
+    // OpenCode's mutable state is the database; OPENCODE_DB relocates it alone and
+    // the CLI resolves a relative name under its data directory, not Synara's cwd.
+    const databaseOverride = env.OPENCODE_DB?.trim();
+    return yield* canonicalizeStatePath(resolvePath(dataPath, databaseOverride || "opencode.db"));
   });
-  // The CLI falls back to ~/.local/share, so an explicit XDG_DATA_HOME equal to
-  // that path must produce the same identity as no override at all.
-  const home = (env.HOME ?? env.USERPROFILE ?? "").trim();
-  const dataRoot = env.XDG_DATA_HOME?.trim() || (home ? resolvePath(home, ".local/share") : "");
-  const dataPath = dataRoot
-    ? resolvePath(dataRoot, cliSpec.dataDirectoryName)
-    : cliSpec.dataDirectoryName;
-  if (cliSpec.dataDirectoryName !== "opencode") return dataPath;
-  // OpenCode's mutable state is the database; OPENCODE_DB relocates it alone and
-  // the CLI resolves a relative name under its data directory, not Synara's cwd.
-  const databaseOverride = env.OPENCODE_DB?.trim();
-  return resolvePath(dataPath, databaseOverride || "opencode.db");
 }
 
 /**
  * Process ownership retained for a teardown that may start after the root
- * exited. `afterReady` records that the server finished starting: from then on
- * a snapshot cannot cover children spawned later in its lifetime.
+ * exited. `afterReady` records that the snapshot was taken once the server
+ * finished starting: it covers the whole startup interval, but not children
+ * spawned later in its lifetime.
  */
 interface OwnershipSnapshot {
   readonly tree: CapturedProcessTree;
@@ -452,9 +478,10 @@ interface OwnershipSnapshot {
 /**
  * Retries a detached server's teardown. Without retained ownership evidence the
  * proof is only valid while the root is alive, where a complete capture still
- * sees the real tree. With a pre-exit ownership snapshot, the teardown can verify
- * the retained identities even after the root exited - but only before readiness,
- * because a started server can spawn children the snapshot never saw.
+ * sees the real tree. A retained pre-exit snapshot can verify its identities
+ * after the root exited, but only a snapshot taken at/after readiness covers the
+ * whole startup interval: a launch snapshot cannot see a helper spawned between
+ * launch and readiness.
  */
 function retryProviderTeardownProof(
   child: ChildProcessSpawner.ChildProcessHandle,
@@ -476,7 +503,7 @@ function retryProviderTeardownProof(
     // A late snapshot alone is not proof; retained pre-exit identities are.
     return (
       result.capturedBeforeRootExit !== false ||
-      (result.ownershipSnapshotUsed === true && ownershipSnapshot?.afterReady !== true)
+      (result.ownershipSnapshotUsed === true && ownershipSnapshot?.afterReady === true)
     );
   });
 }
@@ -1058,10 +1085,17 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
     // until a retried teardown proves the old tree stopped.
     const unretiredServerIdentities = new Set<string>();
     // Every outstanding unproven teardown per identity, deduped by process id and
-    // dropped once proven. The identity clears only when all of them prove.
+    // dropped once proven. The identity clears only when all of them prove. The
+    // fiber is retained so a canceled waiter cannot start a duplicate teardown.
     const pendingTeardownProofs = new Map<
       string,
-      Map<number, Effect.Effect<boolean, OpenCodeRuntimeError>>
+      Map<
+        number,
+        {
+          readonly prove: Effect.Effect<boolean, OpenCodeRuntimeError>;
+          fiber?: Fiber.Fiber<boolean, never> | undefined;
+        }
+      >
     >();
     const teardownProcessTree = options?.teardownProcessTree ?? teardownProviderProcessTree;
 
@@ -1142,21 +1176,26 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       if (!unretiredServerIdentities.has(stateIdentity)) return;
       const proofs = pendingTeardownProofs.get(stateIdentity);
       if (proofs !== undefined) {
-        for (const [pid, prove] of [...proofs]) {
+        for (const [pid, proof] of [...proofs]) {
           // Run each proof in a runtime-owned fiber: canceling the launch that
-          // waits for it must not discard a teardown that already succeeded.
-          const proving = yield* prove.pipe(
+          // waits for it must not discard a teardown that already succeeded or
+          // start a second teardown for the same child.
+          proof.fiber ??= yield* proof.prove.pipe(
             Effect.catchCause(() => Effect.succeed(false)),
             Effect.tap((proved) =>
               proved
                 ? Effect.sync(() => {
-                    pendingTeardownProofs.get(stateIdentity)?.delete(pid);
+                    const current = pendingTeardownProofs.get(stateIdentity);
+                    if (current?.get(pid) === proof) current.delete(pid);
                   })
                 : Effect.void,
             ),
             Effect.forkIn(pooledServerScope),
           );
-          yield* Fiber.join(proving);
+          const proved = yield* Fiber.join(proof.fiber);
+          // A settled retry that failed keeps the identity quarantined but is
+          // dropped so the next launch retries instead of reusing a dead result.
+          if (!proved && proof.fiber !== undefined) proof.fiber = undefined;
         }
       }
       if (proofs === undefined || proofs.size > 0) {
@@ -1233,7 +1272,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       Effect.gen(function* () {
         const runtimeScope = yield* Scope.Scope;
         const cliSpec = input.cliSpec ?? OPENCODE_CLI_SPEC;
-        const serverStateIdentity = pooledServerStateIdentity(input);
+        const serverStateIdentity = yield* pooledServerStateIdentity(input);
         // Pre-exit descendants retained for a teardown that may start after exit.
         const ownershipSnapshotRef = yield* Ref.make<OwnershipSnapshot | null>(null);
 
@@ -1286,6 +1325,21 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         // inherited value from another OpenCode instance.
         childEnv.OPENCODE_PASSWORD = serverPassword;
         const preparationStartedAt = yield* Clock.currentTimeMillis;
+        // One budget covers observer preparation, ownership scans, and the
+        // readiness wait; scans may not extend the startup deadline.
+        const startupDeadline = preparationStartedAt + timeoutMs;
+        const remainingStartupBudget = Clock.currentTimeMillis.pipe(
+          Effect.map((now) => Math.max(0, startupDeadline - now)),
+        );
+        const captureOwnedProcessTree = (rootPid: number) =>
+          Effect.gen(function* () {
+            const remainingMs = yield* remainingStartupBudget;
+            if (remainingMs <= 0) return null;
+            return yield* captureOwnershipSnapshot(rootPid).pipe(
+              Effect.timeoutOption(remainingMs),
+              Effect.map(Option.getOrElse(() => null)),
+            );
+          });
         const preparedTeardown = yield* Effect.acquireRelease(
           Effect.sync(() => prepareProviderProcessTeardown(options, timeoutMs)),
           (prepared) => Effect.sync(() => prepared.dispose()),
@@ -1304,8 +1358,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 cause,
               }),
           }).pipe(Effect.timeoutOption(timeoutMs));
-          remainingStartupTimeoutMs =
-            timeoutMs - ((yield* Clock.currentTimeMillis) - preparationStartedAt);
+          remainingStartupTimeoutMs = yield* remainingStartupBudget;
           if (Option.isNone(ready) || !ready.value || remainingStartupTimeoutMs <= 0) {
             return yield* new OpenCodeRuntimeError({
               operation: "startOpenCodeServerProcess",
@@ -1346,12 +1399,13 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                       });
                       // A snapshot taken after the root exited cannot prove that
                       // its reparented descendants are gone, even when the kill
-                      // succeeded. A startup snapshot never covers the whole
-                      // server lifetime, so it cannot prove a post-readiness exit.
+                      // succeeded. A launch snapshot never covers the whole
+                      // startup interval, so only a readiness snapshot can
+                      // support a post-exit proof.
                       if (
                         result.capturedBeforeRootExit === false &&
                         (result.ownershipSnapshotUsed !== true ||
-                          ownershipSnapshot?.afterReady === true)
+                          ownershipSnapshot?.afterReady !== true)
                       ) {
                         return yield* new OpenCodeRuntimeError({
                           operation: "stopOpenCodeServerProcess",
@@ -1366,10 +1420,13 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                       // Keep the child handle and a proof that can still be
                       // retried; the identity stays blocked until it succeeds.
                       const proofs = pendingTeardownProofs.get(serverStateIdentity) ?? new Map();
-                      proofs.set(
-                        Number(child.pid),
-                        retryProviderTeardownProof(child, teardownProcessTree, ownershipSnapshot),
-                      );
+                      proofs.set(Number(child.pid), {
+                        prove: retryProviderTeardownProof(
+                          child,
+                          teardownProcessTree,
+                          ownershipSnapshot,
+                        ),
+                      });
                       pendingTeardownProofs.set(serverStateIdentity, proofs);
                       // A finalizer cannot fail with a typed error; keep the
                       // cause as a defect so the close still reports it.
@@ -1400,14 +1457,8 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           ),
         );
 
-        // Ownership from launch: a server that exits before readiness never
-        // reaches the readiness snapshot below.
-        const launchSnapshot = yield* captureOwnershipSnapshot(Number(child.pid));
-        yield* Ref.set(
-          ownershipSnapshotRef,
-          launchSnapshot === null ? null : { tree: launchSnapshot, afterReady: false },
-        );
-
+        // Monitoring starts before the ownership scan so a slow process-table
+        // query cannot delay stdout draining or exit observation.
         const stdoutRef = yield* Ref.make("");
         const stderrRef = yield* Ref.make("");
         const readyDeferred = yield* Deferred.make<string, OpenCodeRuntimeError>();
@@ -1471,6 +1522,16 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           Effect.ignore,
           Effect.forkIn(runtimeScope),
         );
+
+        // Ownership from launch: a server that exits before readiness never
+        // reaches the readiness snapshot below. The scan is bounded by what is
+        // left of the startup budget and runs after monitoring started.
+        const launchSnapshot = yield* captureOwnedProcessTree(Number(child.pid));
+        yield* Ref.set(
+          ownershipSnapshotRef,
+          launchSnapshot === null ? null : { tree: launchSnapshot, afterReady: false },
+        );
+        remainingStartupTimeoutMs = yield* remainingStartupBudget;
 
         const readyExit = yield* Effect.exit(
           Deferred.await(readyDeferred).pipe(Effect.timeoutOption(remainingStartupTimeoutMs)),
@@ -1589,12 +1650,16 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         }
 
         // Retain the owned tree while the root is still alive: a teardown that
-        // starts after exit cannot see reparented descendants. From readiness on
-        // the snapshot no longer covers the server's lifetime, so it is flagged.
-        const readinessSnapshot = yield* captureOwnershipSnapshot(Number(child.pid));
+        // starts after exit cannot see reparented descendants. This scan is taken
+        // after readiness, so it covers the whole startup interval, and it is
+        // flagged as such. It is still bounded by the startup budget.
+        const readinessSnapshot = yield* captureOwnedProcessTree(Number(child.pid));
         yield* Ref.update(ownershipSnapshotRef, (current) => {
           const tree = readinessSnapshot ?? current?.tree;
-          return tree === undefined ? null : { tree, afterReady: true };
+          if (tree === undefined) return null;
+          // A failed readiness scan keeps the launch snapshot, which does not
+          // cover startup: never promote it to post-readiness evidence.
+          return { tree, afterReady: readinessSnapshot !== null };
         });
 
         return {
@@ -1739,7 +1804,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               : {}),
           };
           const key = pooledOpenCodeServerKey(pooledInput);
-          const stateIdentity = pooledServerStateIdentity(pooledInput);
+          const stateIdentity = yield* pooledServerStateIdentity(pooledInput);
           const existing = pooledServers.get(key);
           if (existing) {
             yield* cancelPooledServerIdleClose(existing);
