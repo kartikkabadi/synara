@@ -156,22 +156,38 @@ function captureProcessChildrenMapSync(): ProcessChildrenMap | null {
 // for each provider probe, so a synchronous scan stalls unrelated RPCs.
 function captureProcessChildrenMap(timeout: number): Promise<ProcessChildrenMap | string> {
   return new Promise((resolve) => {
+    let settled = false;
+    let child: ReturnType<typeof execProcessFile> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (value: ProcessChildrenMap | string) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve(value);
+    };
+    // execFile's timeout only signals the child; a stopped or unresponsive ps
+    // can keep the callback pending, so enforce the deadline here as well and
+    // discard any late output.
+    timer = setTimeout(() => {
+      child?.kill("SIGKILL");
+      finish("process table scan failed (timeout)");
+    }, timeout);
     try {
-      execProcessFile(
+      child = execProcessFile(
         "ps",
         PROCESS_TABLE_SCAN_ARGS,
         processTableScanOptions(timeout),
         (error, stdout) => {
-          if (!error) return resolve(parseProcessChildrenMap(stdout, true));
+          if (!error) return finish(parseProcessChildrenMap(stdout, true));
           // Never forward ps stderr or the command line: error.message embeds both.
           const reason = error.code ?? error.signal;
-          resolve(
+          finish(
             reason == null ? "process table scan failed" : `process table scan failed (${reason})`,
           );
         },
       );
     } catch (error) {
-      resolve(String(error));
+      finish(String(error));
     }
   });
 }
@@ -179,19 +195,14 @@ function captureProcessChildrenMap(timeout: number): Promise<ProcessChildrenMap 
 function capturedTreeFromChildrenMap(
   rootPid: number,
   childrenByParentPid: ProcessChildrenMap | null,
-  requireRootPresence = false,
 ): CapturedProcessTree {
   if (!childrenByParentPid) return { descendants: [], captureComplete: false };
   // A root absent from the snapshot — neither a child of another process
   // nor a parent key — is provably not running, and refusing to collect
   // also closes the stale-pid kill path. Sparse maps may legitimately list
   // a live root only as a parent key, so parentage alone counts as presence.
-  // After a failed scan the root may have exited and reparented its children,
-  // so requireRootPresence keeps that absence unproven instead.
   if (!childrenByParentPid.has(rootPid) && !processesByPid(childrenByParentPid).has(rootPid)) {
-    return requireRootPresence
-      ? { descendants: [], captureComplete: false }
-      : { descendants: [], captureComplete: true };
+    return { descendants: [], captureComplete: true };
   }
   return {
     descendants: collectDescendantProcesses(rootPid, childrenByParentPid),
@@ -418,9 +429,19 @@ export async function captureProcessTree(
         Math.min(remainingMs, PROCESS_TREE_SCAN_TIMEOUT_MS),
       );
     }
-    return typeof snapshot === "string"
-      ? { descendants: [], captureComplete: false, captureError: snapshot }
-      : capturedTreeFromChildrenMap(rootPid, snapshot, retried);
+    if (typeof snapshot === "string") {
+      return { descendants: [], captureComplete: false, captureError: snapshot };
+    }
+    if (retried) {
+      // The root may have exited between failed scans and had its children
+      // reparented. ps still lists a zombie root, so presence is not proof:
+      // require the owned root to be live before accepting the snapshot.
+      const rootPresent = snapshot.has(rootPid) || processesByPid(snapshot).has(rootPid);
+      if (!rootPresent || !(await isProcessRunning(rootPid, options))) {
+        return { descendants: [], captureComplete: false };
+      }
+    }
+    return capturedTreeFromChildrenMap(rootPid, snapshot);
   }
 
   const childrenByParentPid = await (

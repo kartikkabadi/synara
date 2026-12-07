@@ -4,6 +4,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { captureProcessTree } from "./processTreeController";
 
+const stubRootState = (state: string) =>
+  vi
+    .spyOn(processRuntime, "spawnProcessSync")
+    .mockReturnValue({ status: 0, stdout: state } as never);
+
 describe("asynchronous POSIX process capture", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -26,10 +31,12 @@ describe("asynchronous POSIX process capture", () => {
           );
           return {} as ChildProcess;
         });
+      const liveness = stubRootState("S");
       const pending = captureProcessTree(100, { platform: "darwin" });
       await vi.runAllTimersAsync();
       const tree = await pending;
       expect(scan).toHaveBeenCalledTimes(Math.min(failures + 1, 3));
+      expect(liveness).toHaveBeenCalledTimes(failures < 3 ? 1 : 0);
       expect(scan.mock.calls.map((call) => call[2].timeout)).toEqual(
         [4_000, 1_000, 1_000].slice(0, scan.mock.calls.length),
       );
@@ -61,29 +68,29 @@ describe("asynchronous POSIX process capture", () => {
     },
   );
 
-  it("retries a timed-out scan only while the shared budget remains", async () => {
+  it("enforces the scan deadline when ps ignores its callback and discards late output", async () => {
     vi.useFakeTimers();
+    const kill = vi.fn();
     const scan = vi
       .spyOn(processRuntime, "execProcessFile")
       .mockImplementation((_command, _args, options, callback) => {
-        setTimeout(
-          () =>
-            callback(
-              Object.assign(new Error("scan timed out"), { signal: "SIGTERM" as const }),
-              "",
-              "",
-            ),
-          options.timeout,
-        );
-        return {} as ChildProcess;
+        if (scan.mock.calls.length === 1) {
+          setTimeout(
+            () => callback(null, "101 100 Sun Dec 6 12:00:00 2026 worker", ""),
+            (options.timeout ?? 0) + 500,
+          );
+        }
+        return { kill } as unknown as ChildProcess;
       });
     const pending = captureProcessTree(100, { platform: "darwin" });
     await vi.runAllTimersAsync();
     expect(scan.mock.calls.map((call) => call[2].timeout)).toEqual([4_000, 950]);
+    expect(kill).toHaveBeenCalledTimes(2);
+    // The late, valid-looking snapshot from the first attempt is not proof.
     await expect(pending).resolves.toEqual({
       descendants: [],
       captureComplete: false,
-      captureError: "process table scan failed (SIGTERM)",
+      captureError: "process table scan failed (timeout)",
     });
   });
 
@@ -112,19 +119,27 @@ describe("asynchronous POSIX process capture", () => {
     {
       case: "the root is gone",
       stdout: "1 0 Sun Dec 6 12:00:00 2026 launchd",
+      rootState: "S",
+      expected: { descendants: [], captureComplete: false },
+    },
+    {
+      case: "the root is a zombie",
+      stdout: "100 1 Sun Dec 6 12:00:00 2026 root",
+      rootState: "Z",
       expected: { descendants: [], captureComplete: false },
     },
     {
       case: "the root is alive",
       stdout: "100 1 Sun Dec 6 12:00:00 2026 root\n101 100 Sun Dec 6 12:00:00 2026 worker",
+      rootState: "S",
       expected: {
         descendants: [{ pid: 101, command: "worker", startedAt: "Sun Dec 6 12:00:00 2026" }],
         captureComplete: true,
       },
     },
   ])(
-    "requires root presence in a snapshot taken after failed scans ($case)",
-    async ({ stdout, expected }) => {
+    "requires a live root in a snapshot taken after failed scans ($case)",
+    async ({ stdout, rootState, expected }) => {
       vi.useFakeTimers();
       const scan = vi
         .spyOn(processRuntime, "execProcessFile")
@@ -136,6 +151,7 @@ describe("asynchronous POSIX process capture", () => {
           }
           return {} as ChildProcess;
         });
+      stubRootState(rootState);
       const pending = captureProcessTree(100, { platform: "darwin" });
       await vi.runAllTimersAsync();
       await expect(pending).resolves.toEqual(expected);
