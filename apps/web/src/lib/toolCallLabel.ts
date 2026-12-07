@@ -1118,6 +1118,38 @@ const SYNARA_MCP_TOOL_PRESENTATION_KEYS = {
     failed: "chat:evaluateBrowserExpression",
     cancelled: "common:cancelledEvaluateBrowserExpression",
   },
+  // Mind tools have no localized catalog entries yet; `t` passes these
+  // English source strings through unchanged.
+  synara_remember: {
+    running: "Synara is saving to Mind",
+    completed: "Synara saved to Mind",
+    failed: "Synara couldn't save to Mind",
+    cancelled: "Synara stopped saving to Mind",
+  },
+  synara_recall_memories: {
+    running: "Synara is recalling from Mind",
+    completed: "Synara recalled from Mind",
+    failed: "Synara couldn't recall from Mind",
+    cancelled: "Synara stopped recalling from Mind",
+  },
+  synara_confirm_memory: {
+    running: "Synara is confirming a memory",
+    completed: "Synara confirmed a memory",
+    failed: "Synara couldn't confirm a memory",
+    cancelled: "Synara stopped confirming a memory",
+  },
+  synara_forget_memory: {
+    running: "Synara is forgetting a memory",
+    completed: "Synara forgot a memory",
+    failed: "Synara couldn't forget a memory",
+    cancelled: "Synara stopped forgetting a memory",
+  },
+  synara_memory_status: {
+    running: "Synara is checking Mind",
+    completed: "Synara checked Mind",
+    failed: "Synara couldn't check Mind",
+    cancelled: "Synara stopped checking Mind",
+  },
 } as const satisfies Record<
   keyof typeof SYNARA_MCP_TOOL_PRESENTATIONS,
   Record<SynaraMcpToolStatus, string>

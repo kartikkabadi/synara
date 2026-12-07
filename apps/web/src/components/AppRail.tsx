@@ -176,6 +176,7 @@ export const APP_RAIL_LABEL_KEYS = {
   tasks: "chat:tasks",
   pullRequests: "workspace:codeReview",
   automations: "automation:detail_breadcrumb",
+  mind: "common:mind",
   studio: "common:hubs",
   settings: "workspace:toast_settings",
   "editor:file": "workspace:toolCallDetails_filesSection",

@@ -33,7 +33,10 @@ it.effect("preserves existing operation rows and accepts distinct requests in th
     assert.deepEqual(yield* runMigrations({ toMigrationInclusive: 145 }), [
       [145, "ProjectionThreadSessionSteering"],
     ]);
-    assert.deepEqual(yield* runMigrations(), [[146, "AgentGatewayOperationWaves"]]);
+    // Bound to 146: later migrations are separate tests, not this migration's concern.
+    assert.deepEqual(yield* runMigrations({ toMigrationInclusive: 146 }), [
+      [146, "AgentGatewayOperationWaves"],
+    ]);
     assert.deepEqual(yield* reads, before);
     assert.deepEqual(
       yield* sql`SELECT name FROM pragma_table_info('projection_thread_sessions')

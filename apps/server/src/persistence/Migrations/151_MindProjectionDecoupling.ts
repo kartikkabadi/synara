@@ -5,13 +5,13 @@ import { tableExists } from "./schemaHelpers.ts";
 
 /**
  * Decouple Mind's durable tables from the derived projection. Early revisions
- * of migrations 105/107 declared `project_id REFERENCES projection_projects
+ * of this migration set declared `project_id REFERENCES projection_projects
  * ON DELETE CASCADE`, so `repairState`'s `DELETE FROM projection_projects`
  * erased user-authored profiles and idempotency receipts — replay recreates
  * projection rows but cannot restore deleted profile text or receipt state.
  * `mind_memories` never carried the reference; this rebuilds the two tables
- * that did. Fresh installs skip every step because 105/107 no longer declare
- * the foreign key.
+ * that did. Fresh installs skip every step because the current migrations no
+ * longer declare the foreign key.
  */
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
