@@ -1671,19 +1671,108 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
-  it("keys the quarantine identity on the effective provider home only", () => {
+  it("keeps a shared data directory blocked across different homes", async () => {
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrl: "http://127.0.0.1:59000",
+    };
+    const sharedData = "/tmp/pr2475-shared-data";
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: sharedData },
+              poolIsolationKey: "synara-thread-shared-data-a",
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+
+          const closeExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
+          expect(Exit.isFailure(closeExit)).toBe(true);
+
+          // The same data directory is shared state even from another HOME.
+          const secondScope = yield* Scope.make();
+          const blocked = yield* Effect.exit(
+            runtime
+              .connectToOpenCodeServer({
+                binaryPath: "opencode",
+                cwd: "/repo",
+                environment: { HOME: "/tmp/pr2475-home-b", XDG_DATA_HOME: sharedData },
+                poolIsolationKey: "synara-thread-shared-data-b",
+              })
+              .pipe(Effect.provideService(Scope.Scope, secondScope)),
+          );
+          expect(Exit.isFailure(blocked)).toBe(true);
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
+
+          // A different data directory is unrelated state.
+          const thirdScope = yield* Scope.make();
+          const third = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              environment: {
+                HOME: "/tmp/pr2475-home-b",
+                XDG_DATA_HOME: "/tmp/pr2475-other-data",
+              },
+              poolIsolationKey: "synara-thread-other-data",
+            })
+            .pipe(Effect.provideService(Scope.Scope, thirdScope));
+          expect(third.url).toBe("http://127.0.0.1:59001");
+          yield* Scope.close(secondScope, Exit.void);
+          yield* Scope.close(thirdScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
+  it("keys the quarantine identity on the effective data directory", () => {
     const base = { homeDir: "/tmp/pr2475-home", isolationRootDir: "/tmp/pr2475-state" };
     const accountA = pooledServerStateIdentity({ ...base, instanceId: "account-a" });
 
-    // Deterministic and free of volatile values: the ambient home is the default.
-    expect(pooledServerStateIdentity({})).toBe(process.env.HOME ?? process.env.USERPROFILE ?? "");
+    // Deterministic and free of volatile values.
+    expect(pooledServerStateIdentity({})).toBe(pooledServerStateIdentity({}));
     expect(pooledServerStateIdentity({ ...base, instanceId: "account-a" })).toBe(accountA);
 
-    // A different instance or a selected HOME is a different provider state.
+    // A different instance is a different provider home and data directory.
     expect(pooledServerStateIdentity({ ...base, instanceId: "account-b" })).not.toBe(accountA);
+
+    // The shared data directory is the identity even from another HOME.
+    const sharedData = "/tmp/pr2475-shared-data";
     expect(
-      pooledServerStateIdentity({ ...base, environment: { HOME: "/tmp/pr2475-selected-home" } }),
-    ).not.toBe(accountA);
+      pooledServerStateIdentity({
+        ...base,
+        environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: sharedData },
+      }),
+    ).toBe(
+      pooledServerStateIdentity({
+        ...base,
+        environment: { HOME: "/tmp/pr2475-home-b", XDG_DATA_HOME: sharedData },
+      }),
+    );
+
+    // OPENCODE_DATA_DIR wins over XDG_DATA_HOME, and another data dir is another state.
+    expect(
+      pooledServerStateIdentity({
+        ...base,
+        environment: {
+          HOME: "/tmp/pr2475-home-a",
+          XDG_DATA_HOME: sharedData,
+          OPENCODE_DATA_DIR: "/tmp/pr2475-opencode-data",
+        },
+      }),
+    ).not.toBe(
+      pooledServerStateIdentity({
+        ...base,
+        environment: { HOME: "/tmp/pr2475-home-b", XDG_DATA_HOME: sharedData },
+      }),
+    );
   });
 
   it("reports and blocks a server whose exit-watcher teardown is unproven", async () => {

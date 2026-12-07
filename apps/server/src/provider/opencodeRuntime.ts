@@ -397,10 +397,12 @@ function openCodeProcessEnvDriver(cliSpec: OpenCodeCompatibleCliSpec): "opencode
 }
 
 /**
- * Identity of the provider state a server can mutate: its effective provider
- * home, resolved exactly like the spawn environment does. instanceId and a
- * selected HOME move it; cwd and the binary do not. Metadata-only resolution,
- * so no home directory is created.
+ * Identity of the provider state a server can mutate: the effective data
+ * directory, resolved exactly like the spawn environment does. OPENCODE_DATA_DIR
+ * wins over XDG_DATA_HOME, which wins over the home fallback, so a shared data
+ * directory is one identity even from different homes, while a different data
+ * directory is another identity. cwd and the binary never participate.
+ * Metadata-only resolution, so no directory is created.
  */
 export function pooledServerStateIdentity(input: {
   readonly cliSpec?: OpenCodeCompatibleCliSpec;
@@ -417,7 +419,11 @@ export function pooledServerStateIdentity(input: {
     ...(input.isolationRootDir !== undefined ? { isolationRootDir: input.isolationRootDir } : {}),
     skipHomePreparation: true,
   });
-  return (env.HOME ?? env.USERPROFILE ?? "").trim();
+  return (
+    env.OPENCODE_DATA_DIR?.trim() ||
+    env.XDG_DATA_HOME?.trim() ||
+    (env.HOME ?? env.USERPROFILE ?? "").trim()
+  );
 }
 
 function environmentFingerprint(
