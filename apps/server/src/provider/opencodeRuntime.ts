@@ -48,7 +48,11 @@ import {
   makeEffectProcessCommand,
   spawnProviderProcess,
 } from "../platform/effectProcessRuntime.ts";
-import { captureProcessTree, type CapturedProcessTree } from "../platform/processTreeController.ts";
+import {
+  captureProcessTree,
+  type CapturedProcess,
+  type CapturedProcessTree,
+} from "../platform/processTreeController.ts";
 
 import { NetService, type NetServiceShape } from "@synara/shared/Net";
 import { expandHomePath } from "@synara/shared/synaraHome";
@@ -56,6 +60,7 @@ import { buildOpenCodeServerProcessEnv as buildOpenCodeServerLaunchEnv } from ".
 import { buildProviderProcessEnv } from "./providerProcessEnv.ts";
 import { readOpenCodeAuthFileUtf8 } from "./openCodeAuthPaths.ts";
 import {
+  ProviderProcessExitUnprovenError,
   teardownEffectProcessTree,
   teardownProviderProcessTree,
   prepareProviderProcessTeardown,
@@ -468,11 +473,51 @@ export function pooledServerStateIdentity(input: {
  * Process ownership retained for a teardown that may start after the root
  * exited. `afterReady` records that the snapshot was taken once the server
  * finished starting: it covers the whole startup interval, but not children
- * spawned later in its lifetime.
+ * spawned later in its lifetime. The tree accumulates every identity verified
+ * during the server's life, so a retry never forgets a worker an earlier stop
+ * found.
  */
 interface OwnershipSnapshot {
   readonly tree: CapturedProcessTree;
   readonly afterReady: boolean;
+}
+
+/** Union verified owned identities into the retained tree; a pid's latest identity wins. */
+function mergeOwnedDescendants(
+  tree: CapturedProcessTree,
+  descendants: ReadonlyArray<CapturedProcess>,
+): CapturedProcessTree {
+  if (descendants.length === 0) return tree;
+  const merged = new Map(tree.descendants.map((process) => [process.pid, process]));
+  for (const process of descendants) merged.set(process.pid, process);
+  return { ...tree, descendants: [...merged.values()] };
+}
+
+/**
+ * Keeps the survivors an unproven teardown verified, so the next retry checks
+ * them too instead of clearing the quarantine from an older snapshot.
+ */
+function retainUnprovenDescendants(
+  ownershipSnapshotRef: Ref.Ref<OwnershipSnapshot | null>,
+  cause: unknown,
+): Effect.Effect<void> {
+  const unproven =
+    cause instanceof ProviderProcessExitUnprovenError
+      ? cause
+      : cause instanceof OpenCodeRuntimeError &&
+          cause.cause instanceof ProviderProcessExitUnprovenError
+        ? cause.cause
+        : null;
+  const remaining = unproven === null ? null : unproven.remainingDescendants;
+  if (unproven === null || remaining === null || remaining.length === 0) return Effect.void;
+  return Ref.update(ownershipSnapshotRef, (current) =>
+    current === null
+      ? {
+          tree: { descendants: [...remaining], captureComplete: unproven.captureComplete },
+          afterReady: false,
+        }
+      : { ...current, tree: mergeOwnedDescendants(current.tree, remaining) },
+  );
 }
 
 /**
@@ -481,14 +526,15 @@ interface OwnershipSnapshot {
  * sees the real tree. A retained pre-exit snapshot can verify its identities
  * after the root exited, but only a snapshot taken at/after readiness covers the
  * whole startup interval: a launch snapshot cannot see a helper spawned between
- * launch and readiness.
+ * launch and readiness. Survivors of every attempt are kept in the snapshot.
  */
 function retryProviderTeardownProof(
   child: ChildProcessSpawner.ChildProcessHandle,
   teardownProcessTree: typeof teardownProviderProcessTree,
-  ownershipSnapshot: OwnershipSnapshot | null,
+  ownershipSnapshotRef: Ref.Ref<OwnershipSnapshot | null>,
 ): Effect.Effect<boolean, OpenCodeRuntimeError> {
   return Effect.gen(function* () {
+    const ownershipSnapshot = yield* Ref.get(ownershipSnapshotRef);
     const running = yield* child.isRunning.pipe(Effect.orElseSucceed(() => false));
     if (!running && ownershipSnapshot === null) return false;
     const result = yield* Effect.tryPromise({
@@ -499,7 +545,7 @@ function retryProviderTeardownProof(
           detail: `Failed to prove OpenCode server process-tree exit: ${openCodeRuntimeErrorDetail(cause)}`,
           cause,
         }),
-    });
+    }).pipe(Effect.tapError((error) => retainUnprovenDescendants(ownershipSnapshotRef, error)));
     // A late snapshot alone is not proof; retained pre-exit identities are.
     return (
       result.capturedBeforeRootExit !== false ||
@@ -1417,6 +1463,12 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                     // taken here rather than around a pooled scope only.
                     const closeExit = yield* runGatedTeardown(serverStateIdentity, teardown);
                     if (Exit.isFailure(closeExit)) {
+                      // Keep the survivors this attempt verified: the retry
+                      // must check the same identities, not an older snapshot.
+                      yield* retainUnprovenDescendants(
+                        ownershipSnapshotRef,
+                        Cause.squash(closeExit.cause),
+                      );
                       // Keep the child handle and a proof that can still be
                       // retried; the identity stays blocked until it succeeds.
                       const proofs = pendingTeardownProofs.get(serverStateIdentity) ?? new Map();
@@ -1424,7 +1476,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                         prove: retryProviderTeardownProof(
                           child,
                           teardownProcessTree,
-                          ownershipSnapshot,
+                          ownershipSnapshotRef,
                         ),
                       });
                       pendingTeardownProofs.set(serverStateIdentity, proofs);
@@ -1654,6 +1706,18 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         // after readiness, so it covers the whole startup interval, and it is
         // flagged as such. It is still bounded by the startup budget.
         const readinessSnapshot = yield* captureOwnedProcessTree(Number(child.pid));
+        // A scan taken after the root exited can be complete but empty (children
+        // reparented): that is not ownership evidence, and this connection must
+        // not be returned for a dead server.
+        const rootAliveAfterReadinessScan = yield* child.isRunning.pipe(
+          Effect.orElseSucceed(() => false),
+        );
+        if (!rootAliveAfterReadinessScan) {
+          return yield* new OpenCodeRuntimeError({
+            operation: "startOpenCodeServerProcess",
+            detail: `${cliSpec.displayName} server exited during the post-readiness process scan.`,
+          });
+        }
         yield* Ref.update(ownershipSnapshotRef, (current) => {
           const tree = readinessSnapshot ?? current?.tree;
           if (tree === undefined) return null;
@@ -1880,10 +1944,17 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
     yield* Effect.addFinalizer(() =>
       pooledServerMutex.withPermit(
         Effect.gen(function* () {
+          const failures: Array<Cause.Cause<never>> = [];
           for (const pooledServer of Array.from(pooledServers.values())) {
             // Shutdown must keep retiring the remaining entries even when one
-            // cannot prove its tree stopped; closePooledServer reports that.
-            yield* Effect.exit(closePooledServer(pooledServer));
+            // cannot prove its tree stopped, but it must not report success.
+            const closeExit = yield* Effect.exit(closePooledServer(pooledServer));
+            if (Exit.isFailure(closeExit)) failures.push(closeExit.cause);
+          }
+          if (failures.length > 0) {
+            return yield* Effect.failCause(
+              failures.reduce((combined, cause) => Cause.combine(combined, cause)),
+            );
           }
         }),
       ),

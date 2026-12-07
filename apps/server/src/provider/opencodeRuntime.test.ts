@@ -39,6 +39,7 @@ import {
   openCodeBinarySearchDirectories,
 } from "./providerBinaryResolution.ts";
 import type { TeardownProcessChildrenSnapshotObserver } from "../platform/windowsProcessSnapshot.ts";
+import type { CapturedProcess, CapturedProcessTree } from "../platform/processTreeController.ts";
 import { ProviderProcessExitUnprovenError } from "../platform/supervisedProcessTeardown.ts";
 
 const encoder = new TextEncoder();
@@ -128,6 +129,8 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
   readyPrefixes?: Array<string | undefined>;
   serverExits?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
   serverRunning?: boolean;
+  /** Per-spawn isRunning; falls back to serverRunning. */
+  isRunningEffects?: Array<Effect.Effect<boolean, never> | undefined>;
   onSpawn?: (url: string) => void;
 }) {
   return Layer.succeed(
@@ -146,15 +149,18 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
       state.processUrls?.set(pid, url);
       state.onSpawn?.(url);
       const readyPrefix = state.readyPrefixes?.[index] ?? state.readyPrefix;
+      const isRunning = state.isRunningEffects?.[index];
       return Effect.succeed(
         mockOpenCodeServerHandle({
           stdout: `${readyPrefix ?? OPENCODE_CLI_SPEC.serverReadyPrefix} on ${url}\n`,
           stderr: "",
           pid,
           ...(exitCode !== undefined ? { exitCode } : {}),
-          ...(state.serverRunning !== undefined
-            ? { isRunning: Effect.succeed(state.serverRunning) }
-            : {}),
+          ...(isRunning !== undefined
+            ? { isRunning }
+            : state.serverRunning !== undefined
+              ? { isRunning: Effect.succeed(state.serverRunning) }
+              : {}),
           kill: () =>
             Effect.sync(() => {
               state.killUrls.push(url);
@@ -184,6 +190,8 @@ function openCodeRuntimePoolTestLayer(state: {
   killUrls: Array<string>;
   readyPrefix?: string;
   serverExits?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
+  /** Per-spawn isRunning; falls back to serverRunning. */
+  isRunningEffects?: Array<Effect.Effect<boolean, never> | undefined>;
   /** Server URL -> remaining unproven teardowns (omit the value for unlimited). */
   unprovenUrls?: ReadonlyMap<string, number>;
   /** Server URLs whose teardown resolves with a snapshot taken after root exit. */
@@ -194,6 +202,10 @@ function openCodeRuntimePoolTestLayer(state: {
   teardownCalls?: Map<string, number>;
   /** Runs for every teardown call; can block a retry deterministically. */
   onTeardown?: (url: string, call: number) => Promise<void>;
+  /** Survivors reported by a thrown unproven teardown. */
+  unprovenDescendants?: ReadonlyArray<CapturedProcess>;
+  /** Ownership tree received by every teardown call, in order. */
+  ownershipTrees?: Array<CapturedProcessTree | undefined>;
   /** Set when a teardown receives the retained pre-exit process tree. */
   sawOwnershipSnapshot?: boolean;
 }) {
@@ -210,6 +222,7 @@ function openCodeRuntimePoolTestLayer(state: {
       fetchImpl: legacyProbeResponse,
       teardownProcessTree: async ({ rootPid, ownershipSnapshot }) => {
         if (ownershipSnapshot !== undefined) state.sawOwnershipSnapshot = true;
+        state.ownershipTrees?.push(ownershipSnapshot);
         const url = processUrls.get(rootPid);
         if (url) state.killUrls.push(url);
         if (url !== undefined && state.teardownCalls !== undefined) {
@@ -224,7 +237,7 @@ function openCodeRuntimePoolTestLayer(state: {
           throw new ProviderProcessExitUnprovenError({
             rootPid,
             rootExited: true,
-            remainingDescendantPids: null,
+            remainingDescendants: state.unprovenDescendants ?? null,
             captureComplete: false,
             captureError: "ps failed: timed out",
           });
@@ -1854,11 +1867,12 @@ describe("OpenCodeRuntime local server pool", () => {
   });
 
   it("does not clear a quarantine from an exited root alone", async () => {
+    let serverRunning = true;
     const state = {
       spawnUrls: [] as Array<string>,
       killUrls: [] as Array<string>,
       unprovenUrls: new Map([["http://127.0.0.1:59000", Number.POSITIVE_INFINITY]]),
-      serverRunning: false,
+      isRunningEffects: [Effect.sync(() => serverRunning)],
     };
 
     await Effect.runPromise(
@@ -1875,6 +1889,7 @@ describe("OpenCodeRuntime local server pool", () => {
             .pipe(Effect.provideService(Scope.Scope, firstScope));
           const closeExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
           expect(Exit.isFailure(closeExit)).toBe(true);
+          serverRunning = false;
 
           // The root exited, so a fresh capture could not see reparented
           // descendants: that is not proof, and the teardown must not run.
@@ -2141,6 +2156,95 @@ describe("OpenCodeRuntime local server pool", () => {
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
+  });
+
+  it("retries the survivors an earlier unproven teardown verified", async () => {
+    const url = "http://127.0.0.1:59000";
+    const worker: CapturedProcess = { pid: 4242, command: "mcp-worker", startedAt: "worker-start" };
+    const ownershipTrees: Array<CapturedProcessTree | undefined> = [];
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrls: new Map([[url, 1]]),
+      unprovenDescendants: [worker],
+      ownershipTrees,
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-survivor",
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+          const firstClose = yield* Effect.exit(Scope.close(firstScope, Exit.void));
+          expect(Exit.isFailure(firstClose)).toBe(true);
+
+          const secondScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-survivor",
+            })
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+          // The retry must check the survivor the first stop verified, not the
+          // older readiness snapshot that never saw it.
+          expect(ownershipTrees[1]?.descendants).toContainEqual(worker);
+          yield* Scope.close(secondScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
+  it("fails startup when the root exits during the readiness scan", async () => {
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      isRunningEffects: [Effect.succeed(false)],
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const connectExit = yield* Effect.exit(
+            runtime.connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-dead-ready",
+            }),
+          );
+          // A complete but empty scan after root exit is not ownership evidence.
+          expect(Exit.isFailure(connectExit)).toBe(true);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
+  it("reports an unproven teardown during runtime shutdown", async () => {
+    const url = "http://127.0.0.1:59000";
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrls: new Map([[url, Number.POSITIVE_INFINITY]]),
+    };
+
+    const shutdownExit = await Effect.runPromiseExit(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          yield* runtime.connectToOpenCodeServer({ binaryPath: "opencode" });
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+    // Closing every entry must not discard their failures.
+    expect(Exit.isFailure(shutdownExit)).toBe(true);
   });
 
   it("keys the quarantine identity on the effective data directory", async () => {
