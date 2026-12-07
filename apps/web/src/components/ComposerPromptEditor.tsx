@@ -528,9 +528,9 @@ interface ComposerPromptEditorProps {
   placeholder: string;
   /**
    * A predicted next message to show instead of the placeholder while the editor is empty:
-   * dimmed ghost text followed by a Tab key chip, wrapping up to three rows (the field grows
-   * to fit them) and ending with an ellipsis past them. It never enters the Lexical document
-   * or the draft; the owner decides what Tab does with it.
+   * dimmed ghost text followed by a Tab key chip, wrapping in the editor's cell (the field
+   * grows with it) with the last word kept beside the chip. It never enters the Lexical
+   * document or the draft; the owner decides what Tab does with it.
    */
   prediction?: string | null | undefined;
   ariaLabel?: string | undefined;
