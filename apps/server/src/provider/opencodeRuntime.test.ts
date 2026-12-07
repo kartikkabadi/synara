@@ -2254,6 +2254,71 @@ describe("OpenCodeRuntime local server pool", () => {
     expect(Exit.isFailure(shutdownExit)).toBe(true);
   });
 
+  it("clears the quarantine when a canceled waiter's proof finishes", async () => {
+    const url = "http://127.0.0.1:59000";
+    const teardownCalls = new Map<string, number>();
+    let retryStartedResolve!: () => void;
+    const retryStarted = new Promise<void>((resolve) => {
+      retryStartedResolve = resolve;
+    });
+    let retryGateResolve!: () => void;
+    const retryGate = new Promise<void>((resolve) => {
+      retryGateResolve = resolve;
+    });
+    let retryFinishedResolve!: () => void;
+    const retryFinished = new Promise<void>((resolve) => {
+      retryFinishedResolve = resolve;
+    });
+
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      unprovenUrls: new Map([[url, 1]]),
+      teardownCalls,
+      onTeardown: async (teardownUrl: string, call: number) => {
+        if (teardownUrl !== url || call !== 2) return;
+        retryStartedResolve();
+        await retryGate;
+        retryFinishedResolve();
+      },
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-canceled-proof",
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+          expect(Exit.isFailure(yield* Effect.exit(Scope.close(firstScope, Exit.void)))).toBe(true);
+
+          // This launch starts the retry proof and is canceled while it waits.
+          const waitingScope = yield* Scope.make();
+          const waiting = yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-canceled-proof",
+            })
+            .pipe(Effect.provideService(Scope.Scope, waitingScope), Effect.forkChild);
+          yield* Effect.promise(() => retryStarted);
+          yield* Fiber.interrupt(waiting);
+
+          // The proof still finishes and clears the quarantine by itself, so
+          // shutdown must not report an unproven exit.
+          retryGateResolve();
+          yield* Effect.promise(() => retryFinished);
+          yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 50)));
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
   it("keys the quarantine identity on the effective data directory", async () => {
     const identity = (input: Parameters<typeof pooledServerStateIdentity>[0]) =>
       Effect.runPromise(pooledServerStateIdentity(input));

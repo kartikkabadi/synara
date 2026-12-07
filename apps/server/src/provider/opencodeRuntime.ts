@@ -519,15 +519,16 @@ function retainUnprovenDescendants(
 
 /**
  * Accepts a post-exit teardown only when the evidence covers the server's
- * lifetime. A POSIX process group is lifetime-scoped; a retained snapshot only
- * covers startup, so Windows (which has no enumerable group) stays blocked.
+ * lifetime. A POSIX process group is lifetime-scoped; on Windows a complete
+ * late scan of a non-reused root is the equivalent lifetime evidence.
  */
 function acceptsPostExitProof(
   result: SupervisedProcessTeardownResult,
   groupOwned: boolean,
 ): boolean {
   if (result.capturedBeforeRootExit !== false) return true;
-  return groupOwned && result.ownershipGroupUsed === true;
+  if (groupOwned) return result.ownershipGroupUsed === true;
+  return result.lateOwnershipVerified === true;
 }
 
 /** The child owns its POSIX process group; Windows has no enumerable group. */
@@ -1251,7 +1252,14 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               proved
                 ? Effect.sync(() => {
                     const current = pendingTeardownProofs.get(stateIdentity);
-                    if (current?.get(pid) === proof) current.delete(pid);
+                    if (current?.get(pid) !== proof) return;
+                    current.delete(pid);
+                    // The proof fiber can finish after every waiter was
+                    // canceled: clear the quarantine with the last proof.
+                    if (current.size === 0) {
+                      pendingTeardownProofs.delete(stateIdentity);
+                      unretiredServerIdentities.delete(stateIdentity);
+                    }
                   })
                 : Effect.void,
             ),
