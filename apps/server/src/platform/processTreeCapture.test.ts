@@ -7,6 +7,7 @@ import { captureProcessTree } from "./processTreeController";
 describe("asynchronous POSIX process capture", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     vi.useRealTimers();
   });
 
@@ -40,6 +41,19 @@ describe("asynchronous POSIX process capture", () => {
               captureComplete: true,
             },
       );
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "reports a real spawn failure as an incomplete capture",
+    async () => {
+      vi.stubEnv("PATH", "/nonexistent-synara-process-scan");
+      const tree = await captureProcessTree(100, { platform: "darwin" });
+      expect(tree).toEqual({
+        descendants: [],
+        captureComplete: false,
+        captureError: expect.stringContaining("ENOENT"),
+      });
     },
   );
 

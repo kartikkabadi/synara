@@ -382,6 +382,7 @@ describe("teardownProviderProcessTree", () => {
       rootExited: true,
       captureComplete: false,
       remainingDescendantPids: null,
+      captureError: "ENOENT: spawn ps",
       message: expect.stringContaining("process snapshot failed: ENOENT: spawn ps"),
     });
     expect(signals).toEqual([

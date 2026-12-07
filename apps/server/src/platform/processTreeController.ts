@@ -125,6 +125,9 @@ export function collectDescendantProcesses(
 
 const PROCESS_TABLE_SCAN_ARGS = ["-eo", "pid=,ppid=,lstart=,command="] as const;
 
+// The scan and its retries share one budget. A slow but successful first scan
+// may use all of it, and a hung scan delays teardown by at most this long
+// before failing closed with no captured descendants.
 const ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS = 5_000;
 
 function processTableScanOptions(timeout = PROCESS_TREE_SCAN_TIMEOUT_MS) {
