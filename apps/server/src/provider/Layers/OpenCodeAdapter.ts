@@ -280,7 +280,9 @@ interface OpenCodeSessionContext extends OpenCodeMessageState<Part> {
   activeVariant: string | undefined;
   readonly stopped: Ref.Ref<boolean>;
   /** Set when retirement could not prove the server tree stopped; cleared only by deletion. */
-  retirementFailure?: Cause.Cause<never>;
+  retirementFailure?: Cause.Cause<never> | undefined;
+  /** Connect input, retained so a failed server teardown can be retried on Stop. */
+  readonly serverInput?: Parameters<OpenCodeRuntimeShape["connectToOpenCodeServer"]>[0];
   readonly eventsAbortController: AbortController;
   readonly eventsReady: Deferred.Deferred<void>;
   nativeTranscriptNeedsReconciliation: boolean;
@@ -1854,7 +1856,6 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           return;
         }
         const turnId = context.activeTurnId;
-        sessions.delete(context.session.threadId);
         const pendingInteractionSessions = new Set(
           [...context.pendingPermissions.values(), ...context.pendingQuestions.values()].map(
             (request) => request.sessionID,
@@ -1903,10 +1904,23 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             sessionID: context.openCodeSessionId,
           }),
         ).pipe(Effect.ignore({ log: true }));
-        yield* releaseOpenCodeSessionResources(
-          context,
-          settleAllOpenCodeBackgroundTasks(context, { status: "stopped" }),
+        const releaseExit = yield* Effect.exit(
+          releaseOpenCodeSessionResources(
+            context,
+            settleAllOpenCodeBackgroundTasks(context, { status: "stopped" }),
+          ),
         );
+        if (Exit.isFailure(releaseExit)) {
+          // Keep the stopped context registered: a later Stop must find the
+          // failed proof instead of reporting success for a still-running tree.
+          context.retirementFailure = releaseExit.cause;
+          yield* Effect.logError(
+            `${adapterConfig.displayName} could not prove the crashed server tree stopped`,
+            { threadId: context.session.threadId, cause: Cause.pretty(releaseExit.cause) },
+          );
+          return;
+        }
+        sessions.delete(context.session.threadId);
       });
 
       const emitAssistantTextDelta = Effect.fn("emitAssistantTextDelta")(function* (
@@ -4387,26 +4401,29 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           const sessionOwnsServerProcess = poolIsolationKey !== undefined;
 
           let sessionScopeTransferred = false;
+          const serverConnectInput: Parameters<OpenCodeRuntimeShape["connectToOpenCodeServer"]>[0] =
+            {
+              binaryPath,
+              cliSpec: adapterConfig.cliSpec,
+              cwd: directory,
+              homeDir: serverConfig.homeDir,
+              isolationRootDir: serverConfig.stateDir,
+              ...(resolvedProviderInstanceId !== undefined
+                ? { instanceId: resolvedProviderInstanceId }
+                : {}),
+              ...(serverUrl ? { serverUrl } : {}),
+              ...(environment !== undefined ? { environment } : {}),
+              ...(experimentalWebSockets ? { experimentalWebSockets: true } : {}),
+              ...(poolIsolationKey ? { poolIsolationKey } : {}),
+            };
           const installed = yield* Effect.acquireUseRelease(
             Scope.make(),
             (sessionScope) =>
               Effect.gen(function* () {
                 const startedExit = yield* Effect.exit(
                   Effect.gen(function* () {
-                    const server = yield* openCodeRuntime.connectToOpenCodeServer({
-                      binaryPath,
-                      cliSpec: adapterConfig.cliSpec,
-                      cwd: directory,
-                      homeDir: serverConfig.homeDir,
-                      isolationRootDir: serverConfig.stateDir,
-                      ...(resolvedProviderInstanceId !== undefined
-                        ? { instanceId: resolvedProviderInstanceId }
-                        : {}),
-                      ...(serverUrl ? { serverUrl } : {}),
-                      ...(environment !== undefined ? { environment } : {}),
-                      ...(experimentalWebSockets ? { experimentalWebSockets: true } : {}),
-                      ...(poolIsolationKey ? { poolIsolationKey } : {}),
-                    });
+                    const server =
+                      yield* openCodeRuntime.connectToOpenCodeServer(serverConnectInput);
                     if (retiringContext !== undefined) {
                       // The replacement was acquired, so the retired context can
                       // no longer be needed for cleanup reporting.
@@ -4682,6 +4699,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                   activeAgent: undefined,
                   activeVariant: undefined,
                   stopped: yield* Ref.make(false),
+                  serverInput: serverConnectInput,
                   sessionScope: started.sessionScope,
                   eventsAbortController: new AbortController(),
                   eventsReady: yield* Deferred.make<void>(),
@@ -5180,9 +5198,18 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           const context = sessions.get(threadId);
           if (!context) return;
           if (context.retirementFailure !== undefined) {
-            // A later Stop must not report success for a retirement that could
-            // not prove the server tree stopped.
-            return yield* Effect.failCause(context.retirementFailure);
+            // Retry the retained server teardown before giving up: the worker
+            // that survived the first stop may have exited since.
+            const retried =
+              context.serverInput !== undefined && openCodeRuntime.retryServerTeardown !== undefined
+                ? yield* Effect.exit(openCodeRuntime.retryServerTeardown(context.serverInput))
+                : undefined;
+            if (retried === undefined || Exit.isFailure(retried)) {
+              // A later Stop must not report success for a retirement that could
+              // not prove the server tree stopped.
+              return yield* Effect.failCause(context.retirementFailure);
+            }
+            context.retirementFailure = undefined;
           }
           const wasStopped = yield* Ref.get(context.stopped);
           const stopExit = yield* Effect.exit(

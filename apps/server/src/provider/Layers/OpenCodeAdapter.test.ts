@@ -197,6 +197,8 @@ function createMockOpenCodeRuntime(options?: {
   readonly sessionUpdate?: (input: Record<string, unknown>) => Promise<unknown>;
   /** A finalizer on the caller's scope dies with this error during cleanup. */
   readonly scopeCloseError?: Error;
+  /** Retry of the retained server teardown; each Stop calls it before giving up. */
+  readonly retryTeardownError?: () => OpenCodeRuntimeError | undefined;
   /** A finalizer on the caller's scope that can suspend cleanup. */
   readonly scopeCloseBarrier?: Effect.Effect<void>;
   readonly connectUnprovenTeardown?: boolean;
@@ -396,6 +398,10 @@ function createMockOpenCodeRuntime(options?: {
         };
       }),
     runOpenCodeCommand: () => unexpectedOperation("runOpenCodeCommand"),
+    retryServerTeardown: () => {
+      const error = options?.retryTeardownError?.();
+      return error !== undefined ? Effect.fail(error) : Effect.void;
+    },
     createOpenCodeSdkClient,
     loadOpenCodeInventory: () =>
       options?.inventoryError
@@ -2787,6 +2793,12 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
         operation: "stopOpenCodeServerProcess",
         detail: "Failed to prove OpenCode server process-tree exit: ps failed",
       }),
+      // The retained teardown still cannot be proven on the next Stop.
+      retryTeardownError: () =>
+        new OpenCodeRuntimeError({
+          operation: "stopOpenCodeServerProcess",
+          detail: "the server tree is still unproven",
+        }),
     });
     const threadId = asThreadId("thread-restart-stop");
 
@@ -2805,11 +2817,20 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
   });
 
   it("preserves an explicit stop's unproven teardown across retries", async () => {
+    let retries = 0;
     const runtime = createMockOpenCodeRuntime({
       scopeCloseError: new OpenCodeRuntimeError({
         operation: "stopOpenCodeServerProcess",
         detail: "Failed to prove OpenCode server process-tree exit: ps failed",
       }),
+      // The first retry still cannot prove the stop; the second one can.
+      retryTeardownError: () =>
+        ++retries === 1
+          ? new OpenCodeRuntimeError({
+              operation: "stopOpenCodeServerProcess",
+              detail: "the remaining worker is still running",
+            })
+          : undefined,
     });
     const threadId = asThreadId("thread-stop-unproven");
 
@@ -2819,14 +2840,19 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
         yield* startFullAccess(adapter, threadId);
         const firstStop = yield* Effect.exit(adapter.stopSession(threadId));
         expect(Exit.isFailure(firstStop)).toBe(true);
-        // The context is already marked stopped, so a second Stop must not
-        // delete it and report success without a new exit proof.
-        const secondStop = yield* Effect.exit(adapter.stopSession(threadId));
-        expect(Exit.isFailure(secondStop)).toBe(true);
-        expect((yield* adapter.listSessions()).some((s) => s.threadId === threadId)).toBe(true);
         // The context stays findable for cleanup, but is not a live runtime.
         expect(yield* adapter.hasRetainedSession!(threadId)).toBe(true);
         expect(yield* adapter.hasSession(threadId)).toBe(false);
+
+        // A second Stop retries the retained teardown instead of replaying the
+        // cached failure; this retry still fails and keeps the context.
+        const secondStop = yield* Effect.exit(adapter.stopSession(threadId));
+        expect(Exit.isFailure(secondStop)).toBe(true);
+        expect(yield* adapter.hasRetainedSession!(threadId)).toBe(true);
+
+        // The next retry proves the tree gone, so the context can be cleared.
+        yield* adapter.stopSession(threadId);
+        expect((yield* adapter.listSessions()).some((s) => s.threadId === threadId)).toBe(false);
       }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
     );
   });
@@ -2838,6 +2864,11 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
         operation: "stopOpenCodeServerProcess",
         detail: "Failed to prove OpenCode server process-tree exit: ps failed",
       }),
+      retryTeardownError: () =>
+        new OpenCodeRuntimeError({
+          operation: "stopOpenCodeServerProcess",
+          detail: "the server tree is still unproven",
+        }),
       connectError: () =>
         ++connects === 2
           ? new OpenCodeRuntimeError({
