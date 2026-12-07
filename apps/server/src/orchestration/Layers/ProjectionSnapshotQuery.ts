@@ -1443,6 +1443,11 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     Result: ProjectionManagedWorktreeThreadRowSchema,
     execute: () =>
       sql`
+        WITH busy_delivery_threads AS (
+          SELECT DISTINCT thread_id
+          FROM orchestration_event_deliveries
+          WHERE state IN ('inflight', 'retry', 'uncertain', 'dead')
+        )
         SELECT
           thread_id AS "threadId",
           archived_at AS "archivedAt",
@@ -1459,9 +1464,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
             WHERE turns.thread_id = projection_threads.thread_id
               AND turns.turn_id = projection_threads.latest_turn_id AND turns.state = 'running'
           ) OR EXISTS (
-            SELECT 1 FROM orchestration_event_deliveries AS deliveries
+            SELECT 1 FROM busy_delivery_threads AS deliveries
             WHERE deliveries.thread_id = projection_threads.thread_id
-              AND deliveries.state IN ('claimed', 'uncertain', 'dead')
           ) AS busy
         FROM projection_threads
         WHERE worktree_path IS NOT NULL
