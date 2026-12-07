@@ -105,6 +105,7 @@ import {
 import { clampUsagePercent, nonNegativeFiniteNumber, positiveFiniteNumber } from "../tokenUsage.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 import {
+  ProviderProcessExitUnprovenError,
   teardownChildProcessTree,
   teardownProviderProcessTree,
 } from "../supervisedProcessTeardown.ts";
@@ -263,6 +264,21 @@ export function makePiBashProcessSupervisor(
       },
       (cause) => {
         active.teardown = undefined;
+        if (
+          cause instanceof ProviderProcessExitUnprovenError &&
+          cause.rootExited &&
+          (cause.remainingDescendantPids === null || cause.remainingDescendantPids.length === 0) &&
+          (active.child.exitCode !== null || active.child.signalCode !== null)
+        ) {
+          // The shell is gone and no snapshot can attribute its workers.
+          // Retrying the vanished pid cannot succeed; release ownership
+          // without marking teardown proven.
+          activeProcesses.delete(active);
+          Effect.runSync(
+            Effect.logWarning("pi.subprocess.teardown_unproven", { pid: active.child.pid }),
+          );
+          return;
+        }
         throw cause;
       },
     );

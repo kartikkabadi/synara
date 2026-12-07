@@ -221,6 +221,7 @@ import { ClaudeAdapter, type ClaudeAdapterShape } from "../Services/ClaudeAdapte
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 import {
   createProviderTeardownSnapshotObserver,
+  ProviderProcessExitUnprovenError,
   teardownChildProcessTree,
   teardownProviderProcessTree,
   withProviderTeardownSnapshotObserver,
@@ -761,6 +762,22 @@ function spawnOwnedClaudeCodeProcess(
     signal: options.signal,
     stdio: ["pipe", "pipe", "inherit"],
   }) as unknown as ClaudeOwnedProcess;
+}
+
+// An owned root that already exited with no captured survivors cannot be
+// retried into proof: its workers are reparented. Known survivors still block.
+function isExitedRootWithoutProof(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; current instanceof Error && depth < 8; depth += 1) {
+    if (current instanceof ProviderProcessExitUnprovenError) {
+      return (
+        current.rootExited &&
+        (current.remainingDescendantPids === null || current.remainingDescendantPids.length === 0)
+      );
+    }
+    current = current.cause;
+  }
+  return false;
 }
 
 async function readInstalledClaudeCliVersion(input: {
@@ -2659,12 +2676,12 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         : Effect.gen(function* () {
             const pid = owner.process?.pid;
             if (pid === undefined) return undefined;
-            const captureOptions = observer
-              ? {
-                  captureWindowsChildren: () =>
-                    observer.captureWithin(WINDOWS_CLAUDE_TREE_CAPTURE_MS),
-                }
-              : {};
+            const captureWindowsChildren = observer
+              ? () => observer.captureWithin(WINDOWS_CLAUDE_TREE_CAPTURE_MS)
+              : undefined;
+            const captureOptions = captureWindowsChildren
+              ? { requireRoot: true, captureWindowsChildren }
+              : { requireRoot: true };
             const tree = yield* Effect.tryPromise(() =>
               captureClaudeProcessTree(pid, captureOptions),
             ).pipe(Effect.orElseSucceed(() => undefined));
@@ -7976,7 +7993,22 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           yield* assertSessionReplaceable(threadId);
           // Retire and prove the old process tree before spawning its replacement.
           // A replacement spawn failure is truthfully a stopped session, never two runtimes.
-          yield* stopSessionInternal(existing, { emitExitEvent: false });
+          yield* stopSessionInternal(existing, { emitExitEvent: false }).pipe(
+            // A CLI that exited before teardown has no recoverable snapshot:
+            // retrying cannot prove it. Retire the stopped session with the
+            // cleanup recorded as unproven instead of blocking every start.
+            Effect.catchIf(isExitedRootWithoutProof, (error) =>
+              Effect.gen(function* () {
+                yield* Effect.logWarning("claude.session.stop_unproven_after_exit", {
+                  threadId,
+                  detail: error.message,
+                });
+                if (sessions.get(threadId) === existing) {
+                  sessions.delete(threadId);
+                }
+              }),
+            ),
+          );
         }
         const processOwner: ClaudeProcessOwner = {};
 

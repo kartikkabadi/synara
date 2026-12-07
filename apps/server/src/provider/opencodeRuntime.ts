@@ -54,6 +54,7 @@ import { buildOpenCodeServerProcessEnv as buildOpenCodeServerLaunchEnv } from ".
 import { buildProviderProcessEnv } from "./providerProcessEnv.ts";
 import { readOpenCodeAuthFileUtf8 } from "./openCodeAuthPaths.ts";
 import {
+  createProviderTeardownSnapshotObserver,
   teardownEffectProcessTree,
   prepareProviderProcessTeardown,
   type ProviderProcessTeardownPreparationOptions,
@@ -62,10 +63,17 @@ import { isWindowsShellCommandMissingResult } from "../shell-command-detection.t
 import { parseOpenCodeReasoningOptions } from "./openCodeReasoningOptions.ts";
 import { detectOpenCodeProtocol } from "./openCodeProtocol.ts";
 import { isOpenCodeV2Client, withOpenCodeV2Client } from "./openCodeV2Client.ts";
-import { captureProcessTree, type CapturedProcessTree } from "../platform/processTreeController.ts";
+import {
+  captureProcessTree,
+  inspectProcessTree,
+  isProcessRunning,
+  type CapturedProcessTree,
+} from "../platform/processTreeController.ts";
 
 const DEFAULT_OPENCODE_SERVER_TIMEOUT_MS = 20_000;
 const DEFAULT_HOSTNAME = "127.0.0.1";
+// Bounds one Windows CIM check of retained identities on the pool retry path.
+const WINDOWS_CLEANUP_RECHECK_MS = 3_000;
 export const OPENCODE_LOCAL_SERVER_IDLE_TTL_MS = 5 * 60_000;
 const OPENCODE_STARTUP_OUTPUT_MAX_CHARS = 4_000;
 const REDACTED_STARTUP_SECRET = "[redacted]";
@@ -107,6 +115,14 @@ export interface OpenCodeServerProcess {
   readonly exitCode: Effect.Effect<number, never>;
   /** Password assigned to a managed OpenCode server, when HTTP auth is enabled. */
   readonly serverPassword?: string;
+  /**
+   * @internal Latest process identities captured while the server was alive.
+   * Later cleanup checks must never treat an empty post-exit scan as proof.
+   */
+  readonly processTreeEvidence?: {
+    readonly rootPid?: number;
+    current?: CapturedProcessTree;
+  };
 }
 
 export interface OpenCodeServerConnection {
@@ -174,6 +190,24 @@ function missingCliHint(cliSpec: OpenCodeCompatibleCliSpec, detail: string): str
   return /ENOENT|EACCES/i.test(detail)
     ? ` The ${cliSpec.displayName} CLI was not found or was not executable on PATH or in the standard install locations; install it (https://opencode.ai) or set an explicit binary path in provider settings.`
     : "";
+}
+
+// Union of identities: a fresh snapshot can miss a worker that exited before it
+// was read, and the retained snapshot can miss one started later. Incomplete
+// snapshots are never merged into proof.
+function mergeCapturedProcessTrees(
+  retained: CapturedProcessTree | undefined,
+  fresh: CapturedProcessTree | undefined,
+): CapturedProcessTree | undefined {
+  const complete = [retained, fresh].filter(
+    (tree): tree is CapturedProcessTree => tree !== undefined && tree.captureComplete !== false,
+  );
+  if (complete.length === 0) return retained ?? fresh;
+  const byPid = new Map<number, CapturedProcessTree["descendants"][number]>();
+  for (const tree of complete) {
+    for (const descendant of tree.descendants) byPid.set(descendant.pid, descendant);
+  }
+  return { descendants: [...byPid.values()], captureComplete: true };
 }
 
 export const runOpenCodeSdk = <A>(
@@ -1106,7 +1140,12 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         const captureServerProcessTree = options?.captureProcessTree ?? captureProcessTree;
         // A tree captured while the server is alive survives its exit. Closing
         // the scope after exit cannot recover reparented workers, so teardown
-        // verifies these identities instead.
+        // verifies these identities instead. The latest snapshot is shared with
+        // the pool so a failed close can be rechecked later.
+        const processTreeEvidence: {
+          rootPid?: number;
+          current?: CapturedProcessTree;
+        } = {};
         let retainedTree: CapturedProcessTree | undefined;
         const child = yield* spawnProviderProcess(
           {
@@ -1117,9 +1156,19 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                 Effect.tryPromise({
                   try: async () => {
                     try {
-                      const retained = retainedTree;
-                      const teardownDependencies = retained
-                        ? { captureProcessTree: async () => retained }
+                      // Refresh while the root may still be live: a worker
+                      // started after startup is otherwise missing, and the
+                      // union keeps older identities for inspection.
+                      const fresh = await captureServerProcessTree(Number(child.pid), {
+                        requireRoot: true,
+                      }).catch(() => undefined);
+                      const proofTree = mergeCapturedProcessTrees(retainedTree, fresh);
+                      if (proofTree) {
+                        retainedTree = proofTree;
+                        processTreeEvidence.current = proofTree;
+                      }
+                      const teardownDependencies = proofTree
+                        ? { captureProcessTree: async () => proofTree }
                         : {};
                       return await teardownEffectProcessTree(child, (input) =>
                         preparedTeardown.teardownProcessTree(input, teardownDependencies),
@@ -1157,6 +1206,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             });
           }),
         );
+        processTreeEvidence.rootPid = Number(child.pid);
 
         const stdoutRef = yield* Ref.make("");
         const stderrRef = yield* Ref.make("");
@@ -1341,11 +1391,12 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         // Preserve process-tree evidence while the server is alive; a later
         // post-exit scan cannot see reparented workers.
         retainedTree = yield* Effect.tryPromise(() =>
-          captureServerProcessTree(Number(child.pid)),
+          captureServerProcessTree(Number(child.pid), { requireRoot: true }),
         ).pipe(
           Effect.map((tree) => (tree.captureComplete === false ? undefined : tree)),
           Effect.orElseSucceed(() => undefined),
         );
+        if (retainedTree) processTreeEvidence.current = retainedTree;
 
         return {
           url: readyOption.value,
@@ -1354,6 +1405,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             Effect.map(Number),
             Effect.orElseSucceed(() => 0),
           ),
+          processTreeEvidence,
         } satisfies OpenCodeServerProcess;
       });
 
@@ -1495,19 +1547,45 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           };
           const key = pooledOpenCodeServerKey(pooledInput);
           const existing = pooledServers.get(key);
-          if (existing) {
-            if (!existing.reusable) {
-              // Its root exited and scope cleanup did not prove the tree retired.
-              // Fail closed instead of handing out a dead server or starting a
-              // second one while the old process tree is unproven.
-              return yield* new OpenCodeRuntimeError({
-                operation: "startOpenCodeServerProcess",
-                detail: `The previous ${(input.cliSpec ?? OPENCODE_CLI_SPEC).displayName} server at ${existing.server.url} exited and its process-tree cleanup is not proven; refusing to reuse it or start a replacement.`,
-              });
-            }
+          if (existing?.reusable) {
             yield* cancelPooledServerIdleClose(existing);
             existing.refCount += 1;
             return existing;
+          }
+          if (existing) {
+            // Its root exited and scope cleanup did not prove the tree retired.
+            // The scope cannot run finalizers twice, but the retained
+            // identities can still be checked: recover only on positive proof.
+            const evidence = existing.server.processTreeEvidence;
+            const observer = createProviderTeardownSnapshotObserver();
+            try {
+              const captureWindowsChildren = observer
+                ? () => observer.captureWithin(WINDOWS_CLEANUP_RECHECK_MS)
+                : undefined;
+              const windowsOptions = captureWindowsChildren ? { captureWindowsChildren } : {};
+              const rootPid = evidence?.rootPid;
+              const rootRunning =
+                rootPid === undefined
+                  ? true
+                  : yield* Effect.promise(() => isProcessRunning(rootPid, windowsOptions));
+              const inspection =
+                evidence?.current === undefined
+                  ? undefined
+                  : yield* Effect.promise(() =>
+                      inspectProcessTree(evidence.current!, windowsOptions),
+                    );
+              if (rootRunning || inspection?.verified !== true || inspection.survivors.length > 0) {
+                return yield* new OpenCodeRuntimeError({
+                  operation: "startOpenCodeServerProcess",
+                  detail: `The previous ${(input.cliSpec ?? OPENCODE_CLI_SPEC).displayName} server at ${existing.server.url} exited and its process-tree cleanup is not proven; refusing to reuse it or start a replacement.`,
+                });
+              }
+              // Every retained identity is gone: release the dead entry and
+              // let the caller start a fresh server under the same key.
+              yield* detachPooledServer(existing);
+            } finally {
+              observer?.dispose();
+            }
           }
 
           // Start lazily on first real use, then keep warm only while recent sessions need it.

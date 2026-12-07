@@ -55,6 +55,7 @@ import {
   resolveCodexModelForAccount,
 } from "./codexAppServerManager";
 import { formatMissingCodexWorkingDirectoryError } from "./codexWorkingDirectory";
+import { ProviderProcessExitUnprovenError } from "./provider/supervisedProcessTeardown.ts";
 import {
   CodexAppServerTransportError,
   CodexJsonlFramer,
@@ -6901,6 +6902,43 @@ describe("CodexAppServerManager process teardown", () => {
     expect(teardownProcessTree).toHaveBeenCalledTimes(2);
     expect(manager.listSessions()).toHaveLength(0);
     expect(closedEvents).toEqual(["session/closed"]);
+  });
+
+  it("keeps known surviving workers across teardown retries", async () => {
+    const teardownProcessTree = vi.fn(async () => ({ escalated: false, signalErrors: [] }));
+    let workerAlive = true;
+    const manager = new CodexAppServerManager(undefined, {
+      teardownProcessTree,
+      isProcessRunning: async () => workerAlive,
+    });
+    const threadId = asThreadId("thread-stop-survivor-retry");
+    const context = createStopContext(threadId, 42425);
+    Object.assign(context, {
+      teardownError: new Error("Failed to prove Codex app-server process-tree exit", {
+        cause: new ProviderProcessExitUnprovenError({
+          rootPid: 42425,
+          rootExited: true,
+          remainingDescendantPids: [42_426],
+          captureComplete: true,
+        }),
+      }),
+    });
+    (
+      manager as unknown as {
+        sessions: Map<ThreadId, unknown>;
+      }
+    ).sessions.set(threadId, context);
+
+    // A retry after root exit scans nothing useful; the known survivor keeps
+    // the barrier until its identity is gone.
+    await expect(manager.stopSession(threadId)).rejects.toThrow(
+      "Failed to prove Codex app-server process-tree exit",
+    );
+    expect(teardownProcessTree).not.toHaveBeenCalled();
+
+    workerAlive = false;
+    await manager.stopSession(threadId);
+    expect(teardownProcessTree).toHaveBeenCalledOnce();
   });
 });
 

@@ -188,7 +188,8 @@ function openCodeRuntimePoolTestLayer(state: {
         findAvailablePort: () => Effect.succeed(59_000),
       },
       fetchImpl: legacyProbeResponse,
-      ...(state.captureProcessTree ? { captureProcessTree: state.captureProcessTree } : {}),
+      captureProcessTree:
+        state.captureProcessTree ?? (async () => ({ descendants: [], captureComplete: true })),
       teardownProcessTree: async (input, dependencies) => {
         if (state.teardown) return state.teardown(input.rootPid, dependencies);
         const url = processUrls.get(input.rootPid);
@@ -1481,6 +1482,7 @@ describe("OpenCodeRuntime local server pool", () => {
       proveExit = resolve;
     });
     let teardownCalls = 0;
+    const teardownStarted = Effect.runSync(Deferred.make<void>());
     const layer = makeOpenCodeRuntimeLive({
       netService: {
         canListenOnHost: () => Effect.succeed(true),
@@ -1489,8 +1491,10 @@ describe("OpenCodeRuntime local server pool", () => {
         findAvailablePort: () => Effect.succeed(59_000),
       },
       fetchImpl: legacyProbeResponse,
+      captureProcessTree: async () => ({ descendants: [], captureComplete: true }),
       teardownProcessTree: async ({ rootPid }) => {
         teardownCalls += 1;
+        Effect.runSync(Deferred.succeed(teardownStarted, undefined));
         expect(rootPid).toBe(0x7fff_fffe);
         await exitProof;
         return { escalated: false, signalErrors: [] };
@@ -1514,7 +1518,7 @@ describe("OpenCodeRuntime local server pool", () => {
             .pipe(Effect.provideService(Scope.Scope, serverScope));
 
           const closing = yield* Scope.close(serverScope, Exit.void).pipe(Effect.forkChild);
-          yield* Effect.yieldNow;
+          yield* Deferred.await(teardownStarted);
           expect(teardownCalls).toBe(1);
           expect(closing.pollUnsafe()).toBeUndefined();
 
@@ -1573,6 +1577,8 @@ describe("OpenCodeRuntime local server pool", () => {
       spawnUrls: [] as Array<string>,
       killUrls: [] as Array<string>,
       exitCodes: [Deferred.await(exit)],
+      // No usable identities: the key must stay blocked.
+      captureProcessTree: async () => ({ descendants: [], captureComplete: false }),
       teardown: async () => {
         Effect.runSync(Deferred.succeed(teardownStarted, undefined));
         throw new Error("process snapshot incomplete; root exited");
@@ -1623,16 +1629,21 @@ describe("OpenCodeRuntime local server pool", () => {
   it("releases a pooled key after its root exits when retained evidence proves cleanup", async () => {
     const exit = Effect.runSync(Deferred.make<ChildProcessSpawner.ExitCode>());
     const teardownDone = Effect.runSync(Deferred.make<void>());
-    const retainedTree: CapturedProcessTree = {
-      descendants: [{ pid: 59_001, command: "opencode-worker" }],
+    const startupTree: CapturedProcessTree = {
+      descendants: [{ pid: 59_001, command: "startup-worker" }],
       captureComplete: true,
     };
+    const laterTree: CapturedProcessTree = {
+      descendants: [{ pid: 59_002, command: "later-worker" }],
+      captureComplete: true,
+    };
+    let captureCalls = 0;
     const capturedTrees: Array<unknown> = [];
     const state = {
       spawnUrls: [] as Array<string>,
       killUrls: [] as Array<string>,
       exitCodes: [Deferred.await(exit)],
-      captureProcessTree: async () => retainedTree,
+      captureProcessTree: async () => (captureCalls++ === 0 ? startupTree : laterTree),
       teardown: async (
         rootPid: number,
         dependencies?: { captureProcessTree?: (rootPid: number) => Promise<CapturedProcessTree> },
@@ -1665,7 +1676,63 @@ describe("OpenCodeRuntime local server pool", () => {
             .pipe(Effect.provideService(Scope.Scope, secondScope));
           expect(second.url).toBe("http://127.0.0.1:59001");
           expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
-          expect(capturedTrees).toEqual([retainedTree]);
+          expect(capturedTrees[0]).toEqual({
+            descendants: [
+              { pid: 59_001, command: "startup-worker" },
+              { pid: 59_002, command: "later-worker" },
+            ],
+            captureComplete: true,
+          });
+
+          yield* Scope.close(firstScope, Exit.void);
+          yield* Scope.close(secondScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
+  it("recovers a pooled key once retained identities prove cleanup after a failed close", async () => {
+    const exit = Effect.runSync(Deferred.make<ChildProcessSpawner.ExitCode>());
+    const teardownFailed = Effect.runSync(Deferred.make<void>());
+    const retainedTree: CapturedProcessTree = {
+      descendants: [],
+      captureComplete: true,
+    };
+    let teardownCalls = 0;
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      exitCodes: [Deferred.await(exit)],
+      captureProcessTree: async () => retainedTree,
+      teardown: async () => {
+        teardownCalls += 1;
+        if (teardownCalls === 1) {
+          Effect.runSync(Deferred.succeed(teardownFailed, undefined));
+          throw new Error("transient process-table failure");
+        }
+        return { escalated: false, signalErrors: [] };
+      },
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({ binaryPath: "opencode" })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+          yield* Deferred.succeed(exit, 0 as ChildProcessSpawner.ExitCode);
+          yield* Deferred.await(teardownFailed);
+
+          // The retained identities are gone, so the dead entry is released
+          // and a fresh server can start under the same key.
+          const secondScope = yield* Scope.make();
+          const second = yield* runtime
+            .connectToOpenCodeServer({ binaryPath: "opencode" })
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+          expect(second.url).toBe("http://127.0.0.1:59001");
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
 
           yield* Scope.close(firstScope, Exit.void);
           yield* Scope.close(secondScope, Exit.void);

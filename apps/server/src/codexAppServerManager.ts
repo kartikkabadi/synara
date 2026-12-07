@@ -117,6 +117,7 @@ import {
   teardownChildProcessTree,
   teardownProviderProcessTree,
 } from "./provider/supervisedProcessTeardown.ts";
+import { isProcessRunning } from "./platform/processTreeController.ts";
 import { ensureIsolatedScratchWorkspace, resolveScratchWorkspaceCwd } from "./scratchWorkspaces.ts";
 import { createLogger } from "./logger";
 import {
@@ -959,6 +960,19 @@ function isPostExitTeardownUnproven(error: unknown): boolean {
   return false;
 }
 
+function remainingDescendantPidsFromTeardownError(
+  error: unknown,
+): ReadonlyArray<number> | undefined {
+  let current: unknown = error;
+  for (let depth = 0; current instanceof Error && depth < 8; depth += 1) {
+    if (current instanceof ProviderProcessExitUnprovenError) {
+      return current.remainingDescendantPids ?? undefined;
+    }
+    current = current.cause;
+  }
+  return undefined;
+}
+
 export function normalizeCodexModelSlug(
   model: string | undefined | null,
   preferredId?: string,
@@ -1321,6 +1335,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     | undefined;
   private readonly spawnAppServer: typeof spawnCodexAppServer;
   private readonly teardownProcessTree: typeof teardownProviderProcessTree;
+  private readonly isProcessRunning: (pid: number) => Promise<boolean>;
   private readonly taskCompleteFallbackGraceMs: number;
   private readonly discoverySessionIdleMs: number;
   private readonly authRevalidationTimeoutMs: number;
@@ -1375,6 +1390,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       };
       readonly spawnAppServer?: typeof spawnCodexAppServer;
       readonly teardownProcessTree?: typeof teardownProviderProcessTree;
+      readonly isProcessRunning?: (pid: number) => Promise<boolean>;
       readonly taskCompleteFallbackGraceMs?: number;
       readonly discoverySessionIdleMs?: number;
       readonly authRevalidationTimeoutMs?: number;
@@ -1386,6 +1402,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     this.agentGatewayMcp = options?.agentGatewayMcp;
     this.spawnAppServer = options?.spawnAppServer ?? spawnCodexAppServer;
     this.teardownProcessTree = options?.teardownProcessTree ?? teardownProviderProcessTree;
+    this.isProcessRunning = options?.isProcessRunning ?? isProcessRunning;
     this.taskCompleteFallbackGraceMs = Math.max(0, options?.taskCompleteFallbackGraceMs ?? 750);
     this.discoverySessionIdleMs = Math.max(
       0,
@@ -3344,6 +3361,19 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     }
     if (context.stopping && context.teardownFailed !== true) {
       return;
+    }
+    if (context.teardownError) {
+      // A retry starts after the root has exited, so a fresh scan cannot see
+      // the workers the last attempt listed. Keep the barrier while any of
+      // those identities is still alive.
+      const survivors = remainingDescendantPidsFromTeardownError(context.teardownError);
+      if (survivors !== undefined && survivors.length > 0) {
+        const alive = await Promise.all(survivors.map((pid) => this.isProcessRunning(pid)));
+        if (alive.some(Boolean)) {
+          context.teardownFailed = true;
+          throw context.teardownError;
+        }
+      }
     }
     delete context.teardownError;
     context.teardownFailed = false;

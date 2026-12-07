@@ -51,6 +51,7 @@ import { ServerConfig } from "../../config.ts";
 import { MINIMUM_CLAUDE_AUTO_MODE_CLI_VERSION } from "../claudeCliVersion.ts";
 import { claudeCacheForModel } from "../claudeCacheObservation.ts";
 import { ProviderAdapterRequestError, ProviderAdapterValidationError } from "../Errors.ts";
+import { ProviderProcessExitUnprovenError } from "../supervisedProcessTeardown.ts";
 import {
   makeProviderModelDiscoveryCache,
   providerModelDiscoveryCacheKey,
@@ -6698,6 +6699,59 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       assert.equal(captureCalls, 1);
       assert.deepEqual(retainedTrees, [capturedTree, capturedTree]);
       assert.equal((yield* adapter.listSessions()).length, 0);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("recovers a start when the CLI exited before teardown could capture it", () => {
+    const query = new FakeClaudeQuery();
+    let createCalls = 0;
+    const ownedProcess = {
+      pid: 73_317,
+      exitCode: 0,
+      signalCode: null,
+    } as unknown as ClaudeOwnedProcess;
+    const layer = makeClaudeAdapterLive({
+      spawnClaudeCodeProcess: () => ownedProcess,
+      teardownProcessTree: async () => {
+        throw new ProviderProcessExitUnprovenError({
+          rootPid: 73_317,
+          rootExited: true,
+          remainingDescendantPids: null,
+          captureComplete: false,
+        });
+      },
+      createQuery: (input) => {
+        createCalls += 1;
+        input.options.spawnClaudeCodeProcess?.({
+          command: "claude",
+          args: [],
+          env: {},
+          signal: new AbortController().signal,
+        });
+        return query;
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const input = {
+        threadId: THREAD_ID,
+        provider: "claudeAgent" as const,
+        runtimeMode: "full-access" as const,
+      };
+      yield* adapter.startSession(input);
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(adapter.stopSession(THREAD_ID))));
+
+      // The exited root has no recoverable snapshot; a replacement must start
+      // instead of retrying the same impossible teardown forever.
+      yield* adapter.startSession(input);
+      assert.equal(createCalls, 2);
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(layer),

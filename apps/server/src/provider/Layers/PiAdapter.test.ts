@@ -33,6 +33,7 @@ import {
 } from "./PiAdapter";
 import { importTestPiPackage } from "../testing/piSdkFixture.ts";
 import { makePiStoragePaths } from "../piStoragePaths.ts";
+import { ProviderProcessExitUnprovenError } from "../supervisedProcessTeardown.ts";
 
 const createTestPiModelRuntime = (
   agentDir: string,
@@ -552,6 +553,42 @@ describe("Pi Bash process supervision", () => {
     proveExit();
     await expect(command).rejects.toThrow("aborted");
     expect(settled).toBe(true);
+  });
+
+  it("releases a vanished shell when its tree cannot be captured after cancellation", async () => {
+    const child = Object.assign(new EventEmitter(), {
+      pid: 64_202,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    }) as unknown as ChildProcess;
+    const supervisor = makePiBashProcessSupervisor({
+      getShellConfig: () => ({ shell: "/bin/sh", args: ["-c"] }),
+      spawnProcess: () => child,
+      teardownProcessTree: async () => {
+        (child as ChildProcess & { exitCode: number | null }).exitCode = 0;
+        child.emit("exit", 0, null);
+        throw new ProviderProcessExitUnprovenError({
+          rootPid: 64_202,
+          rootExited: true,
+          remainingDescendantPids: null,
+          captureComplete: false,
+        });
+      },
+    });
+    const abortController = new AbortController();
+    const command = supervisor.operations.exec("true", "/tmp", {
+      signal: abortController.signal,
+      onData: () => undefined,
+    });
+
+    abortController.abort();
+    await expect(command).rejects.toThrow("aborted");
+    // The vanished pid is not retried forever; shutdown can finish without
+    // claiming the teardown was proven.
+    await expect(supervisor.teardownAll()).resolves.toBeUndefined();
   });
 });
 

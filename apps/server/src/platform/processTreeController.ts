@@ -74,6 +74,12 @@ export interface PlatformProcessTreeOptions {
   readonly platform?: NodeJS.Platform;
   readonly processTreeKiller?: ProcessTreeKiller;
   readonly captureWindowsChildren?: () => Promise<ProcessChildrenMap | null>;
+  /**
+   * Reject a Windows snapshot that does not list the owned root. A snapshot can
+   * succeed after the root exited while a surviving grandchild is no longer
+   * reachable from it, so retaining that view as proof would be wrong.
+   */
+  readonly requireRoot?: boolean;
 }
 
 function isSignalablePid(pid: number): boolean {
@@ -475,6 +481,9 @@ export async function captureProcessTree(
     options.captureWindowsChildren ?? captureWindowsProcessChildrenMap
   )();
   if (!childrenByParentPid) return { descendants: [], captureComplete: false };
+  if (options.requireRoot && !processesByPid(childrenByParentPid).has(rootPid)) {
+    return { descendants: [], captureComplete: false };
+  }
   return {
     descendants: collectDescendantProcesses(rootPid, childrenByParentPid),
     captureComplete: true,
