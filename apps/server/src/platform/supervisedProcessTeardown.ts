@@ -11,12 +11,10 @@ import {
   defaultProcessTreeKiller,
   inspectProcessTree,
   isProcessRunning,
-  probeProcessLiveness,
   signalProcessTree,
   type CapturedProcess,
   type CapturedProcessTree,
   type CapturedProcessTreeInspection,
-  type ProcessLiveness,
   type ProcessTreeKiller,
   type TerminalKillSignal,
 } from "./processTreeController.ts";
@@ -89,8 +87,6 @@ export interface SupervisedProcessTeardownDependencies {
   ) => Promise<CapturedProcessTreeInspection>;
   /** Fresh native liveness observation, taken after the descendant snapshot. */
   readonly isRootRunning: (rootPid: number) => Promise<boolean>;
-  /** Tri-state root liveness for group ownership: only `absent` proves a free PID. */
-  readonly probeRootLiveness: (rootPid: number) => Promise<ProcessLiveness>;
   /** Enumerates POSIX process-group members with identities for reuse checks. */
   readonly captureProcessGroup: (groupPid: number) => Promise<CapturedProcessTree>;
   /** Kernel check: does the owned process group still have members? */
@@ -487,6 +483,7 @@ export async function teardownProviderProcessTree(
     const lateRootFree = lateCaptureComplete && tree.root === undefined;
     let ownershipSnapshotUsed = false;
     let lateCaptureUnverified = false;
+    let ownershipScanIncomplete = false;
     let retainedDescendants: ReadonlyArray<CapturedProcess> = [];
     if (!capturedBeforeRootExit && rootExited && input.ownershipSnapshot !== undefined) {
       const ownership = input.ownershipSnapshot;
@@ -497,6 +494,7 @@ export async function teardownProviderProcessTree(
       // failed late scan still lets retained identities be verified and stopped;
       // it only keeps the overall proof unproven.
       lateCaptureUnverified = !lateCaptureComplete;
+      ownershipScanIncomplete = ownership.captureComplete === false;
       const captureError = ownership.captureError ?? tree.captureError;
       const merged = new Map(ownership.descendants.map((process) => [process.pid, process]));
       if (lateRootFree) {
@@ -504,7 +502,10 @@ export async function teardownProviderProcessTree(
       }
       tree = {
         descendants: [...merged.values()],
-        captureComplete: ownership.captureComplete !== false,
+        // The identities above are known and inspectable even when the startup
+        // scan that produced them was incomplete. Completeness is tracked
+        // separately so one failed scan cannot block a fresh group proof.
+        captureComplete: true,
         ...(captureError !== undefined ? { captureError } : {}),
       };
       ownershipSnapshotUsed = true;
@@ -550,14 +551,10 @@ export async function teardownProviderProcessTree(
     const verifyGroupOwnership = async (): Promise<boolean> => {
       if (groupPid === undefined) return false;
       if (!rootExited) return true;
-      // Recheck the root PID now: a reused PID can own a new group with the
-      // stored numeric id. Only a provably absent PID proves the group id free;
-      // a zombie or a failed query still requires an owned member match.
-      const liveness = await (
-        dependencies.probeRootLiveness?.(input.rootPid) ??
-        probeProcessLiveness(input.rootPid, { platform })
-      ).catch((): ProcessLiveness => "unknown");
-      return liveness === "absent" ? true : groupMembersMatchRetained();
+      // A missing leader PID does not prove that a live group with that number
+      // is still ours: an unrelated process can reuse the id, create a group,
+      // and exit while its members remain. Require a matching retained member.
+      return groupMembersMatchRetained();
     };
     let canSignalGroup = await verifyGroupOwnership();
     const signalErrors: Error[] = [];
@@ -650,11 +647,12 @@ export async function teardownProviderProcessTree(
 
     // A successful wait with a failed late scan is still not overall proof:
     // cleanup ran against the retained identities, but unseen ones may remain.
+    // An incomplete startup scan is covered only by an emptied owned group.
     const provenResult = (
       escalated: boolean,
       remaining: ReadonlyArray<CapturedProcess> | null,
     ): SupervisedProcessTeardownResult => {
-      if (lateCaptureUnverified) {
+      if (lateCaptureUnverified || (ownershipScanIncomplete && groupPid === undefined)) {
         throw new ProviderProcessExitUnprovenError({
           rootPid: input.rootPid,
           rootExited,
