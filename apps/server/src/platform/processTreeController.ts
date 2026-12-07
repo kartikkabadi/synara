@@ -124,6 +124,7 @@ export function collectDescendantProcesses(
 }
 
 const PROCESS_TABLE_SCAN_ARGS = ["-eo", "pid=,ppid=,lstart=,command="] as const;
+const PROCESS_GROUP_SCAN_ARGS = ["-eo", "pid=,pgid=,lstart=,command="] as const;
 
 // Same total budget as the previous bounded async capture: each scan is capped by
 // the shared timeout, and the retries share the sum of the configured attempts.
@@ -150,25 +151,68 @@ function captureProcessChildrenMapSync(): ProcessChildrenMap | null {
   }
 }
 
+/** One process-table scan; a string means the scan failed. */
+function captureProcessLines(
+  args: ReadonlyArray<string>,
+  timeout: number,
+): Promise<ReadonlyArray<string> | string> {
+  return new Promise((resolve) => {
+    try {
+      execProcessFile("ps", args, processTableScanOptions(timeout), (error, stdout) => {
+        if (!error) return resolve(stdout.split(/\r?\n/g));
+        const reason = error.code ?? error.signal;
+        resolve(reason == null ? error.message : `${reason}: ${error.message}`);
+      });
+    } catch (error) {
+      resolve(String(error));
+    }
+  });
+}
+
+/** Bounded retries sharing one timeout budget across attempts. */
+async function scanWithRetries<T>(
+  scan: (timeout: number) => Promise<T | string>,
+): Promise<T | string> {
+  const deadline = Date.now() + ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS;
+  let snapshot = await scan(PROCESS_TREE_SCAN_TIMEOUT_MS);
+  for (const delay of [50, 100]) {
+    if (typeof snapshot !== "string" || Date.now() + delay >= deadline) break;
+    await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    const remainingMs = Math.min(PROCESS_TREE_SCAN_TIMEOUT_MS, deadline - Date.now());
+    if (remainingMs <= 0) break;
+    snapshot = await scan(remainingMs);
+  }
+  return snapshot;
+}
+
 // The same full process-table scan without blocking the event loop. Reading
 // every process takes tens of milliseconds on a busy machine, and teardown runs
 // for each provider probe, so a synchronous scan stalls unrelated RPCs.
 function captureProcessChildrenMap(timeout: number): Promise<ProcessChildrenMap | string> {
-  return new Promise((resolve) => {
-    try {
-      execProcessFile(
-        "ps",
-        PROCESS_TABLE_SCAN_ARGS,
-        processTableScanOptions(timeout),
-        (error, stdout) => {
-          if (!error) return resolve(parseProcessChildrenMap(stdout, true));
-          const reason = error.code ?? error.signal;
-          resolve(reason == null ? error.message : `${reason}: ${error.message}`);
-        },
-      );
-    } catch (error) {
-      resolve(String(error));
+  return captureProcessLines(PROCESS_TABLE_SCAN_ARGS, timeout).then((lines) =>
+    typeof lines === "string" ? lines : parseProcessChildrenMap(lines.join("\n"), true),
+  );
+}
+
+/** Group members (including the leader) with the identities needed for reuse checks. */
+function captureProcessGroupMembers(
+  groupPid: number,
+  timeout: number,
+): Promise<ReadonlyArray<CapturedProcess> | string> {
+  return captureProcessLines(PROCESS_GROUP_SCAN_ARGS, timeout).then((lines) => {
+    if (typeof lines === "string") return lines;
+    const members: Array<CapturedProcess> = [];
+    for (const line of lines) {
+      const [pidRaw, pgidRaw, ...commandParts] = line.trim().split(/\s+/g);
+      const pid = Number(pidRaw);
+      const pgid = Number(pgidRaw);
+      if (!Number.isInteger(pid) || !Number.isInteger(pgid) || pgid !== groupPid) continue;
+      const startedAt = commandParts.splice(0, 5).join(" ");
+      const command = commandParts.join(" ").trim();
+      if (command.length === 0) continue;
+      members.push({ pid, command, ...(startedAt ? { startedAt } : {}) });
     }
+    return members;
   });
 }
 
@@ -394,15 +438,7 @@ export async function captureProcessTree(
   const platform = options.platform ?? process.platform;
   if (platform !== "win32") {
     if (options.processTreeKiller) return options.processTreeKiller.capture(rootPid);
-    const deadline = Date.now() + ASYNC_PROCESS_TABLE_SCAN_TIMEOUT_MS;
-    let snapshot = await captureProcessChildrenMap(PROCESS_TREE_SCAN_TIMEOUT_MS);
-    for (const delay of [50, 100]) {
-      if (typeof snapshot !== "string" || Date.now() + delay >= deadline) break;
-      await new Promise<void>((resolve) => setTimeout(resolve, delay));
-      const remainingMs = Math.min(PROCESS_TREE_SCAN_TIMEOUT_MS, deadline - Date.now());
-      if (remainingMs <= 0) break;
-      snapshot = await captureProcessChildrenMap(remainingMs);
-    }
+    const snapshot = await scanWithRetries(captureProcessChildrenMap);
     return typeof snapshot === "string"
       ? { descendants: [], captureComplete: false, captureError: snapshot }
       : capturedTreeFromChildrenMap(rootPid, snapshot);
@@ -416,6 +452,25 @@ export async function captureProcessTree(
     descendants: collectDescendantProcesses(rootPid, childrenByParentPid),
     captureComplete: true,
   };
+}
+
+/**
+ * Capture POSIX process-group members with their identities. Group membership
+ * survives reparenting, so this is lifetime ownership evidence; Windows has no
+ * enumerable equivalent.
+ */
+export async function captureProcessGroup(
+  groupPid: number,
+  options: PlatformProcessTreeOptions = {},
+): Promise<CapturedProcessTree> {
+  if (!isSignalablePid(groupPid)) return { descendants: [], captureComplete: false };
+  if ((options.platform ?? process.platform) === "win32") {
+    return { descendants: [], captureComplete: false };
+  }
+  const members = await scanWithRetries((timeout) => captureProcessGroupMembers(groupPid, timeout));
+  return typeof members === "string"
+    ? { descendants: [], captureComplete: false, captureError: members }
+    : { descendants: [...members], captureComplete: true };
 }
 
 /** A fresh OS observation, independent of Node's potentially delayed exit notification. */

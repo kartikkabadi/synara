@@ -6,6 +6,7 @@ import { Effect } from "effect";
 import { didProcessFailToSpawn } from "@synara/shared/processRuntime";
 
 import {
+  captureProcessGroup,
   captureProcessTree,
   defaultProcessTreeKiller,
   inspectProcessTree,
@@ -86,6 +87,8 @@ export interface SupervisedProcessTeardownDependencies {
   ) => Promise<CapturedProcessTreeInspection>;
   /** Fresh native liveness observation, taken after the descendant snapshot. */
   readonly isRootRunning: (rootPid: number) => Promise<boolean>;
+  /** Enumerates POSIX process-group members with identities for reuse checks. */
+  readonly captureProcessGroup: (groupPid: number) => Promise<CapturedProcessTree>;
   /** Kernel check: does the owned process group still have members? */
   readonly isProcessGroupRunning: (groupPid: number) => boolean;
   readonly signalProcessGroup: (groupPid: number, signal: TerminalKillSignal) => Error | null;
@@ -221,6 +224,12 @@ function signalProcessGroup(groupPid: number, signal: TerminalKillSignal): Error
     if (errno?.code === "ESRCH") return null;
     return error instanceof Error ? error : new Error(String(error));
   }
+}
+
+/** Same process identity: pid, command, and the captured start time when known. */
+function sameOwnedIdentity(expected: CapturedProcess, current: CapturedProcess): boolean {
+  if (expected.pid !== current.pid || expected.command !== current.command) return false;
+  return expected.startedAt === undefined || current.startedAt === expected.startedAt;
 }
 
 function waitForOwnedProcessExit(process: ProcessExitHandle): Promise<void> {
@@ -496,6 +505,23 @@ export async function teardownProviderProcessTree(
             captureComplete: false,
           };
     }
+    // A numeric group id can be reused after the original group empties. Only
+    // signal it when the root was captured alive or a current member matches an
+    // identity retained while the root was owned; otherwise stay unproven.
+    const captureGroup =
+      dependencies.captureProcessGroup ??
+      ((groupPid: number) => captureProcessGroup(groupPid, { platform }));
+    let canSignalGroup = capturedBeforeRootExit;
+    if (groupPid !== undefined && !canSignalGroup) {
+      const members = await captureGroup(groupPid).catch(
+        (): CapturedProcessTree => ({ descendants: [], captureComplete: false }),
+      );
+      canSignalGroup =
+        members.captureComplete !== false &&
+        members.descendants.some((member) =>
+          retainedDescendants.some((known) => sameOwnedIdentity(known, member)),
+        );
+    }
     const signalErrors: Error[] = [];
 
     const signal = (
@@ -514,7 +540,7 @@ export async function teardownProviderProcessTree(
       });
       // Group membership survives reparenting: signalling the group reaches
       // workers the late tree scan can no longer see.
-      if (groupPid !== undefined) {
+      if (groupPid !== undefined && canSignalGroup) {
         const error = signalGroup(groupPid, killSignal);
         if (error) signalErrors.push(error);
       }
@@ -536,6 +562,10 @@ export async function teardownProviderProcessTree(
       );
       let remainingDescendants: ReadonlyArray<CapturedProcess> | null =
         tree.captureComplete === false ? null : tree.descendants;
+      // Last identities an inspection actually confirmed. Proof status is
+      // separate: a failed final scan must not forget a captured worker.
+      let lastVerifiedDescendants: ReadonlyArray<CapturedProcess> | null =
+        tree.captureComplete === false ? null : tree.descendants;
       let lastInspectedAt: number | null = null;
       do {
         await Promise.resolve();
@@ -545,6 +575,7 @@ export async function teardownProviderProcessTree(
         if (rootExited && (sinceLastInspect === null || sinceLastInspect >= inspectIntervalMs)) {
           lastInspectedAt = now();
           remainingDescendants = await inspectDescendants(remainingMs);
+          if (remainingDescendants !== null) lastVerifiedDescendants = remainingDescendants;
           if (remainingDescendants !== null && remainingDescendants.length === 0 && groupGone()) {
             return { proven: true as const, remainingDescendants };
           }
@@ -563,12 +594,16 @@ export async function teardownProviderProcessTree(
         );
         if (finalInspection !== null) {
           remainingDescendants = finalInspection;
+          lastVerifiedDescendants = finalInspection;
         }
         if (finalInspection !== null && finalInspection.length === 0 && groupGone()) {
           return { proven: true as const, remainingDescendants: finalInspection };
         }
       }
-      return { proven: false as const, remainingDescendants };
+      return {
+        proven: false as const,
+        remainingDescendants: lastVerifiedDescendants ?? remainingDescendants,
+      };
     };
 
     // A successful wait with a failed late scan is still not overall proof:
