@@ -591,8 +591,11 @@ describe("Pi Bash process supervision", () => {
     await expect(supervisor.teardownAll()).rejects.toThrow(
       "Failed to prove all Pi subprocess trees exited.",
     );
-    // The record was retired, so a later teardown has nothing to retry.
-    await expect(supervisor.teardownAll()).resolves.toBeUndefined();
+    // The unproven outcome survives retries: a second stop cannot turn it
+    // into a graceful success without new proof.
+    await expect(supervisor.teardownAll()).rejects.toThrow(
+      "Failed to prove all Pi subprocess trees exited.",
+    );
   });
 });
 

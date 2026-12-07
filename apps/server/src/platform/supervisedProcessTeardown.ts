@@ -297,11 +297,13 @@ export async function forceTeardownEffectProcessTree(
     await new Promise<void>((resolve) => setTimeout(resolve, DEFAULT_POLL_MS));
   } while (Date.now() < deadline);
 
+  const retainedDescendants =
+    remainingDescendants ?? (tree.descendants.length > 0 ? tree.descendants : null);
   throw new ProviderProcessExitUnprovenError({
     rootPid,
     rootExited,
-    remainingDescendantPids: remainingDescendants?.map((descendant) => descendant.pid) ?? null,
-    remainingDescendants: remainingDescendants ?? undefined,
+    remainingDescendantPids: retainedDescendants?.map((descendant) => descendant.pid) ?? null,
+    remainingDescendants: retainedDescendants ?? undefined,
     captureComplete: tree.captureComplete !== false,
     captureError: tree.captureError,
   });
@@ -475,13 +477,16 @@ export async function teardownProviderProcessTree(
     };
 
     // A caller-supplied capture may be a retained snapshot from an earlier
-    // attempt, so a worker's pid can have exited and been reused. Only then,
-    // recheck identities before the first TERM: when the check is unverified,
-    // signal just the root and leave descendants to the identity-checked
-    // SIGKILL path rather than TERM an unrelated process.
-    if (dependencies.captureProcessTree !== undefined) {
+    // attempt, so a worker's pid can have exited and been reused. Recheck the
+    // known identities even when the capture is too incomplete to prove the
+    // whole tree: otherwise a listed worker gets a blind TERM.
+    const knownTree: CapturedProcessTree = {
+      descendants: tree.descendants,
+      captureComplete: true,
+    };
+    if (dependencies.captureProcessTree !== undefined && tree.descendants.length > 0) {
       const termIdentityCheck = await inspectTree(
-        tree,
+        knownTree,
         Math.min(
           positiveDuration(input.inspectIntervalMs, DEFAULT_INSPECT_INTERVAL_MS),
           FINAL_PROOF_INSPECTION_MAX_MS,
@@ -501,12 +506,14 @@ export async function teardownProviderProcessTree(
 
     let forceTree = tree;
     let forceDescendantsVerified = false;
-    if (platform === "win32" && rootExited && tree.captureComplete !== false) {
+    if (platform === "win32" && rootExited) {
       // When the Windows root is already gone, taskkill /T can no longer own
       // traversal. Re-snapshot through CIM immediately before escalation and
       // pass only descendants whose PID, command, and creation identity match.
+      // Known identities are checked even when the original capture is marked
+      // incomplete; the flag only limits whole-tree proof.
       const forceInspection = await inspectTree(
-        tree,
+        knownTree,
         positiveDuration(input.forceExitMs, DEFAULT_FORCE_EXIT_MS),
       );
       if (forceInspection.verified) {
@@ -531,12 +538,15 @@ export async function teardownProviderProcessTree(
     );
     if (forced.proven) return { escalated: true, signalErrors, capturedBeforeRootExit };
 
+    // A failed inspection cannot erase identities captured earlier: callers
+    // must keep the barrier while those workers may still run.
+    const retainedDescendants =
+      forced.remainingDescendants ?? (tree.descendants.length > 0 ? tree.descendants : null);
     throw new ProviderProcessExitUnprovenError({
       rootPid: input.rootPid,
       rootExited,
-      remainingDescendantPids:
-        forced.remainingDescendants?.map((descendant) => descendant.pid) ?? null,
-      remainingDescendants: forced.remainingDescendants ?? undefined,
+      remainingDescendantPids: retainedDescendants?.map((descendant) => descendant.pid) ?? null,
+      remainingDescendants: retainedDescendants ?? undefined,
       captureComplete: tree.captureComplete !== false,
       captureError: tree.captureError,
     });

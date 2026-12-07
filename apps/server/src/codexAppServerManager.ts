@@ -1470,6 +1470,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       if (existing) {
         try {
           await this.stopSession(threadId);
+          previousSessionStopped = true;
         } catch (error) {
           // A snapshot taken after the app-server exited can never be retried
           // into proof: its workers are already reparented. Record the
@@ -1484,9 +1485,12 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
           if (this.sessions.get(threadId) === existing) {
             this.sessions.delete(threadId);
           }
+          // Deliberately leave previousSessionStopped false: the replacement
+          // may start, but a later startup failure stays uncertain.
         }
+      } else {
+        previousSessionStopped = true;
       }
-      previousSessionStopped = true;
 
       const resolvedCwd = resolveScratchWorkspaceCwd(threadId, input.cwd);
 
@@ -3342,6 +3346,23 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     return context !== undefined && context.gatewayCredentialRetired === true;
   }
 
+  private async recheckTeardownSurvivors(
+    teardownError: Error,
+  ): Promise<"none" | "blocked" | "gone"> {
+    const unproven = findTeardownUnprovenError(teardownError);
+    const survivorPids = unproven?.remainingDescendantPids;
+    if (survivorPids === null || survivorPids === undefined || survivorPids.length === 0) {
+      return "none";
+    }
+    const survivors = unproven?.remainingDescendants;
+    if (survivors === undefined || survivors.length === 0) return "blocked";
+    const inspection = await this.inspectProcessTree({
+      descendants: [...survivors],
+      captureComplete: true,
+    });
+    return inspection.verified && inspection.survivors.length === 0 ? "gone" : "blocked";
+  }
+
   private async stopSessionContext(
     context: CodexSessionContext,
     emitClosedLifecycle = true,
@@ -3355,23 +3376,19 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     }
     if (context.teardownError) {
       // A retry starts after the root has exited, so a fresh scan cannot see
-      // the workers the last attempt listed. Recheck those exact identities
-      // and keep the barrier unless a verified inspection finds none.
-      const unproven = findTeardownUnprovenError(context.teardownError);
-      const survivorPids = unproven?.remainingDescendantPids;
-      if (survivorPids !== null && survivorPids !== undefined && survivorPids.length > 0) {
-        const survivors = unproven?.remainingDescendants;
-        const inspection =
-          survivors !== undefined && survivors.length > 0
-            ? await this.inspectProcessTree({
-                descendants: [...survivors],
-                captureComplete: true,
-              })
-            : { verified: false, survivors: [] };
-        if (!inspection.verified || inspection.survivors.length > 0) {
-          context.teardownFailed = true;
-          throw context.teardownError;
+      // the workers the last attempt listed. Recheck those exact identities:
+      // keep the barrier unless a verified inspection finds none, and finish
+      // the stop from that proof instead of rescanning the exited root.
+      const survivorState = await this.recheckTeardownSurvivors(context.teardownError);
+      if (survivorState === "blocked") {
+        context.teardownFailed = true;
+        throw context.teardownError;
+      }
+      if (survivorState === "gone") {
+        if (this.sessions.get(threadId) === context) {
+          this.sessions.delete(threadId);
         }
+        return;
       }
     }
     delete context.teardownError;
@@ -4351,6 +4368,19 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     if (context.stopPromise) {
       return context.stopPromise;
     }
+    if (context.teardownError) {
+      // Keep the first survivor evidence across retries: a new scan of the
+      // exited root cannot prove anything about workers already listed.
+      const survivorState = await this.recheckTeardownSurvivors(context.teardownError);
+      if (survivorState === "blocked") throw context.teardownError;
+      if (survivorState === "gone") {
+        if (this.discoverySessions.get(discoveryKey) === context) {
+          this.discoverySessions.delete(discoveryKey);
+        }
+        return;
+      }
+      delete context.teardownError;
+    }
 
     context.stopping = true;
     const stopError = new Error("Discovery session stopped before request completed.");
@@ -4373,6 +4403,10 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
         if (context.stopPromise === stopPromise) {
           delete context.stopPromise;
         }
+        context.teardownError =
+          error instanceof Error
+            ? error
+            : new Error("Failed to stop Codex discovery app-server.", { cause: error });
         // An exited root with no known survivors cannot be retried into
         // proof. Retire the discovery entry so later discovery can spawn a
         // replacement; known survivors keep the error and the barrier.

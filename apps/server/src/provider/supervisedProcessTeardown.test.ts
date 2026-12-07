@@ -158,6 +158,68 @@ describe("teardownProviderProcessTree", () => {
     }
   });
 
+  it("terms known Windows workers even when the capture is incomplete", async () => {
+    const rootExit = deferred<void>();
+    const worker = { pid: 92, command: "worker.exe", startedAt: "worker-start" };
+    const current = new Map([[91, [worker]]]);
+    const observer: TeardownProcessChildrenSnapshotObserver = {
+      capture: vi.fn(async () => current),
+      captureWithin: vi.fn(async () => current),
+      retryDelayMs: () => 0,
+      dispose: vi.fn(),
+    };
+    const termTrees: CapturedProcessTree[] = [];
+    const signal = vi
+      .spyOn(defaultProcessTreeKiller, "signal")
+      .mockImplementation(({ tree, signal: killSignal }) => {
+        if (killSignal === "SIGTERM") termTrees.push(tree);
+        rootExit.resolve(undefined);
+      });
+    try {
+      await teardownProviderProcessTree(
+        { rootPid: 91, rootExited: rootExit.promise, termGraceMs: 5, forceExitMs: 5 },
+        {
+          platform: "win32",
+          windowsProcessSnapshotObserver: observer,
+          // The capture that retained the worker could not prove the whole tree.
+          captureProcessTree: async () => ({
+            descendants: [worker],
+            captureComplete: false,
+          }),
+          ...deterministicClock(),
+        },
+      ).catch(() => undefined);
+      expect(termTrees[0]?.descendants.map((descendant) => descendant.pid)).toEqual([92]);
+    } finally {
+      signal.mockRestore();
+      observer.dispose();
+    }
+  });
+
+  it("retains captured identities in the error when inspection fails", async () => {
+    const rootExit = deferred<void>();
+    const worker = { pid: 92, command: "worker.exe", startedAt: "worker-start" };
+    const tree: CapturedProcessTree = { descendants: [worker], captureComplete: true };
+    const failure = await teardownProviderProcessTree(
+      { rootPid: 91, rootExited: rootExit.promise, termGraceMs: 5, forceExitMs: 5 },
+      {
+        platform: "linux",
+        captureProcessTree: async () => tree,
+        inspectProcessTree: async () => ({ verified: false, survivors: [] }),
+        processTreeKiller: {
+          capture: () => tree,
+          signal: () => rootExit.resolve(undefined),
+        },
+        ...deterministicClock(),
+      },
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
+    expect(failure).toMatchObject({
+      remainingDescendantPids: [92],
+      remainingDescendants: [worker],
+    });
+  });
+
   it("keeps failed borrowed Windows snapshots unproven after the root exits", async () => {
     const observer: TeardownProcessChildrenSnapshotObserver = {
       capture: vi.fn(async () => null),

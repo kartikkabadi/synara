@@ -1570,18 +1570,23 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
-  it("never reuses a pooled server after its root exits with unproven cleanup", async () => {
+  it("records the root exit during an explicit pooled close so recovery stays reachable", async () => {
     const exit = Effect.runSync(Deferred.make<ChildProcessSpawner.ExitCode>());
     const teardownStarted = Effect.runSync(Deferred.make<void>());
+    let teardownCalls = 0;
     const state = {
       spawnUrls: [] as Array<string>,
       killUrls: [] as Array<string>,
       exitCodes: [Deferred.await(exit)],
-      // No usable identities: the key must stay blocked.
-      captureProcessTree: async () => ({ descendants: [], captureComplete: false }),
+      captureProcessTree: async () => ({ descendants: [], captureComplete: true }),
       teardown: async () => {
+        teardownCalls += 1;
+        // The root exits while this explicit close, not the pool watcher, runs.
+        Effect.runSync(Deferred.succeed(exit, 0 as ChildProcessSpawner.ExitCode));
+        await new Promise((resolve) => setTimeout(resolve, 5));
         Effect.runSync(Deferred.succeed(teardownStarted, undefined));
-        throw new Error("process snapshot incomplete; root exited");
+        if (teardownCalls === 1) throw new Error("descendant verification failed");
+        return { escalated: false, signalErrors: [] };
       },
     };
 
@@ -1595,31 +1600,20 @@ describe("OpenCodeRuntime local server pool", () => {
             .pipe(Effect.provideService(Scope.Scope, firstScope));
           expect(first.url).toBe("http://127.0.0.1:59000");
 
-          yield* Deferred.succeed(exit, 0 as ChildProcessSpawner.ExitCode);
-          yield* Deferred.await(teardownStarted);
-
-          // The dead entry is not reusable even though its scope cleanup failed,
-          // and no replacement may start while that cleanup is unproven.
-          const replacement = yield* runtime
-            .connectToOpenCodeServer({ binaryPath: "opencode" })
-            .pipe(Effect.exit);
-          expect(Exit.isFailure(replacement)).toBe(true);
-          if (Exit.isFailure(replacement)) {
-            const error = Cause.squash(replacement.cause);
-            expect(error).toBeInstanceOf(OpenCodeRuntimeError);
-            expect((error as OpenCodeRuntimeError).detail).toContain("cleanup is not proven");
-          }
-          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
-
           yield* Scope.close(firstScope, Exit.void);
           yield* advanceOpenCodePoolIdleClock;
-          // The idle close is a no-op on an already-closed scope; it must not
-          // count as exit proof and let a replacement start.
-          const afterIdleClose = yield* runtime
+          yield* Deferred.await(teardownStarted);
+
+          // The exit observed during the close is recorded, so the next
+          // connection is not blocked by a missing root-exit flag.
+          const secondScope = yield* Scope.make();
+          const second = yield* runtime
             .connectToOpenCodeServer({ binaryPath: "opencode" })
-            .pipe(Effect.exit);
-          expect(Exit.isFailure(afterIdleClose)).toBe(true);
-          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+          expect(second.url).toBe("http://127.0.0.1:59001");
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
+
+          yield* Scope.close(secondScope, Exit.void);
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );
@@ -1741,7 +1735,7 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
-  it("does not certify cleanup from a startup snapshot when the teardown capture fails", async () => {
+  it("retires an exited entry as unproven using only its known identities", async () => {
     const exit = Effect.runSync(Deferred.make<ChildProcessSpawner.ExitCode>());
     const teardownStarted = Effect.runSync(Deferred.make<void>());
     const startupTree: CapturedProcessTree = {
@@ -1749,6 +1743,7 @@ describe("OpenCodeRuntime local server pool", () => {
       captureComplete: true,
     };
     let captureCalls = 0;
+    let teardownCalls = 0;
     const captured: Array<CapturedProcessTree | undefined> = [];
     const state = {
       spawnUrls: [] as Array<string>,
@@ -1762,9 +1757,11 @@ describe("OpenCodeRuntime local server pool", () => {
         rootPid: number,
         dependencies?: { captureProcessTree?: (rootPid: number) => Promise<CapturedProcessTree> },
       ) => {
+        teardownCalls += 1;
         captured.push(await dependencies?.captureProcessTree?.(rootPid));
         Effect.runSync(Deferred.succeed(teardownStarted, undefined));
-        throw new Error("unproven");
+        if (teardownCalls === 1) throw new Error("unproven");
+        return { escalated: false, signalErrors: [] };
       },
     };
 
@@ -1784,13 +1781,17 @@ describe("OpenCodeRuntime local server pool", () => {
             descendants: [{ pid: 59_001, command: "startup-worker" }],
             captureComplete: false,
           });
+          // No fresh proof exists, but the root exited and the known identity is
+          // gone, so the entry is explicitly retired as unproven.
+          const secondScope = yield* Scope.make();
           const replacement = yield* runtime
             .connectToOpenCodeServer({ binaryPath: "opencode" })
-            .pipe(Effect.exit);
-          expect(Exit.isFailure(replacement)).toBe(true);
-          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
+            .pipe(Effect.provideService(Scope.Scope, secondScope));
+          expect(replacement.url).toBe("http://127.0.0.1:59001");
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000", "http://127.0.0.1:59001"]);
 
           yield* Scope.close(firstScope, Exit.void);
+          yield* Scope.close(secondScope, Exit.void);
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
     );

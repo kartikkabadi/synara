@@ -6947,10 +6947,11 @@ describe("CodexAppServerManager process teardown", () => {
     );
     expect(teardownProcessTree).not.toHaveBeenCalled();
 
-    // Only a verified inspection without matching workers clears it.
+    // Only a verified inspection without matching workers clears it, and the
+    // recorded root exit then completes the stop without another scan.
     inspection = { verified: true, survivors: [] };
     await manager.stopSession(threadId);
-    expect(teardownProcessTree).toHaveBeenCalledOnce();
+    expect(teardownProcessTree).not.toHaveBeenCalled();
   });
 });
 

@@ -1482,17 +1482,23 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
 
       const exitWatchFiber = pooledServer.exitWatchFiber;
       pooledServer.exitWatchFiber = null;
-      if (exitWatchFiber !== null) {
-        yield* Fiber.interrupt(exitWatchFiber).pipe(Effect.ignore);
-      }
 
       if (pooledServer.cleanupFailure !== undefined) {
+        if (exitWatchFiber !== null) {
+          yield* Fiber.interrupt(exitWatchFiber).pipe(Effect.ignore);
+        }
         // The failed close already marked the scope closed. A second close is a
         // no-op success and cannot re-prove the tree, so keep the entry.
         return;
       }
 
+      // Keep the exit watcher alive through this close: its pre-lock branch
+      // records the owned root's exit even when an explicit close, not the
+      // watcher, observes it. A later acquire then has root-exit evidence.
       const closeExit = yield* Effect.exit(Scope.close(pooledServer.scope, Exit.void));
+      if (exitWatchFiber !== null) {
+        yield* Fiber.interrupt(exitWatchFiber).pipe(Effect.ignore);
+      }
       if (Exit.isFailure(closeExit)) {
         pooledServer.cleanupFailure = closeExit;
         pooledServer.reusable = false;
@@ -1540,6 +1546,11 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           return pooledServerMutex.withPermit(
             Effect.gen(function* () {
               if (pooledServers.get(pooledServer.key) !== pooledServer) {
+                return;
+              }
+              if (pooledServer.cleanupFailure !== undefined) {
+                // An explicit close already failed; a second close is a no-op
+                // and must not detach the entry as if the tree were proven.
                 return;
               }
               pooledServer.exitWatchFiber = null;
@@ -1615,16 +1626,28 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               // A failed OS probe is not root-exit evidence. Only the owned
               // child's observed exit may open the replacement path.
               const rootExited = evidence?.rootExited === true;
-              const inspection =
-                evidence?.current === undefined
-                  ? undefined
-                  : yield* Effect.promise(() =>
-                      inspectProcessTree(evidence.current!, windowsOptions),
-                    );
-              if (!rootExited || inspection?.verified !== true || inspection.survivors.length > 0) {
+              // Check the known identities on their own: the retained tree may
+              // be marked incomplete because it was read after exit, but each
+              // listed worker can still be matched or found gone.
+              const knownIdentities: CapturedProcessTree = {
+                descendants: evidence?.current?.descendants ?? [],
+                captureComplete: true,
+              };
+              const inspection = yield* Effect.promise(() =>
+                inspectProcessTree(knownIdentities, windowsOptions),
+              );
+              if (!rootExited || inspection.verified !== true || inspection.survivors.length > 0) {
                 return yield* new OpenCodeRuntimeError({
                   operation: "startOpenCodeServerProcess",
                   detail: `The previous ${(input.cliSpec ?? OPENCODE_CLI_SPEC).displayName} server at ${existing.server.url} exited and its process-tree cleanup is not proven; refusing to reuse it or start a replacement.`,
+                });
+              }
+              if (evidence?.current?.captureComplete === false) {
+                // No fresh proof exists, but the root exited and every known
+                // worker is gone; retire the entry as explicitly unproven.
+                yield* Effect.logWarning("opencode.server.cleanup_retired_unproven", {
+                  url: existing.server.url,
+                  knownDescendants: knownIdentities.descendants.length,
                 });
               }
               // The root exit was observed and every retained identity is gone:

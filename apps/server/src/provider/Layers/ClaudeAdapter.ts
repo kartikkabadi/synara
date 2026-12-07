@@ -229,6 +229,7 @@ import {
 } from "../supervisedProcessTeardown.ts";
 import {
   captureProcessTree,
+  type CapturedProcess,
   type CapturedProcessTree,
 } from "../../platform/processTreeController.ts";
 import type { TeardownProcessChildrenSnapshotObserver } from "../../platform/windowsProcessSnapshot.ts";
@@ -778,6 +779,15 @@ function isExitedRootWithoutProof(error: unknown): boolean {
     current = current.cause;
   }
   return false;
+}
+
+function remainingDescendantsFromError(error: unknown): ReadonlyArray<CapturedProcess> | undefined {
+  let current: unknown = error;
+  for (let depth = 0; current instanceof Error && depth < 8; depth += 1) {
+    if (current instanceof ProviderProcessExitUnprovenError) return current.remainingDescendants;
+    current = current.cause;
+  }
+  return undefined;
 }
 
 async function readInstalledClaudeCliVersion(input: {
@@ -2848,9 +2858,24 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
       observer?: TeardownProcessChildrenSnapshotObserver,
     ) {
       yield* teardownClaudeProcess(threadId, owner, observer).pipe(
-        Effect.tapError(() =>
+        Effect.tapError((error) =>
           Effect.sync(() => {
-            if (owner.process) failedStartupProcessOwners.set(threadId, owner);
+            if (owner.process) {
+              // Keep survivor identities from the failed cleanup so recovery
+              // cannot discard the owner and start another CLI while they run.
+              const survivors = remainingDescendantsFromError(error);
+              if (
+                survivors !== undefined &&
+                survivors.length > 0 &&
+                owner.retainedTree === undefined
+              ) {
+                owner.retainedTree = {
+                  descendants: [...survivors],
+                  captureComplete: true,
+                };
+              }
+              failedStartupProcessOwners.set(threadId, owner);
+            }
           }),
         ),
       );

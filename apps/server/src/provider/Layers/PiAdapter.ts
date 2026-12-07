@@ -397,9 +397,9 @@ export function makePiBashProcessSupervisor(
       const failures = results.flatMap((result) =>
         result.status === "rejected" ? [result.reason] : [],
       );
-      // Unproven retirements are reported once: the pid is not retried, but the
-      // session must not claim a graceful stop while workers may survive.
-      failures.push(...unprovenTeardowns.splice(0));
+      // Unproven retirements stay reported: the pid is not retried, but every
+      // later stop must keep failing rather than claim a graceful exit.
+      failures.push(...unprovenTeardowns);
       if (failures.length > 0) {
         throw new AggregateError(failures, "Failed to prove all Pi subprocess trees exited.");
       }
