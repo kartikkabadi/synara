@@ -7,7 +7,7 @@ import { expect, it, vi } from "vitest";
 import { deriveTimelineEntries, type WorkLogEntry } from "../../session-logic";
 import type { ChatMessage, ProposedPlan } from "../../types";
 
-import { ANCHOR_SLIDE_DURATION_MS } from "./transcriptScroll";
+import { ANCHOR_SLIDE_DURATION_MS, anchorSlideOffsetPx } from "./transcriptScroll";
 import { useTailAnchorScroll } from "./useTailAnchorScroll";
 
 const ANCHOR_ID = MessageId.makeUnsafe("delayed-steer");
@@ -16,10 +16,14 @@ function DelayedLayout({
   contentRevision,
   messageRevision,
   onFinished,
+  animateAnchorSlide = false,
+  bottomHeight = 180,
 }: {
   contentRevision: unknown;
   messageRevision: unknown;
   onFinished: () => void;
+  animateAnchorSlide?: boolean;
+  bottomHeight?: number;
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -28,7 +32,7 @@ function DelayedLayout({
     listRef,
     timelineRootRef: rootRef,
     anchorMessageId: ANCHOR_ID,
-    animateAnchorSlide: false,
+    animateAnchorSlide,
     contentChangeSignal: contentRevision,
     messageChangeSignal: messageRevision,
     onAnchorSlideFinished: onFinished,
@@ -42,7 +46,7 @@ function DelayedLayout({
       >
         <div data-testid="delayed-content" style={{ height: 300 }} />
         <div data-message-id={ANCHOR_ID} style={{ height: 20 }} />
-        <div style={{ height: 180 }} />
+        <div style={{ height: bottomHeight }} />
       </div>
     </div>
   );
@@ -93,55 +97,54 @@ it("lands the send glide within ANCHOR_SLIDE_DURATION_MS and only then holds", a
   document.body.append(host);
   const root = createRoot(host);
   const onFinished = vi.fn();
-  function AnimatedSlideLayout() {
-    const rootRef = useRef<HTMLDivElement | null>(null);
-    const containerRef = useRef<HTMLDivElement | null>(null);
-    const listRef = useRef({ getScrollableNode: (): HTMLElement => containerRef.current! });
-    useTailAnchorScroll({
-      listRef,
-      timelineRootRef: rootRef,
-      anchorMessageId: ANCHOR_ID,
-      onAnchorSlideFinished: onFinished,
-      contentChangeSignal: 0,
-      messageChangeSignal: 0,
-    });
-    return (
-      <div ref={rootRef}>
-        <div
-          ref={containerRef}
-          data-testid="slide-viewport"
-          style={{ height: 200, overflow: "auto", overflowAnchor: "none" }}
-        >
-          <div style={{ height: 300 }} />
-          <div data-message-id={ANCHOR_ID} style={{ height: 20 }} />
-          <div style={{ height: 800 }} />
-        </div>
-      </div>
-    );
-  }
   vi.useFakeTimers({ toFake: ["performance", "requestAnimationFrame", "cancelAnimationFrame"] });
   try {
-    flushSync(() => root.render(<AnimatedSlideLayout />));
-    const viewport = host.querySelector<HTMLElement>('[data-testid="slide-viewport"]')!;
+    flushSync(() =>
+      root.render(
+        <DelayedLayout
+          contentRevision={0}
+          messageRevision={0}
+          onFinished={onFinished}
+          animateAnchorSlide
+        />,
+      ),
+    );
+    const viewport = host.querySelector<HTMLElement>('[data-testid="viewport"]')!;
     const anchor = host.querySelector<HTMLElement>(`[data-message-id="${ANCHOR_ID}"]`)!;
     const offset = () => anchor.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
     const topInset = Number.parseFloat(getComputedStyle(viewport).paddingTop) || 0;
 
-    // The first frame only seeds the glide from where the row is painted.
+    // The first frame seeds the glide from where the row is painted, and the hook may
+    // re-seed for a few frames while that row settles. The last frame that still shows
+    // the seed is the schedule's origin.
     await vi.advanceTimersByTimeAsync(16);
     expect(offset()).toBeGreaterThan(topInset + 2);
+    const seededOffset = offset();
+    let framesUntilGlide = 0;
+    while (framesUntilGlide < 60 && Math.abs(offset() - seededOffset) <= 1) {
+      await vi.advanceTimersByTimeAsync(16);
+      framesUntilGlide += 1;
+    }
+    expect(framesUntilGlide).toBeLessThan(60);
 
-    // Well into the glide the message is still short of its coordinate: it is reached on the
-    // slide's own schedule, not by snapping when the hook's hold expires (450 ms of quiet
-    // after landing) or when its mount-wait fallback gives up (1000 ms), both longer than
-    // ANCHOR_SLIDE_DURATION_MS.
+    // Half a glide from that origin the message sits exactly where the curve says, which
+    // pins the curve and the duration together: a longer glide is still short of the
+    // coordinate here, a shorter one has already passed it.
+    await vi.advanceTimersByTimeAsync(ANCHOR_SLIDE_DURATION_MS / 2 - 16);
+    expect(
+      Math.abs(
+        offset() -
+          anchorSlideOffsetPx({
+            fromPx: seededOffset,
+            toPx: topInset,
+            elapsedMs: ANCHOR_SLIDE_DURATION_MS / 2,
+          }),
+      ),
+    ).toBeLessThanOrEqual(1);
+
+    // The remaining half lands it, and ownership is still held: landing and release are
+    // separate events, so a slide that only lands when the hold ends fails here.
     await vi.advanceTimersByTimeAsync(ANCHOR_SLIDE_DURATION_MS / 2);
-    expect(offset()).toBeGreaterThan(topInset + 2);
-
-    // One full glide later (plus the frame the hook may spend confirming the row settled) the
-    // message is at its coordinate, and ownership has not been released: landing and release
-    // are separate events, so a slide that only lands when the hold ends would fail here.
-    await vi.advanceTimersByTimeAsync(ANCHOR_SLIDE_DURATION_MS);
     expect(Math.abs(offset() - topInset)).toBeLessThanOrEqual(1);
     expect(onFinished).not.toHaveBeenCalled();
 

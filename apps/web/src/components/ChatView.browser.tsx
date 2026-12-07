@@ -1872,9 +1872,13 @@ const LIST_INITIAL_SCROLL_FALLBACK_MS = 100;
  * a reveal came from the scroll-end callback rather than from the list's own completion
  * fallback: with that fallback timer held, only a reveal that does not need it can happen.
  */
-function holdTimersWithDelay(delayMs: number): { heldCount: () => number; flush: () => void } {
+function holdTimersWithDelay(delayMs: number): {
+  heldCount: () => number;
+  heldStacks: () => string[];
+  flush: () => void;
+} {
   const nativeSetTimeout = window.setTimeout;
-  const pending: Array<() => void> = [];
+  const pending: Array<{ run: () => void; stack: string }> = [];
   // Synthetic ids stay far from live browser timer ids, so a clearTimeout of one is a no-op.
   let nextId = 1_000_000_000;
   window.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) => {
@@ -1886,31 +1890,35 @@ function holdTimersWithDelay(delayMs: number): { heldCount: () => number; flush:
     }
     const id = nextId;
     nextId += 1;
-    pending.push(() => handler(...args));
+    pending.push({ run: () => handler(...args), stack: new Error().stack ?? "" });
     return id;
   }) as typeof window.setTimeout;
   return {
     heldCount: () => pending.length,
+    heldStacks: () => pending.map((entry) => entry.stack),
     flush: () => {
       window.setTimeout = nativeSetTimeout;
       const queued = pending.splice(0);
-      for (const run of queued) {
-        run();
+      for (const entry of queued) {
+        entry.run();
       }
     },
   };
 }
 
 /**
- * Samples the transcript's scroll position every frame while it is visible, until it has
- * collected `minVisibleFrames` painted frames or `maxDurationMs` passes. The count is the
- * sample size, not a timing budget: a loaded runner takes more wall time to deliver the same
- * frames, and the invariants below are about what those frames showed.
+ * Samples the transcript's scroll position every frame while it is visible, for at least
+ * `minDurationMs` and until it has collected `minVisibleFrames` painted frames, giving up
+ * at `maxDurationMs`. The frame count is the sample size, not a timing budget: a loaded
+ * runner takes more wall time to deliver the same frames, and the invariants below are about
+ * what those frames showed. The duration floor keeps a fast runner from ending the watch
+ * before a delayed replay could start.
  * `downwardTravelPx` is the distance the reader actually watches the transcript
  * move; `maxDistanceFromBottomPx` is how far from the live edge it ever sat.
  */
 async function recordTranscriptScrollTravel(input: {
   readonly minVisibleFrames: number;
+  readonly minDurationMs: number;
   readonly maxDurationMs: number;
 }): Promise<{
   readonly downwardTravelPx: number;
@@ -1924,7 +1932,8 @@ async function recordTranscriptScrollTravel(input: {
   let previousScrollTop: number | null = null;
 
   while (
-    visibleFrames < input.minVisibleFrames &&
+    (visibleFrames < input.minVisibleFrames ||
+      performance.now() - startedAt < input.minDurationMs) &&
     performance.now() - startedAt < input.maxDurationMs
   ) {
     await nextFrame();
@@ -6947,6 +6956,7 @@ describe("ChatView transcript geometry (full app)", () => {
 
       const travel = await recordTranscriptScrollTravel({
         minVisibleFrames: 11,
+        minDurationMs: 1_500,
         maxDurationMs: 10_000,
       });
       expect(travel.visibleFrames).toBeGreaterThan(10);
@@ -7831,6 +7841,10 @@ describe("ChatView transcript geometry (full app)", () => {
       const visible = samples.filter(
         (entry): entry is { t: number; offset: number; bottom: number } => entry.offset !== null,
       );
+      const firstRowSampleIndex = samples.findIndex((entry) => entry.offset !== null);
+      const firstArrivalSampleIndex = samples.findIndex(
+        (entry) => entry.offset !== null && Math.abs(entry.offset - topGapPx) <= 2,
+      );
       const firstArrivalIndex = visible.findIndex(
         (entry) => Math.abs(entry.offset - topGapPx) <= 2,
       );
@@ -7890,14 +7904,17 @@ describe("ChatView transcript geometry (full app)", () => {
         firstArrivalIndex,
         `sent message never reached its anchor: ${trace()}`,
       ).toBeGreaterThan(-1);
-      // Promptness is not asserted against this trace: the sampler only sees the page once
-      // per animation frame, so the arrival it reports trails the real one by whole frames.
-      // A loaded runner delivers frames here 100-230 ms apart (the old fixed 900 ms bound was
-      // exceeded by 125 ms while the slide itself stayed on its 320 ms schedule), which makes
-      // any wall-clock bound on the observed arrival a test of the runner. The glide's
-      // schedule is asserted deterministically in useTailAnchorScroll.browser.tsx instead;
-      // what this trace guards is that the motion itself is one directed move that lands and
-      // holds, which is independent of how many frames the runner sampled.
+      // Promptness is counted in frames, not wall time: the sampler only sees the page once
+      // per animation frame, and a loaded runner spaces those frames 100-230 ms apart (the
+      // old fixed 900 ms bound was exceeded by 125 ms while the slide itself stayed on its
+      // 320 ms schedule), so any wall-clock bound on the observed arrival tests the runner.
+      // Frames are the unit the product actually consumes, so a start delayed by the mount
+      // fallback or a doubled glide still shows up as more samples here. 40 frames is about
+      // twice what a prompt 320 ms slide takes at 60 fps.
+      expect(
+        firstArrivalSampleIndex - firstRowSampleIndex,
+        `anchor took too many frames to land (${firstArrivalSampleIndex - firstRowSampleIndex}): ${trace()}`,
+      ).toBeLessThanOrEqual(40);
       expect(
         Math.min(...visible.slice(0, firstArrivalIndex + 1).map((entry) => entry.offset)),
         `anchor moved past its coordinate before settling on it: ${trace()}`,
@@ -16054,18 +16071,17 @@ describe("ChatView transcript geometry (full app)", () => {
     try {
       useOpenThreadTabsStore.setState({ threadIds: [THREAD_ID, OTHER_THREAD_ID] });
       await waitForLayout();
-      const heldFallbackTimers: number[] = [];
-      for (let index = 0; index < 5; index += 1) {
-        const toSecond = index % 2 === 0;
+      const heldFallbackTimers: Array<{ count: number; fromList: boolean }> = [];
+      for (const toSecond of [true, false]) {
         const targetId = toSecond ? OTHER_THREAD_ID : THREAD_ID;
         const targetMarkerId = `${toSecond ? "other-" : ""}msg-assistant-21`;
         const tabButtons = document.querySelectorAll<HTMLButtonElement>(
           'nav[aria-label="Open threads"] [data-surface-tab] > button:not([aria-label])',
         );
-        let scrolledAt: number | null = null;
+        let scrolled = false;
         const onScroll = (event: Event) => {
           if ((event.target as HTMLElement | null)?.dataset?.chatScrollContainer === "true") {
-            scrolledAt ??= performance.now();
+            scrolled = true;
           }
         };
         document.addEventListener("scroll", onScroll, { capture: true });
@@ -16077,7 +16093,7 @@ describe("ChatView transcript geometry (full app)", () => {
         // median had no headroom on a loaded runner (clean main measured exactly 50.0
         // against < 50), and the reveal itself takes a few frames to route and mount.
         const fallbackTimers = holdTimersWithDelay(LIST_INITIAL_SCROLL_FALLBACK_MS);
-        let visibleAt: number | null = null;
+        let visible = false;
         let distanceFromBottomPx: number | null = null;
         let framesWaited = 0;
         try {
@@ -16095,7 +16111,7 @@ describe("ChatView transcript geometry (full app)", () => {
               scrollContainer?.querySelector(`[data-assistant-message-id="${targetMarkerId}"]`) &&
               isTranscriptContentVisible(scrollContainer)
             ) {
-              visibleAt = performance.now();
+              visible = true;
               distanceFromBottomPx =
                 scrollContainer.scrollHeight -
                 scrollContainer.clientHeight -
@@ -16104,23 +16120,29 @@ describe("ChatView transcript geometry (full app)", () => {
             }
           }
           expect(
-            visibleAt,
+            visible,
             `The opened transcript must reveal without waiting for the list's ${LIST_INITIAL_SCROLL_FALLBACK_MS} ms fallback timer (after ${framesWaited} frames, with ${fallbackTimers.heldCount()} fallback timers withheld)`,
-          ).not.toBeNull();
+          ).toBe(true);
           // Revealing early must not expose a transcript that is not at its end yet.
           expect(distanceFromBottomPx).toBeLessThanOrEqual(1);
-          expect(scrolledAt, "Opening a transcript scrolls it to its end").not.toBeNull();
+          expect(scrolled, "Opening a transcript scrolls it to its end").toBe(true);
         } finally {
           document.removeEventListener("scroll", onScroll, { capture: true });
-          heldFallbackTimers.push(fallbackTimers.heldCount());
+          heldFallbackTimers.push({
+            count: fallbackTimers.heldCount(),
+            fromList: fallbackTimers.heldStacks().some((stack) => /legendapp/i.test(stack)),
+          });
+          // finishScrollTo is a no-op once the scroll it would finish has completed: it
+          // clears state.scrollingTo before resolving, so replaying held callbacks is safe.
           fallbackTimers.flush();
         }
         await waitForLayout();
       }
-      // The list did schedule the fallback this test withholds; otherwise the check above
-      // would pass without the scroll-end callback having done anything.
+      // Each open withheld at least one timer, and at least one of them was scheduled by
+      // the list itself: otherwise the check above would pass without the scroll-end
+      // callback having done anything, or on an unrelated 100 ms timer.
       expect(
-        heldFallbackTimers.every((held) => held > 0),
+        heldFallbackTimers.every((held) => held.count > 0 && held.fromList),
         `fallback timers withheld per open: ${JSON.stringify(heldFallbackTimers)}`,
       ).toBe(true);
     } finally {
