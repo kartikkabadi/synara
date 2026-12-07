@@ -502,6 +502,38 @@ export async function isProcessRunning(
   }
 }
 
+/**
+ * Tri-state PID liveness. `absent` is the only result that proves the PID is
+ * free; a zombie or an unreadable process table is not absence.
+ */
+export type ProcessLiveness = "present" | "absent" | "unknown";
+
+export async function probeProcessLiveness(
+  pid: number,
+  options: PlatformProcessTreeOptions = {},
+): Promise<ProcessLiveness> {
+  if (!isSignalablePid(pid)) return "absent";
+  try {
+    if ((options.platform ?? process.platform) === "win32") {
+      const snapshot = await (options.captureWindowsChildren ?? captureWindowsProcessChildrenMap)();
+      if (snapshot === null) return "unknown";
+      return processesByPid(snapshot).has(pid) ? "present" : "absent";
+    }
+    const result = spawnProcessSync("ps", ["-p", String(pid), "-o", "stat="], {
+      encoding: "utf8",
+      maxBuffer: 1024,
+      timeout: PROCESS_TREE_SCAN_TIMEOUT_MS,
+    });
+    if (result.error) return "unknown";
+    // ps exits 1 with no diagnostic when none of the requested PIDs exist.
+    if (result.status === 1 && result.stderr.trim().length === 0) return "absent";
+    if (result.status !== 0) return "unknown";
+    return result.stdout.trim().length > 0 ? "present" : "absent";
+  } catch {
+    return "unknown";
+  }
+}
+
 /** Inspect the exact captured identities; snapshot failure is never interpreted as exit. */
 export async function inspectProcessTree(
   tree: CapturedProcessTree,

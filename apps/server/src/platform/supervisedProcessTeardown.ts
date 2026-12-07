@@ -11,10 +11,12 @@ import {
   defaultProcessTreeKiller,
   inspectProcessTree,
   isProcessRunning,
+  probeProcessLiveness,
   signalProcessTree,
   type CapturedProcess,
   type CapturedProcessTree,
   type CapturedProcessTreeInspection,
+  type ProcessLiveness,
   type ProcessTreeKiller,
   type TerminalKillSignal,
 } from "./processTreeController.ts";
@@ -74,8 +76,6 @@ export interface SupervisedProcessTeardownResult {
   readonly ownershipSnapshotUsed?: boolean;
   /** True when the owned process group was proven empty (lifetime ownership). */
   readonly ownershipGroupUsed?: boolean;
-  /** True when a complete late scan of a non-reused root covered the lifetime (Windows). */
-  readonly lateOwnershipVerified?: boolean;
 }
 
 export interface SupervisedProcessTeardownDependencies {
@@ -89,6 +89,8 @@ export interface SupervisedProcessTeardownDependencies {
   ) => Promise<CapturedProcessTreeInspection>;
   /** Fresh native liveness observation, taken after the descendant snapshot. */
   readonly isRootRunning: (rootPid: number) => Promise<boolean>;
+  /** Tri-state root liveness for group ownership: only `absent` proves a free PID. */
+  readonly probeRootLiveness: (rootPid: number) => Promise<ProcessLiveness>;
   /** Enumerates POSIX process-group members with identities for reuse checks. */
   readonly captureProcessGroup: (groupPid: number) => Promise<CapturedProcessTree>;
   /** Kernel check: does the owned process group still have members? */
@@ -485,7 +487,6 @@ export async function teardownProviderProcessTree(
     const lateRootFree = lateCaptureComplete && tree.root === undefined;
     let ownershipSnapshotUsed = false;
     let lateCaptureUnverified = false;
-    let lateOwnershipVerified = false;
     let retainedDescendants: ReadonlyArray<CapturedProcess> = [];
     if (!capturedBeforeRootExit && rootExited && input.ownershipSnapshot !== undefined) {
       const ownership = input.ownershipSnapshot;
@@ -507,9 +508,6 @@ export async function teardownProviderProcessTree(
         ...(captureError !== undefined ? { captureError } : {}),
       };
       ownershipSnapshotUsed = true;
-      // Windows keeps ParentProcessId after the parent exits, so a complete
-      // late scan with a free root is lifetime ownership evidence there.
-      lateOwnershipVerified = lateRootFree && ownership.captureComplete !== false;
     } else if (!capturedBeforeRootExit && rootExited && tree.descendants.length > 0) {
       // No retained ownership: the scan may have run before the root exited, so
       // its descendants can still be ours. Verify their identities and keep
@@ -553,11 +551,13 @@ export async function teardownProviderProcessTree(
       if (groupPid === undefined) return false;
       if (!rootExited) return true;
       // Recheck the root PID now: a reused PID can own a new group with the
-      // stored numeric id. A free PID cannot have created one.
-      const rootOccupied = !!(await (
-        dependencies.isRootRunning?.(input.rootPid) ?? isProcessRunning(input.rootPid, { platform })
-      ).catch(() => true));
-      return rootOccupied ? groupMembersMatchRetained() : true;
+      // stored numeric id. Only a provably absent PID proves the group id free;
+      // a zombie or a failed query still requires an owned member match.
+      const liveness = await (
+        dependencies.probeRootLiveness?.(input.rootPid) ??
+        probeProcessLiveness(input.rootPid, { platform })
+      ).catch((): ProcessLiveness => "unknown");
+      return liveness === "absent" ? true : groupMembersMatchRetained();
     };
     let canSignalGroup = await verifyGroupOwnership();
     const signalErrors: Error[] = [];
@@ -669,7 +669,6 @@ export async function teardownProviderProcessTree(
         capturedBeforeRootExit,
         ...(ownershipSnapshotUsed ? { ownershipSnapshotUsed: true } : {}),
         ...(groupPid !== undefined ? { ownershipGroupUsed: true } : {}),
-        ...(lateOwnershipVerified ? { lateOwnershipVerified: true } : {}),
       };
     };
 

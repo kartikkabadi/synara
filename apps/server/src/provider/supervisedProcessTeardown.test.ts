@@ -234,7 +234,6 @@ describe("teardownProviderProcessTree", () => {
       signalErrors: [],
       capturedBeforeRootExit: false,
       ownershipSnapshotUsed: true,
-      lateOwnershipVerified: true,
     });
   });
 
@@ -412,7 +411,7 @@ describe("teardownProviderProcessTree", () => {
       },
       {
         platform: "linux",
-        isRootRunning: async () => true,
+        probeRootLiveness: async () => "present" as const,
         processTreeKiller: {
           capture: () => ({
             descendants: [],
@@ -485,7 +484,8 @@ describe("teardownProviderProcessTree", () => {
         },
         {
           platform: "linux",
-          isRootRunning: async () => rootOccupied,
+          probeRootLiveness: async () =>
+            rootOccupied ? ("present" as const) : ("absent" as const),
           processTreeKiller: {
             capture: () => ({ descendants: [], captureComplete: true }),
             // A tool outside the group keeps the tree unproven, forcing escalation.
@@ -514,6 +514,44 @@ describe("teardownProviderProcessTree", () => {
     ).rejects.toBeInstanceOf(ProviderProcessExitUnprovenError);
     // The group no longer matches its retained identity, so SIGKILL is skipped.
     expect(groupSignals).toEqual(["SIGTERM"]);
+  });
+
+  it("does not signal a process group when root liveness is unknown", async () => {
+    const worker: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
+    const groupSignals: TerminalKillSignal[] = [];
+    const failure = await teardownProviderProcessTree(
+      {
+        rootPid: 91,
+        rootExited: Promise.resolve(),
+        ownershipGroupPid: 91,
+        ownershipSnapshot: { descendants: [worker], captureComplete: true },
+        termGraceMs: 5,
+        forceExitMs: 5,
+        pollMs: 1,
+      },
+      {
+        platform: "linux",
+        // A failed query is not evidence that the PID is free.
+        probeRootLiveness: async () => "unknown" as const,
+        processTreeKiller: {
+          capture: () => ({ descendants: [], captureComplete: true }),
+          inspect: () => ({ verified: true, survivors: [] }),
+          signal: () => undefined,
+        },
+        captureProcessGroup: async () => ({
+          descendants: [{ pid: 555, command: "unrelated", startedAt: "new-start" }],
+          captureComplete: true,
+        }),
+        isProcessGroupRunning: () => true,
+        signalProcessGroup: (_groupPid, signal) => {
+          groupSignals.push(signal);
+          return null;
+        },
+        ...deterministicClock(),
+      },
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
+    expect(groupSignals).toEqual([]);
   });
 
   it("treats a zombie-only process group as gone", async () => {
