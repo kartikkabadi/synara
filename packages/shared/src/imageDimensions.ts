@@ -1,12 +1,25 @@
 // FILE: imageDimensions.ts
 // Purpose: Read PNG and JPEG pixel dimensions from encoded bytes without decoding pixels.
 // Layer: Shared utility
-// Exports: ImageDimensions, validDimensions, pngDimensions, jpegDimensions
+// Exports: ImageDimensions, PngHeaderValidation, validDimensions, pngDimensions, jpegDimensions
 
 export interface ImageDimensions {
   readonly width: number;
   readonly height: number;
 }
+
+/** `\x89PNG\r\n\x1a\n`, the eight bytes every conformant file opens with. */
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+/** "IHDR", the first chunk's type, at a fixed offset in every conformant file. */
+const PNG_IHDR = [0x49, 0x48, 0x44, 0x52] as const;
+const PNG_MAGIC_LENGTH = 4;
+
+/**
+ * How much of the PNG header is validated before its dimensions are trusted.
+ * `"ihdr"` requires the complete signature and the IHDR chunk type; `"magic"`
+ * accepts the four-byte magic alone, which is what the composer historically read.
+ */
+export type PngHeaderValidation = "magic" | "ihdr";
 
 const JPEG_START_OF_FRAME_MARKERS = new Set([
   0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
@@ -20,14 +33,16 @@ export function validDimensions(width: number, height: number): ImageDimensions 
   return { width, height };
 }
 
-export function pngDimensions(bytes: Uint8Array): ImageDimensions | null {
-  if (
-    bytes.length < 24 ||
-    bytes[0] !== 0x89 ||
-    bytes[1] !== 0x50 ||
-    bytes[2] !== 0x4e ||
-    bytes[3] !== 0x47
-  ) {
+export function pngDimensions(
+  bytes: Uint8Array,
+  validation: PngHeaderValidation = "ihdr",
+): ImageDimensions | null {
+  if (bytes.length < 24) return null;
+  const signatureLength = validation === "ihdr" ? PNG_SIGNATURE.length : PNG_MAGIC_LENGTH;
+  for (let index = 0; index < signatureLength; index += 1) {
+    if (bytes[index] !== PNG_SIGNATURE[index]) return null;
+  }
+  if (validation === "ihdr" && !PNG_IHDR.every((byte, index) => bytes[12 + index] === byte)) {
     return null;
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

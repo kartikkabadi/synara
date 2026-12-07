@@ -107,7 +107,7 @@ async function readImageDimensions(file: File): Promise<ImageDimensions> {
   const mimeType = file.type.toLowerCase();
   const dimensions =
     mimeType === "image/png"
-      ? pngDimensions(bytes)
+      ? pngDimensions(bytes, "magic")
       : mimeType === "image/bmp"
         ? bmpDimensions(bytes, view)
         : mimeType === "image/jpeg" || mimeType === "image/jpg"

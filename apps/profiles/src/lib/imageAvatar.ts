@@ -77,7 +77,7 @@ export async function drawableAvatar(url: string | null | undefined): Promise<st
     const bytes = await readBounded(response.body);
     if (!bytes || bytes.byteLength === 0) return null;
     const dimensions =
-      normalizedType === "image/png" ? pngDimensions(bytes) : jpegDimensions(bytes);
+      normalizedType === "image/png" ? pngDimensions(bytes, "ihdr") : jpegDimensions(bytes);
     if (!hasSafeDimensions(dimensions)) return null;
     return `data:${normalizedType};base64,${bytes.toString("base64")}`;
   } catch {

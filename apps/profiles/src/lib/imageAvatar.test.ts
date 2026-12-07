@@ -52,6 +52,17 @@ describe("drawableAvatar", () => {
     );
   });
 
+  it("rejects a PNG whose IHDR chunk is missing", async () => {
+    const bytes = pngBytes(64, 64);
+    bytes.set([0x49, 0x44, 0x41, 0x54], 12);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => imageResponse(bytes)),
+    );
+
+    await expect(drawableAvatar("https://example.test/avatar.png")).resolves.toBeNull();
+  });
+
   it("returns a data URL for a drawable JPEG", async () => {
     const bytes = jpegBytes(64, 64);
     vi.stubGlobal(
