@@ -26,17 +26,17 @@ describe("asynchronous POSIX process capture", () => {
           const failed = scan.mock.calls.length <= failures;
           callback(
             failed ? Object.assign(new Error("spawn ps"), { code: "ENOENT" }) : null,
-            "101 100 Sun Dec 6 12:00:00 2026 worker",
+            "101 100 S Sun Dec 6 12:00:00 2026 worker",
             "",
           );
           return {} as ChildProcess;
         });
-      const liveness = stubRootState("S");
+      const probe = vi.spyOn(processRuntime, "spawnProcessSync");
       const pending = captureProcessTree(100, { platform: "darwin" });
       await vi.runAllTimersAsync();
       const tree = await pending;
       expect(scan).toHaveBeenCalledTimes(Math.min(failures + 1, 3));
-      expect(liveness).toHaveBeenCalledTimes(failures < 3 ? 1 : 0);
+      expect(probe).not.toHaveBeenCalled();
       expect(scan.mock.calls.map((call) => call[2].timeout)).toEqual(
         [4_000, 1_000, 1_000].slice(0, scan.mock.calls.length),
       );
@@ -76,7 +76,7 @@ describe("asynchronous POSIX process capture", () => {
       .mockImplementation((_command, _args, options, callback) => {
         if (scan.mock.calls.length === 1) {
           setTimeout(
-            () => callback(null, "101 100 Sun Dec 6 12:00:00 2026 worker", ""),
+            () => callback(null, "101 100 S Sun Dec 6 12:00:00 2026 worker", ""),
             (options.timeout ?? 0) + 500,
           );
         }
@@ -118,20 +118,17 @@ describe("asynchronous POSIX process capture", () => {
   it.each([
     {
       case: "the root is gone",
-      stdout: "1 0 Sun Dec 6 12:00:00 2026 launchd",
-      rootState: "S",
+      stdout: "1 0 S Sun Dec 6 12:00:00 2026 launchd",
       expected: { descendants: [], captureComplete: false },
     },
     {
       case: "the root is a zombie",
-      stdout: "100 1 Sun Dec 6 12:00:00 2026 root",
-      rootState: "Z",
+      stdout: "100 1 Z Sun Dec 6 12:00:00 2026 root",
       expected: { descendants: [], captureComplete: false },
     },
     {
       case: "the root is alive",
-      stdout: "100 1 Sun Dec 6 12:00:00 2026 root\n101 100 Sun Dec 6 12:00:00 2026 worker",
-      rootState: "S",
+      stdout: "100 1 S Sun Dec 6 12:00:00 2026 root\n101 100 S Sun Dec 6 12:00:00 2026 worker",
       expected: {
         descendants: [{ pid: 101, command: "worker", startedAt: "Sun Dec 6 12:00:00 2026" }],
         captureComplete: true,
@@ -139,7 +136,7 @@ describe("asynchronous POSIX process capture", () => {
     },
   ])(
     "requires a live root in a snapshot taken after failed scans ($case)",
-    async ({ stdout, rootState, expected }) => {
+    async ({ stdout, expected }) => {
       vi.useFakeTimers();
       const scan = vi
         .spyOn(processRuntime, "execProcessFile")
@@ -151,11 +148,37 @@ describe("asynchronous POSIX process capture", () => {
           }
           return {} as ChildProcess;
         });
-      stubRootState(rootState);
       const pending = captureProcessTree(100, { platform: "darwin" });
       await vi.runAllTimersAsync();
       await expect(pending).resolves.toEqual(expected);
       expect(scan).toHaveBeenCalledTimes(3);
     },
   );
+
+  it("keeps descendants captured before the provider exits", async () => {
+    vi.useFakeTimers();
+    const scan = vi
+      .spyOn(processRuntime, "execProcessFile")
+      .mockImplementation((_command, _args, _options, callback) => {
+        if (scan.mock.calls.length <= 2) {
+          callback(Object.assign(new Error("spawn ps"), { code: "ENOENT" }), "", "");
+        } else {
+          callback(
+            null,
+            "100 1 S Sun Dec 6 12:00:00 2026 root\n101 100 S Sun Dec 6 12:00:00 2026 worker",
+            "",
+          );
+        }
+        return {} as ChildProcess;
+      });
+    // A probe after the capture would see the exited provider and erase the workers.
+    const probe = stubRootState("Z");
+    const pending = captureProcessTree(100, { platform: "darwin" });
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toEqual({
+      descendants: [{ pid: 101, command: "worker", startedAt: "Sun Dec 6 12:00:00 2026" }],
+      captureComplete: true,
+    });
+    expect(probe).not.toHaveBeenCalled();
+  });
 });

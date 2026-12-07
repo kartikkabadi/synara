@@ -80,24 +80,41 @@ function isSignalablePid(pid: number): boolean {
   return Number.isSafeInteger(pid) && pid > 1 && pid <= 0x7fffffff;
 }
 
-export function parseProcessChildrenMap(
+interface ParsedProcessTable {
+  readonly childrenByParentPid: ProcessChildrenMap;
+  /** Pids in this snapshot whose state cannot prove liveness (zombie, dead, unknown). */
+  readonly exitedPids: ReadonlySet<number>;
+}
+
+function parseProcessTableRows(
   psOutput: string,
-  includeStartTime = false,
-): ProcessChildrenMap {
+  options: { readonly includeStartTime: boolean; readonly readState: boolean },
+): ParsedProcessTable {
   const childrenByParentPid: ProcessChildrenMap = new Map();
+  const exitedPids = new Set<number>();
   for (const line of psOutput.split(/\r?\n/g)) {
     const [pidRaw, ppidRaw, ...commandParts] = line.trim().split(/\s+/g);
     const pid = Number(pidRaw);
     const ppid = Number(ppidRaw);
-    const startedAt = includeStartTime ? commandParts.splice(0, 5).join(" ") : undefined;
+    const state = options.readState ? commandParts.shift() : undefined;
+    const startedAt = options.includeStartTime ? commandParts.splice(0, 5).join(" ") : undefined;
     const command = commandParts.join(" ").trim();
     if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
     if (command.length === 0) continue;
+    if (state !== undefined && !LIVE_PROCESS_STATE_PATTERN.test(state)) exitedPids.add(pid);
     const siblings = childrenByParentPid.get(ppid) ?? [];
     siblings.push({ pid, command, ...(startedAt ? { startedAt } : {}) });
     childrenByParentPid.set(ppid, siblings);
   }
-  return childrenByParentPid;
+  return { childrenByParentPid, exitedPids };
+}
+
+export function parseProcessChildrenMap(
+  psOutput: string,
+  includeStartTime = false,
+): ProcessChildrenMap {
+  return parseProcessTableRows(psOutput, { includeStartTime, readState: false })
+    .childrenByParentPid;
 }
 
 export function collectDescendantProcesses(
@@ -124,6 +141,10 @@ export function collectDescendantProcesses(
 }
 
 const PROCESS_TABLE_SCAN_ARGS = ["-eo", "pid=,ppid=,lstart=,command="] as const;
+// The async scan also reads process state, so retry validation needs no second
+// probe: only the same snapshot may prove the owned root was live.
+const ASYNC_PROCESS_TABLE_SCAN_ARGS = ["-eo", "pid=,ppid=,stat=,lstart=,command="] as const;
+const LIVE_PROCESS_STATE_PATTERN = /^[RSDITUWt]/;
 
 // The scan and its retries share one budget on a monotonic clock. The first
 // attempt leaves one standard scan timeout in reserve for retries, and a hung
@@ -154,12 +175,12 @@ function captureProcessChildrenMapSync(): ProcessChildrenMap | null {
 // The same full process-table scan without blocking the event loop. Reading
 // every process takes tens of milliseconds on a busy machine, and teardown runs
 // for each provider probe, so a synchronous scan stalls unrelated RPCs.
-function captureProcessChildrenMap(timeout: number): Promise<ProcessChildrenMap | string> {
+function captureProcessChildrenMap(timeout: number): Promise<ParsedProcessTable | string> {
   return new Promise((resolve) => {
     let settled = false;
     let child: ReturnType<typeof execProcessFile> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (value: ProcessChildrenMap | string) => {
+    const finish = (value: ParsedProcessTable | string) => {
       if (settled) return;
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
@@ -175,10 +196,16 @@ function captureProcessChildrenMap(timeout: number): Promise<ProcessChildrenMap 
     try {
       child = execProcessFile(
         "ps",
-        PROCESS_TABLE_SCAN_ARGS,
+        ASYNC_PROCESS_TABLE_SCAN_ARGS,
         processTableScanOptions(timeout),
         (error, stdout) => {
-          if (!error) return finish(parseProcessChildrenMap(stdout, true));
+          if (!error)
+            return finish(
+              parseProcessTableRows(stdout, {
+                includeStartTime: true,
+                readState: true,
+              }),
+            );
           // Never forward ps stderr or the command line: error.message embeds both.
           const reason = error.code ?? error.signal;
           finish(
@@ -434,14 +461,16 @@ export async function captureProcessTree(
     }
     if (retried) {
       // The root may have exited between failed scans and had its children
-      // reparented. ps still lists a zombie root, so presence is not proof:
-      // require the owned root to be live before accepting the snapshot.
-      const rootPresent = snapshot.has(rootPid) || processesByPid(snapshot).has(rootPid);
-      if (!rootPresent || !(await isProcessRunning(rootPid, options))) {
+      // reparented. Judge it from the same snapshot that captured the tree:
+      // a zombie is rejected, but an exit after the scan keeps the descendants.
+      const rootPresent =
+        snapshot.childrenByParentPid.has(rootPid) ||
+        processesByPid(snapshot.childrenByParentPid).has(rootPid);
+      if (!rootPresent || snapshot.exitedPids.has(rootPid)) {
         return { descendants: [], captureComplete: false };
       }
     }
-    return capturedTreeFromChildrenMap(rootPid, snapshot);
+    return capturedTreeFromChildrenMap(rootPid, snapshot.childrenByParentPid);
   }
 
   const childrenByParentPid = await (
@@ -474,7 +503,7 @@ export async function isProcessRunning(
     if (result.error || result.status !== 0) return false;
     // kill(pid, 0) also succeeds for zombies. Accept only live POSIX process states;
     // Z (zombie), X (dead), missing output, and unknown states cannot prove liveness.
-    return /^[RSDITUWt]/.test(result.stdout.trim());
+    return LIVE_PROCESS_STATE_PATTERN.test(result.stdout.trim());
   } catch {
     return false;
   }
