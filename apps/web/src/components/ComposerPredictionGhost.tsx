@@ -40,7 +40,9 @@ export function ComposerPredictionGhost({
   className?: string | undefined;
 }) {
   const boxRef = useRef<HTMLDivElement>(null);
-  const wholeWidthRef = useRef(0);
+  // The width the whole tail needed when it split, and the font it was measured in:
+  // a font change invalidates that width.
+  const splitWidthRef = useRef<{ width: number; fontSize: string } | null>(null);
   // The tail is one unbreakable run while it fits the field; only a wider one splits.
   const [tailFit, setTailFit] = useState({ source: suggestion, split: false });
   const splitTail = tailFit.source === suggestion && tailFit.split;
@@ -57,11 +59,21 @@ export function ComposerPredictionGhost({
     if (!box) return;
     const check = () => {
       if (box.clientWidth <= 0) return;
+      const fontSize = getComputedStyle(box).fontSize;
       if (!splitTail) {
         if (box.scrollWidth <= box.clientWidth + 1) return;
-        wholeWidthRef.current = box.scrollWidth;
+        splitWidthRef.current = { width: box.scrollWidth, fontSize };
         setTailFit({ source: suggestion, split: true });
-      } else if (box.clientWidth >= wholeWidthRef.current) {
+        return;
+      }
+      const splitWidth = splitWidthRef.current;
+      if (!splitWidth || splitWidth.fontSize !== fontSize) {
+        // The font changed since the split, so its width is stale: recheck the full
+        // tail in the current font instead of waiting for the field to reach it.
+        splitWidthRef.current = null;
+        setTailFit({ source: suggestion, split: false });
+      } else if (box.clientWidth >= splitWidth.width) {
+        splitWidthRef.current = null;
         setTailFit({ source: suggestion, split: false });
       }
     };
@@ -88,7 +100,9 @@ export function ComposerPredictionGhost({
         {suggestion.slice(0, tailStart)}
         <span data-prediction-tail="">
           {splitTail ? suggestion.slice(tailStart, glyphStart) : null}
-          <span className="whitespace-nowrap">
+          {/* Embed (not isolate) so the chip follows the final run's direction without
+              reordering a preceding Latin run in an RTL line. */}
+          <span dir="auto" className="whitespace-nowrap [unicode-bidi:embed]">
             {suggestion.slice(splitTail ? glyphStart : tailStart, tailEnd)}
             {suggestion.slice(tailEnd)}
             <span className="ms-1.5 inline-flex h-[1lh] items-center align-top">

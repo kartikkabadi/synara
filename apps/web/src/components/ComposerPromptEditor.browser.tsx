@@ -251,6 +251,11 @@ function ghostRows(): number {
   return Math.round(overlay()!.getBoundingClientRect().height / lineHeightOf(overlay()!));
 }
 
+/** Rows the tail's own text spans, chip excluded. */
+function tailRows(): number {
+  return new Set(ghostParts().textRows.map((row) => Math.round(row.top))).size;
+}
+
 function ghostParts() {
   const box = overlay()!;
   const tail = box.querySelector<HTMLElement>("[data-prediction-tail]")!;
@@ -414,6 +419,16 @@ describe("ComposerPromptEditor prediction overlay", () => {
       // Isolating the last word in its own box would flip the Latin run to "tests integration".
       expect(integration.left).toBeLessThan(tests.left);
       expect(Math.abs(integration.top - tests.top)).toBeLessThan(1);
+      // The chip follows the Latin run instead of jumping to the line's other end.
+      expectChipAttachedToText("ltr");
+    });
+
+    it("keeps the Tab chip after a Latin path in a wrapped right-to-left suggestion", async () => {
+      const mixed = "أعد تشغيل integration foo.bar/xyz-z";
+      await mountPredictionEditor({ singleLine, prediction: mixed }, { width: 214 });
+
+      await expect.poll(() => ghostRows()).toBeGreaterThan(1);
+      expectChipAttachedToText("ltr");
     });
 
     it("keeps the chip beside the last glyph of an unspaced suggestion", async () => {
@@ -499,6 +514,21 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expect(chipRect.bottom).toBeGreaterThan(lastTextRow.top);
       expect(gap).toBeGreaterThanOrEqual(0);
       expect(gap).toBeLessThanOrEqual(16);
+    });
+
+    it("rejoins a split tail after the chat font shrinks", async () => {
+      const suggestion = "Open the file composer-prediction-tab-chip.md";
+      await mountPredictionEditor({ singleLine, prediction: suggestion }, { width: 240 });
+      await expect.poll(() => tailRows()).toBeGreaterThan(1);
+
+      document.documentElement.style.setProperty("--app-font-size-chat", "11px");
+      try {
+        // The split width was measured at the old font; the full tail now fits.
+        await expect.poll(() => tailRows()).toBe(1);
+        expectChipAttachedToText("ltr");
+      } finally {
+        document.documentElement.style.removeProperty("--app-font-size-chat");
+      }
     });
 
     it("keeps the editable line in view while the preview scrolls", async () => {
