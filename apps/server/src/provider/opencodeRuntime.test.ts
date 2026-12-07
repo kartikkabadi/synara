@@ -181,6 +181,8 @@ function openCodeRuntimePoolTestLayer(state: {
   serverExits?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
   /** Server URL -> remaining unproven teardowns (omit the value for unlimited). */
   unprovenUrls?: ReadonlyMap<string, number>;
+  /** Server URLs whose teardown resolves with a snapshot taken after root exit. */
+  postExitSnapshotUrls?: ReadonlySet<string>;
   /** Runs when the unproven teardown starts, so a test can await it deterministically. */
   onUnprovenTeardown?: () => void;
 }) {
@@ -209,6 +211,9 @@ function openCodeRuntimePoolTestLayer(state: {
             captureComplete: false,
             captureError: "ps failed: timed out",
           });
+        }
+        if (url !== undefined && state.postExitSnapshotUrls?.has(url)) {
+          return { escalated: false, signalErrors: [], capturedBeforeRootExit: false };
         }
         return { escalated: false, signalErrors: [] };
       },
@@ -1631,6 +1636,13 @@ describe("OpenCodeRuntime local server pool", () => {
           );
           expect(Exit.isFailure(secondExit)).toBe(true);
           expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
+
+          // A direct launch (for example text generation) must hit the same gate.
+          const directExit = yield* Effect.exit(
+            runtime.startOpenCodeServerProcess({ binaryPath: "opencode", cwd: "/repo" }),
+          );
+          expect(Exit.isFailure(directExit)).toBe(true);
+          expect(state.spawnUrls).toEqual(["http://127.0.0.1:59000"]);
           yield* Scope.close(secondScope, Exit.void);
         }),
       ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
@@ -1837,6 +1849,50 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
+  it("does not clear a quarantine from a post-exit snapshot", async () => {
+    const url = "http://127.0.0.1:59000";
+    const state = {
+      spawnUrls: [] as Array<string>,
+      killUrls: [] as Array<string>,
+      postExitSnapshotUrls: new Set([url]),
+    };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* OpenCodeRuntime;
+          const firstScope = yield* Scope.make();
+          yield* runtime
+            .connectToOpenCodeServer({
+              binaryPath: "opencode",
+              cwd: "/repo",
+              poolIsolationKey: "synara-thread-post-exit-a",
+            })
+            .pipe(Effect.provideService(Scope.Scope, firstScope));
+
+          // The teardown resolved, but its snapshot came after the root exited,
+          // so reparented descendants are invisible: that is not proof.
+          const closeExit = yield* Effect.exit(Scope.close(firstScope, Exit.void));
+          expect(Exit.isFailure(closeExit)).toBe(true);
+
+          const secondScope = yield* Scope.make();
+          const secondExit = yield* Effect.exit(
+            runtime
+              .connectToOpenCodeServer({
+                binaryPath: "opencode",
+                cwd: "/repo",
+                poolIsolationKey: "synara-thread-post-exit-b",
+              })
+              .pipe(Effect.provideService(Scope.Scope, secondScope)),
+          );
+          expect(Exit.isFailure(secondExit)).toBe(true);
+          expect(state.spawnUrls).toEqual([url]);
+          yield* Scope.close(secondScope, Exit.void);
+        }),
+      ).pipe(Effect.provide(openCodeRuntimePoolTestLayer(state))),
+    );
+  });
+
   it("keeps a quarantine until every unproven teardown proves", async () => {
     const firstUrl = "http://127.0.0.1:59000";
     const secondUrl = "http://127.0.0.1:59001";
@@ -1947,6 +2003,31 @@ describe("OpenCodeRuntime local server pool", () => {
       pooledServerStateIdentity({
         ...base,
         environment: { HOME: "/tmp/pr2475-home-b", XDG_DATA_HOME: sharedData },
+      }),
+    );
+
+    // The CLI's real fallback is ~/.local/share: an explicit XDG equal to it
+    // must not produce a different identity.
+    expect(pooledServerStateIdentity({ environment: { HOME: "/tmp/pr2475-home-a" } })).toBe(
+      pooledServerStateIdentity({
+        environment: {
+          HOME: "/tmp/pr2475-home-a",
+          XDG_DATA_HOME: "/tmp/pr2475-home-a/.local/share",
+        },
+      }),
+    );
+
+    // An override is normalized like the default path.
+    expect(
+      pooledServerStateIdentity({
+        environment: {
+          HOME: "/tmp/pr2475-home-a",
+          OPENCODE_DATA_DIR: "/tmp/pr2475-data/opencode/",
+        },
+      }),
+    ).toBe(
+      pooledServerStateIdentity({
+        environment: { HOME: "/tmp/pr2475-home-a", XDG_DATA_HOME: "/tmp/pr2475-data" },
       }),
     );
   });

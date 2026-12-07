@@ -425,8 +425,11 @@ export function pooledServerStateIdentity(input: {
   // names OpenCode's data root directly and never applies to Kilo.
   const dataOverride =
     cliSpec.dataDirectoryName === "opencode" ? env.OPENCODE_DATA_DIR?.trim() : undefined;
-  if (dataOverride) return dataOverride;
-  const dataRoot = env.XDG_DATA_HOME?.trim() || (env.HOME ?? env.USERPROFILE ?? "").trim();
+  if (dataOverride) return resolvePath(dataOverride);
+  // The CLI falls back to ~/.local/share, so an explicit XDG_DATA_HOME equal to
+  // that path must produce the same identity as no override at all.
+  const home = (env.HOME ?? env.USERPROFILE ?? "").trim();
+  const dataRoot = env.XDG_DATA_HOME?.trim() || (home ? resolvePath(home, ".local/share") : "");
   return dataRoot ? resolvePath(dataRoot, cliSpec.dataDirectoryName) : cliSpec.dataDirectoryName;
 }
 
@@ -443,7 +446,7 @@ function retryProviderTeardownProof(
   return Effect.gen(function* () {
     const running = yield* child.isRunning.pipe(Effect.orElseSucceed(() => false));
     if (!running) return false;
-    yield* Effect.tryPromise({
+    const result = yield* Effect.tryPromise({
       try: () => teardownEffectProcessTree(child, teardownProcessTree),
       catch: (cause) =>
         new OpenCodeRuntimeError({
@@ -452,7 +455,8 @@ function retryProviderTeardownProof(
           cause,
         }),
     });
-    return true;
+    // A snapshot taken after the root exited can miss reparented descendants.
+    return result.capturedBeforeRootExit !== false;
   });
 }
 
@@ -1033,6 +1037,31 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
     >();
     const teardownProcessTree = options?.teardownProcessTree ?? teardownProviderProcessTree;
 
+    // A start may only proceed when every retained unproven teardown of this
+    // provider state has been proven. It lives at the shared launch boundary so
+    // direct starts (for example text generation) cannot bypass it.
+    const ensureProviderStateRetired = Effect.fn("ensureProviderStateRetired")(function* (
+      stateIdentity: string,
+      displayName: string,
+    ) {
+      if (!unretiredServerIdentities.has(stateIdentity)) return;
+      const proofs = pendingTeardownProofs.get(stateIdentity);
+      if (proofs !== undefined) {
+        for (const [pid, prove] of [...proofs]) {
+          const proved = yield* prove.pipe(Effect.catchCause(() => Effect.succeed(false)));
+          if (proved) proofs.delete(pid);
+        }
+      }
+      if (proofs === undefined || proofs.size > 0) {
+        return yield* new OpenCodeRuntimeError({
+          operation: "stopOpenCodeServerProcess",
+          detail: `Refusing to start a replacement ${displayName} server: the previous server process tree for this provider state was not proven stopped.`,
+        });
+      }
+      unretiredServerIdentities.delete(stateIdentity);
+      pendingTeardownProofs.delete(stateIdentity);
+    });
+
     const runOpenCodeCommand: OpenCodeRuntimeShape["runOpenCodeCommand"] = (input) =>
       Effect.gen(function* () {
         const childEnv = yield* Effect.try({
@@ -1098,6 +1127,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
         const runtimeScope = yield* Scope.Scope;
         const cliSpec = input.cliSpec ?? OPENCODE_CLI_SPEC;
         const serverStateIdentity = pooledServerStateIdentity(input);
+        yield* ensureProviderStateRetired(serverStateIdentity, cliSpec.displayName);
 
         const hostname = input.hostname ?? DEFAULT_HOSTNAME;
         const port =
@@ -1199,7 +1229,18 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                       cause,
                     }),
                 }).pipe(
-                  Effect.asVoid,
+                  // A snapshot taken after the root exited cannot prove that its
+                  // reparented descendants are gone, even when the kill succeeded.
+                  Effect.flatMap((result) =>
+                    result.capturedBeforeRootExit === false
+                      ? Effect.fail(
+                          new OpenCodeRuntimeError({
+                            operation: "stopOpenCodeServerProcess",
+                            detail: `Failed to prove ${cliSpec.displayName} server process-tree exit: the process snapshot was taken after the root exited.`,
+                          }),
+                        )
+                      : Effect.void,
+                  ),
                   // Keep the child handle and a proof that can still be retried
                   // while the root is alive; the identity stays blocked until then.
                   Effect.onError(() =>
@@ -1565,27 +1606,6 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             existing.refCount += 1;
             return existing;
           }
-          if (unretiredServerIdentities.has(stateIdentity)) {
-            // Retry every retained proof. Only when all of them succeed does the
-            // quarantine clear; an exited root or another failure stays blocked.
-            const proofs = pendingTeardownProofs.get(stateIdentity);
-            if (proofs !== undefined) {
-              for (const [pid, prove] of [...proofs]) {
-                const proved = yield* prove.pipe(Effect.catchCause(() => Effect.succeed(false)));
-                if (proved) proofs.delete(pid);
-              }
-            }
-            if (proofs === undefined || proofs.size > 0) {
-              // Fail closed: the previous tree may still hold this provider state.
-              return yield* new OpenCodeRuntimeError({
-                operation: "stopOpenCodeServerProcess",
-                detail: `Refusing to start a replacement ${pooledInput.cliSpec?.displayName ?? "OpenCode"} server: the previous server process tree for this state directory was not proven stopped.`,
-              });
-            }
-            unretiredServerIdentities.delete(stateIdentity);
-            pendingTeardownProofs.delete(stateIdentity);
-          }
-
           // Start lazily on first real use, then keep warm only while recent sessions need it.
           return yield* Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
