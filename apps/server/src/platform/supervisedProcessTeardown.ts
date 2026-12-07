@@ -74,6 +74,8 @@ export interface SupervisedProcessTeardownResult {
   readonly ownershipSnapshotUsed?: boolean;
   /** True when the owned process group was proven empty (lifetime ownership). */
   readonly ownershipGroupUsed?: boolean;
+  /** True when a complete late Windows scan matched the recorded root identity. */
+  readonly lateOwnershipVerified?: boolean;
 }
 
 export interface SupervisedProcessTeardownDependencies {
@@ -478,12 +480,18 @@ export async function teardownProviderProcessTree(
       ).catch(() => false));
     const capturedBeforeRootExit = rootRunningAfterCapture && !rootExited;
     const lateCaptureComplete = tree.captureComplete !== false;
-    // A complete late scan that no longer lists the root PID proves the id was
-    // not reused: a new process group with this id would need that PID as leader.
-    const lateRootFree = lateCaptureComplete && tree.root === undefined;
+    // A late scan is attributable to our root only when it is complete and the
+    // root PID is either free or still the identity recorded at launch.
+    const retainedRoot = input.ownershipSnapshot?.root;
+    const lateRoot = tree.root;
+    const rootIdentityReused =
+      lateRoot !== undefined &&
+      (retainedRoot === undefined || !sameOwnedIdentity(retainedRoot, lateRoot));
+    const lateRootAttributable = lateCaptureComplete && !rootIdentityReused;
     let ownershipSnapshotUsed = false;
     let lateCaptureUnverified = false;
     let ownershipScanIncomplete = false;
+    let lateOwnershipVerified = false;
     let retainedDescendants: ReadonlyArray<CapturedProcess> = [];
     if (!capturedBeforeRootExit && rootExited && input.ownershipSnapshot !== undefined) {
       const ownership = input.ownershipSnapshot;
@@ -497,7 +505,7 @@ export async function teardownProviderProcessTree(
       ownershipScanIncomplete = ownership.captureComplete === false;
       const captureError = ownership.captureError ?? tree.captureError;
       const merged = new Map(ownership.descendants.map((process) => [process.pid, process]));
-      if (lateRootFree) {
+      if (lateRootAttributable) {
         for (const process of tree.descendants) merged.set(process.pid, process);
       }
       tree = {
@@ -509,6 +517,10 @@ export async function teardownProviderProcessTree(
         ...(captureError !== undefined ? { captureError } : {}),
       };
       ownershipSnapshotUsed = true;
+      // Windows keeps ParentProcessId after the parent exits, so a complete
+      // late scan is recoverable evidence - but only when its root is the
+      // recorded one (or absent), never a reused PID.
+      lateOwnershipVerified = lateRootAttributable;
     } else if (!capturedBeforeRootExit && rootExited && tree.descendants.length > 0) {
       // No retained ownership: the scan may have run before the root exited, so
       // its descendants can still be ours. Verify their identities and keep
@@ -667,6 +679,7 @@ export async function teardownProviderProcessTree(
         capturedBeforeRootExit,
         ...(ownershipSnapshotUsed ? { ownershipSnapshotUsed: true } : {}),
         ...(groupPid !== undefined ? { ownershipGroupUsed: true } : {}),
+        ...(lateOwnershipVerified ? { lateOwnershipVerified: true } : {}),
       };
     };
 

@@ -234,6 +234,7 @@ describe("teardownProviderProcessTree", () => {
       signalErrors: [],
       capturedBeforeRootExit: false,
       ownershipSnapshotUsed: true,
+      lateOwnershipVerified: true,
     });
   });
 
@@ -472,6 +473,51 @@ describe("teardownProviderProcessTree", () => {
     ).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
     expect(groupSignals).toEqual([]);
+  });
+
+  it("verifies a Windows late scan only for the recorded root identity", async () => {
+    const retainedRoot: CapturedProcess = {
+      pid: 91,
+      command: "provider.exe",
+      startedAt: "root-start",
+    };
+    const run = (lateRoot: CapturedProcess | undefined) =>
+      teardownProviderProcessTree(
+        {
+          rootPid: 91,
+          rootExited: Promise.resolve(),
+          ownershipSnapshot: {
+            descendants: [],
+            captureComplete: true,
+            root: retainedRoot,
+          },
+          termGraceMs: 5,
+          forceExitMs: 5,
+          pollMs: 1,
+        },
+        {
+          platform: "win32",
+          isRootRunning: async () => false,
+          processTreeKiller: {
+            capture: () => ({
+              descendants: [],
+              captureComplete: true,
+              ...(lateRoot !== undefined ? { root: lateRoot } : {}),
+            }),
+            inspect: () => ({ verified: true, survivors: [] }),
+            signal: () => undefined,
+          },
+          ...deterministicClock(),
+        },
+      );
+
+    // The root PID is free or still the recorded process: the late scan is usable.
+    await expect(run(undefined)).resolves.toMatchObject({ lateOwnershipVerified: true });
+    await expect(run(retainedRoot)).resolves.toMatchObject({ lateOwnershipVerified: true });
+    // A reused root PID means the late scan describes an unrelated tree.
+    await expect(
+      run({ pid: 91, command: "unrelated.exe", startedAt: "new-start" }),
+    ).resolves.not.toMatchObject({ lateOwnershipVerified: true });
   });
 
   it("keeps the last captured identities when exit inspection is unverified", async () => {
