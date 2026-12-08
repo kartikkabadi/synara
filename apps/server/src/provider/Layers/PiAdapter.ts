@@ -109,7 +109,10 @@ import {
   teardownChildProcessTree,
   teardownProviderProcessTree,
 } from "../supervisedProcessTeardown.ts";
-import type { CapturedProcessTree } from "../../platform/processTreeController.ts";
+import {
+  mergeCapturedProcessIdentities,
+  type CapturedProcessTree,
+} from "../../platform/processTreeController.ts";
 
 const PROVIDER = "pi" as const;
 
@@ -284,12 +287,7 @@ export function makePiBashProcessSupervisor(
             ? cause.remainingDescendants
             : undefined;
         if (survivors !== undefined && survivors.length > 0) {
-          const byPid = new Map<number, (typeof survivors)[number]>();
-          for (const descendant of active.retainedTree?.descendants ?? []) {
-            byPid.set(descendant.pid, descendant);
-          }
-          for (const descendant of survivors) byPid.set(descendant.pid, descendant);
-          active.retainedTree = { descendants: [...byPid.values()], captureComplete: true };
+          active.retainedTree = mergeCapturedProcessIdentities(active.retainedTree, survivors);
         }
         if (
           cause instanceof ProviderProcessExitUnprovenError &&

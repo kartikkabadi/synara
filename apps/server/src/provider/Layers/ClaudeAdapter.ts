@@ -221,7 +221,8 @@ import { ClaudeAdapter, type ClaudeAdapterShape } from "../Services/ClaudeAdapte
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 import {
   createProviderTeardownSnapshotObserver,
-  ProviderProcessExitUnprovenError,
+  findProviderProcessExitUnprovenError,
+  isPostExitUnproven,
   teardownChildProcessTree,
   teardownProviderProcessTree,
   withProviderTeardownSnapshotObserver,
@@ -229,7 +230,7 @@ import {
 } from "../supervisedProcessTeardown.ts";
 import {
   captureProcessTree,
-  type CapturedProcess,
+  mergeCapturedProcessIdentities,
   type CapturedProcessTree,
 } from "../../platform/processTreeController.ts";
 import type { TeardownProcessChildrenSnapshotObserver } from "../../platform/windowsProcessSnapshot.ts";
@@ -763,31 +764,6 @@ function spawnOwnedClaudeCodeProcess(
     signal: options.signal,
     stdio: ["pipe", "pipe", "inherit"],
   }) as unknown as ClaudeOwnedProcess;
-}
-
-// An owned root that already exited with no captured survivors cannot be
-// retried into proof: its workers are reparented. Known survivors still block.
-function isExitedRootWithoutProof(error: unknown): boolean {
-  let current: unknown = error;
-  for (let depth = 0; current instanceof Error && depth < 8; depth += 1) {
-    if (current instanceof ProviderProcessExitUnprovenError) {
-      return (
-        current.rootExited &&
-        (current.remainingDescendantPids === null || current.remainingDescendantPids.length === 0)
-      );
-    }
-    current = current.cause;
-  }
-  return false;
-}
-
-function remainingDescendantsFromError(error: unknown): ReadonlyArray<CapturedProcess> | undefined {
-  let current: unknown = error;
-  for (let depth = 0; current instanceof Error && depth < 8; depth += 1) {
-    if (current instanceof ProviderProcessExitUnprovenError) return current.remainingDescendants;
-    current = current.cause;
-  }
-  return undefined;
 }
 
 async function readInstalledClaudeCliVersion(input: {
@@ -2846,18 +2822,12 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             // while those workers may still run.
             Effect.tapError((error) =>
               Effect.sync(() => {
-                const survivors = remainingDescendantsFromError(error);
+                const survivors = findProviderProcessExitUnprovenError(error)?.remainingDescendants;
                 if (survivors !== undefined && survivors.length > 0) {
-                  owner.retainedTree = {
-                    descendants: [
-                      ...new Map(
-                        [...(owner.retainedTree?.descendants ?? []), ...survivors].map(
-                          (descendant) => [descendant.pid, descendant],
-                        ),
-                      ).values(),
-                    ],
-                    captureComplete: true,
-                  };
+                  owner.retainedTree = mergeCapturedProcessIdentities(
+                    owner.retainedTree,
+                    survivors,
+                  );
                 }
               }),
             ),
@@ -2894,7 +2864,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         // No retained identities and an exited root: the same scan cannot start
         // succeeding. Drop the owner instead of blocking every later start.
         Effect.catchIf(
-          (error) => owner.retainedTree === undefined && isExitedRootWithoutProof(error),
+          (error) => owner.retainedTree === undefined && isPostExitUnproven(error),
           (error) =>
             Effect.gen(function* () {
               yield* Effect.logWarning("claude.session.failed_start_cleanup_unproven", {
@@ -2920,7 +2890,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             // Same recovery policy as failed startup owners: keep the entry
             // only while its retained identities can still be rechecked.
             Effect.catchIf(
-              (error) => owner.retainedTree === undefined && isExitedRootWithoutProof(error),
+              (error) => owner.retainedTree === undefined && isPostExitUnproven(error),
               () =>
                 Effect.sync(() => {
                   failedDiscoveryProcessOwners.delete(owner);
@@ -7195,7 +7165,6 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
           context.processOwner.process !== undefined,
           (observer) =>
             Effect.gen(function* () {
-              context.stopTreeCapturePending = true;
               yield* captureOwnerProcessTree(context.processOwner, observer).pipe(
                 Effect.ensuring(
                   Effect.sync(() => {
@@ -8059,7 +8028,7 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
             // rechecked, so keep the barrier when inspection is unavailable.
             Effect.catchIf(
               (error) =>
-                existing.processOwner.retainedTree === undefined && isExitedRootWithoutProof(error),
+                existing.processOwner.retainedTree === undefined && isPostExitUnproven(error),
               (error) =>
                 Effect.gen(function* () {
                   yield* Effect.logWarning("claude.session.stop_unproven_after_exit", {

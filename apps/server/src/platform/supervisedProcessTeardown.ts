@@ -197,6 +197,32 @@ export class ProviderProcessExitUnprovenError extends Error {
   }
 }
 
+/** Finds the process-exit proof failure in an error cause chain, if any. */
+export function findProviderProcessExitUnprovenError(
+  error: unknown,
+  maxDepth = 8,
+): ProviderProcessExitUnprovenError | undefined {
+  let current: unknown = error;
+  for (let depth = 0; current instanceof Error && depth < maxDepth; depth += 1) {
+    if (current instanceof ProviderProcessExitUnprovenError) return current;
+    current = current.cause;
+  }
+  return undefined;
+}
+
+/**
+ * True when the owned root exited and no worker identity remains to recheck.
+ * Such a snapshot cannot be retried into proof: its workers are reparented.
+ */
+export function isPostExitUnproven(error: unknown): boolean {
+  const unproven = findProviderProcessExitUnprovenError(error);
+  return (
+    unproven !== undefined &&
+    unproven.rootExited &&
+    (unproven.remainingDescendantPids === null || unproven.remainingDescendantPids.length === 0)
+  );
+}
+
 function positiveDuration(value: number | undefined, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
 }

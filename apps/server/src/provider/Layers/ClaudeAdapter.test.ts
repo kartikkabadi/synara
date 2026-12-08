@@ -80,6 +80,15 @@ function makeClaudeAdapterLive(options?: ClaudeAdapterLiveOptions) {
   });
 }
 
+function spawnFakeClaudeCli(options: ClaudeQueryOptions): void {
+  options.spawnClaudeCodeProcess?.({
+    command: "claude",
+    args: [],
+    env: {},
+    signal: new AbortController().signal,
+  });
+}
+
 class FakeClaudeQuery implements AsyncIterable<SDKMessage> {
   private readonly queue: Array<SDKMessage> = [];
   private readonly waiters: Array<{
@@ -6666,12 +6675,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         return { escalated: true, signalErrors: [] };
       },
       createQuery: (input) => {
-        input.options.spawnClaudeCodeProcess?.({
-          command: "claude",
-          args: [],
-          env: {},
-          signal: new AbortController().signal,
-        });
+        spawnFakeClaudeCli(input.options);
         return query;
       },
     }).pipe(
@@ -6726,12 +6730,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       },
       createQuery: (input) => {
         createCalls += 1;
-        input.options.spawnClaudeCodeProcess?.({
-          command: "claude",
-          args: [],
-          env: {},
-          signal: new AbortController().signal,
-        });
+        spawnFakeClaudeCli(input.options);
         return query;
       },
     }).pipe(
@@ -6783,12 +6782,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
       },
       createQuery: (input) => {
         createCalls += 1;
-        input.options.spawnClaudeCodeProcess?.({
-          command: "claude",
-          args: [],
-          env: {},
-          signal: new AbortController().signal,
-        });
+        spawnFakeClaudeCli(input.options);
         return query;
       },
     }).pipe(
@@ -6846,12 +6840,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         return { escalated: true, signalErrors: [] };
       },
       createQuery: (input) => {
-        input.options.spawnClaudeCodeProcess?.({
-          command: "claude",
-          args: [],
-          env: {},
-          signal: new AbortController().signal,
-        });
+        spawnFakeClaudeCli(input.options);
         return query;
       },
     }).pipe(
@@ -6909,12 +6898,7 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
         return { escalated: false, signalErrors: [] };
       },
       createQuery: (input) => {
-        input.options.spawnClaudeCodeProcess?.({
-          command: "claude",
-          args: [],
-          env: {},
-          signal: new AbortController().signal,
-        });
+        spawnFakeClaudeCli(input.options);
         return query;
       },
     }).pipe(

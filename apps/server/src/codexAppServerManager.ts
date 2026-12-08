@@ -113,13 +113,14 @@ import { assertCodexWorkingDirectoryExists } from "./codexWorkingDirectory.ts";
 import { startEventLoopDeadline } from "./eventLoopDeadline.ts";
 import { executableIdentity, resolveExecutable } from "./executableLookup.ts";
 import {
-  ProviderProcessExitUnprovenError,
+  findProviderProcessExitUnprovenError,
+  isPostExitUnproven,
   teardownChildProcessTree,
   teardownProviderProcessTree,
 } from "./provider/supervisedProcessTeardown.ts";
 import {
   inspectProcessTree,
-  type CapturedProcess,
+  mergeCapturedProcessIdentities,
   type CapturedProcessTree,
 } from "./platform/processTreeController.ts";
 import { ensureIsolatedScratchWorkspace, resolveScratchWorkspaceCwd } from "./scratchWorkspaces.ts";
@@ -949,37 +950,6 @@ function spawnCodexAppServer(input: {
   );
 }
 
-function mergeTeardownIdentities(
-  retained: CapturedProcessTree | undefined,
-  additions: ReadonlyArray<CapturedProcess>,
-): CapturedProcessTree {
-  const byPid = new Map<number, CapturedProcess>();
-  for (const descendant of retained?.descendants ?? []) byPid.set(descendant.pid, descendant);
-  for (const descendant of additions) byPid.set(descendant.pid, descendant);
-  return { descendants: [...byPid.values()], captureComplete: true };
-}
-
-function findTeardownUnprovenError(error: unknown): ProviderProcessExitUnprovenError | undefined {
-  let current: unknown = error;
-  for (let depth = 0; current instanceof Error && depth < 8; depth += 1) {
-    if (current instanceof ProviderProcessExitUnprovenError) return current;
-    current = current.cause;
-  }
-  return undefined;
-}
-
-function isPostExitTeardownUnproven(error: unknown): boolean {
-  const unproven = findTeardownUnprovenError(error);
-  if (unproven === undefined) return false;
-  // Known survivors keep the replacement barrier and their identities in the
-  // stored error. Unknown or empty captures after root exit cannot be retried
-  // into proof, so they must not block recovery forever.
-  return (
-    unproven.rootExited &&
-    (unproven.remainingDescendantPids === null || unproven.remainingDescendantPids.length === 0)
-  );
-}
-
 export function normalizeCodexModelSlug(
   model: string | undefined | null,
   preferredId?: string,
@@ -1491,7 +1461,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
           // A snapshot taken after the app-server exited can never be retried
           // into proof: its workers are already reparented. Record the
           // uncertainty but do not block recovery forever on the same scan.
-          if (!isPostExitTeardownUnproven(error)) {
+          if (!isPostExitUnproven(error)) {
             throw error;
           }
           log.warn("codex app-server cleanup unproven after exit; starting a replacement", {
@@ -3384,10 +3354,10 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
   ): Promise<"complete" | "blocked" | "retry"> {
     const error = context.teardownError;
     if (error === undefined) return "retry";
-    const unproven = findTeardownUnprovenError(error);
+    const unproven = findProviderProcessExitUnprovenError(error);
     if (unproven === undefined) return "retry";
     if (unproven.remainingDescendants !== undefined && unproven.remainingDescendants.length > 0) {
-      context.retainedTeardownTree = mergeTeardownIdentities(
+      context.retainedTeardownTree = mergeCapturedProcessIdentities(
         context.retainedTeardownTree,
         unproven.remainingDescendants,
       );
@@ -4464,7 +4434,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
           // An exited root with no known survivors cannot be retried into
           // proof. Retire the discovery entry so later discovery can spawn a
           // replacement; known survivors keep the error and the barrier.
-          if (isPostExitTeardownUnproven(error)) {
+          if (isPostExitUnproven(error)) {
             log.warn("codex discovery cleanup unproven after exit; retiring discovery session", {
               discoveryKey,
             });

@@ -35,6 +35,17 @@ export interface CapturedProcessTreeInspection {
   readonly survivors: CapturedProcess[];
 }
 
+/** Unions captured identities by pid; a later capture wins for a reused pid. */
+export function mergeCapturedProcessIdentities(
+  retained: CapturedProcessTree | undefined,
+  additions: ReadonlyArray<CapturedProcess>,
+): CapturedProcessTree {
+  const byPid = new Map<number, CapturedProcess>();
+  for (const descendant of retained?.descendants ?? []) byPid.set(descendant.pid, descendant);
+  for (const descendant of additions) byPid.set(descendant.pid, descendant);
+  return { descendants: [...byPid.values()], captureComplete: true };
+}
+
 export type TerminalKillSignal = "SIGTERM" | "SIGKILL";
 
 export interface ProcessTreeKiller {
