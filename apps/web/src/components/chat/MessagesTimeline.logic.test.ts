@@ -1025,7 +1025,7 @@ describe("deriveMessagesTimelineRows", () => {
       ...baseInput,
       activeTurnInProgress: false,
       activeTurnId: TurnId.makeUnsafe("t2"),
-      collapseFinishedTurns: false,
+      transcriptDetail: "full",
       timelineEntries: entries,
     });
     expect(messageRow(idle, "untagged")?.assistantTurnInProgress).toBe(false);
@@ -2481,10 +2481,9 @@ describe("deriveMessagesTimelineRows", () => {
     ]);
   });
 
-  it("keeps finished turns expanded when folding is turned off", () => {
-    const rows = deriveMessagesTimelineRows({
+  it("recomputes finished rows when the detail level changes", () => {
+    const input = {
       ...baseInput,
-      collapseFinishedTurns: false,
       timelineEntries: [
         userEntry("u1", "2026-01-01T00:00:00Z"),
         assistantEntry("a1", "2026-01-01T00:00:01Z", {
@@ -2499,7 +2498,14 @@ describe("deriveMessagesTimelineRows", () => {
           completedAt: "2026-01-01T00:00:04Z",
         }),
       ],
-    });
+    };
+    const folded = deriveMessagesTimelineRows({ ...input, transcriptDetail: "standard" });
+    expect(messageRow(folded, "a2")?.collapsedTurnItems?.map((item) => item.id)).toEqual([
+      "a1",
+      "w1",
+    ]);
+
+    const rows = deriveMessagesTimelineRows({ ...input, transcriptDetail: "full" });
 
     const visibleMessageIds = rows
       .filter((row): row is MessageTimelineRow => row.kind === "message")
@@ -2628,9 +2634,9 @@ describe("deriveMessagesTimelineRows", () => {
     expect(collapsedSignature(messageRow(rows, "a2")!)).toEqual(["narration:a1", "work:w1"]);
   });
 
-  it.each([true, false])(
-    "puts MCP proposals in the answer recap with collapseFinishedTurns=%s",
-    (collapseFinishedTurns) => {
+  it.each(["messages", "standard", "full"] as const)(
+    "puts MCP proposals in the answer recap at detail level %s",
+    (transcriptDetail) => {
       const createdAt = "2026-01-01T00:00:02Z";
       const proposal: TimelineEntry = {
         id: "entry-mcp",
@@ -2646,7 +2652,7 @@ describe("deriveMessagesTimelineRows", () => {
       };
       const rows = deriveMessagesTimelineRows({
         ...baseInput,
-        collapseFinishedTurns,
+        transcriptDetail,
         timelineEntries: [
           userEntry("u1", "2026-01-01T00:00:00Z"),
           workEntry("w1", "2026-01-01T00:00:01Z", "List connectors"),
@@ -2664,7 +2670,7 @@ describe("deriveMessagesTimelineRows", () => {
       expect(answer.connectorProposalIds).toEqual(["paper"]);
       expect(rows.some((row) => row.id === proposal.id)).toBe(false);
       expect(collapsedSignature(answer)).toEqual(
-        collapseFinishedTurns ? ["work:w1", "work:w2"] : [],
+        transcriptDetail === "standard" ? ["work:w1", "work:w2"] : [],
       );
     },
   );
@@ -2963,7 +2969,7 @@ describe("deriveMessagesTimelineRows", () => {
       const rows = deriveMessagesTimelineRows({
         ...baseInput,
         conversationOnly: true,
-        collapseFinishedTurns: true,
+        transcriptDetail: "standard",
         timelineEntries: [
           userEntry("u1", "2026-01-01T00:00:00Z"),
           ...(position === "before" ? [warning, assistant] : [assistant, warning]),
@@ -3612,7 +3618,7 @@ describe("live tail claim", () => {
     ];
     const workA = makeWork("file-a");
     const prepare = (entries: WorkLogEntry[]) =>
-      deriveAgentActivityTimelineState(entries, "codex").timelineWorkEntries;
+      deriveAgentActivityTimelineState(entries).timelineWorkEntries;
     const timelineA = deriveTimelineEntries(messages, proposedPlans, prepare(workA));
     const timelineB = deriveTimelineEntries(
       [makeTestMessage("u2", "user", "2026-01-01T00:01:00.000Z", "Other")],
