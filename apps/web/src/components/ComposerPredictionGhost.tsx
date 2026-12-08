@@ -32,12 +32,9 @@ function predictionTailStart(suggestion: string): number {
   const glyphs = [...graphemeSegmenter.segment(word)];
   const last = glyphs[glyphs.length - 1];
   if (!last) return wordStart;
-  const unspaced = UNSPACED_SCRIPT.test(last.segment);
+  if (UNSPACED_SCRIPT.test(last.segment)) return wordStart + last.index;
   let runStart = glyphs.length - 1;
-  while (runStart > 0 && UNSPACED_SCRIPT.test(glyphs[runStart - 1]!.segment) === unspaced) {
-    runStart -= 1;
-  }
-  if (unspaced) return end - last.segment.length;
+  while (runStart > 0 && !UNSPACED_SCRIPT.test(glyphs[runStart - 1]!.segment)) runStart -= 1;
   // A bare filename keeps its stem too: an extension-only run would leave it behind.
   // Trailing sentence punctuation is ignored for the check but stays in the text.
   const run = word.slice(glyphs[runStart]!.index);

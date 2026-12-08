@@ -9,6 +9,10 @@ import { ComposerPromptEditor, type ComposerPromptEditorHandle } from "./Compose
 
 type EditorProps = ComponentProps<typeof ComposerPromptEditor>;
 
+afterEach(() => {
+  document.body.innerHTML = "";
+});
+
 async function mountEditor(initial: Partial<EditorProps> = {}) {
   const ref = createRef<ComposerPromptEditorHandle>();
   let props: EditorProps = {
@@ -75,10 +79,6 @@ function focusParentFrame() {
 }
 
 describe("ComposerPromptEditor focus ownership", () => {
-  afterEach(() => {
-    document.body.innerHTML = "";
-  });
-
   it("updates a controlled draft without taking focus from another control", async () => {
     const mounted = await mountEditor();
     mounted.otherControl.focus();
@@ -318,11 +318,12 @@ function textRect(element: HTMLElement, needle: string): DOMRect {
   return range.getBoundingClientRect();
 }
 
-describe("ComposerPromptEditor prediction overlay", () => {
-  afterEach(() => {
-    document.body.innerHTML = "";
-  });
+const LONG_PREDICTION =
+  "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please";
+/** Wraps past the editor's height cap at a narrow width, so the preview scrolls. */
+const SCROLLING_PREDICTION = `${LONG_PREDICTION}, then send me a short summary of what changed and what still needs a look`;
 
+describe("ComposerPromptEditor prediction overlay", () => {
   const prediction = "Fix the fixture and rerun that test.";
 
   it("shows the ghost text and a Tab chip instead of the placeholder", async () => {
@@ -373,6 +374,19 @@ describe("ComposerPromptEditor prediction overlay", () => {
     ["block composer", false],
     ["single-row composer", true],
   ])("in the %s", (_layout, singleLine) => {
+    /** Mounts the scrolling prediction at `width`, opened at its end. */
+    async function mountScrollingPrediction(width = 140) {
+      const mounted = await mountPredictionEditor(
+        { singleLine, prediction: SCROLLING_PREDICTION },
+        { width },
+      );
+      const box = field();
+      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
+      await expect.poll(() => box.scrollHeight - box.clientHeight).toBeGreaterThan(0);
+      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+      return { ...mounted, box, distanceFromEnd };
+    }
+
     it("draws a one-row suggestion without changing the field's height", async () => {
       const mounted = await mountPredictionEditor({ singleLine });
       const emptyHeight = field().getBoundingClientRect().height;
@@ -540,47 +554,29 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expect(chipRect.left - lastTextRow.right).toBeLessThanOrEqual(16);
     });
 
-    it("keeps a mixed-script final filename with the chip", async () => {
-      const mixed = "请先检查这些更改然后更新end-to-end.md";
-      await mountPredictionEditor({ singleLine, prediction: mixed }, { width: 245 });
-
-      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
-      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
-      // The Latin ending run stays whole with the chip instead of wrapping mid-filename.
-      expect(textRect(line, "end-to-end.md").height).toBeLessThan(lineHeightOf(overlay()!) * 1.5);
-      expectChipAttachedToText("ltr");
-    });
-
-    it("keeps a mixed-script path with the chip on a fresh row", async () => {
-      const mixed = "Please update the file src/変更.ts";
-      await mountPredictionEditor({ singleLine, prediction: mixed }, { width: 220 });
-
-      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
-      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
-      // The path stays one group instead of splitting before .ts.
-      expect(textRect(line, "src/変更.ts").height).toBeLessThan(lineHeightOf(overlay()!) * 1.5);
-      expectChipAttachedToText("ltr");
-    });
-
-    it("keeps a mixed-script bare filename with the chip", async () => {
-      const mixed = "Open the file 更新履歴.ts";
-      await mountPredictionEditor({ singleLine, prediction: mixed }, { width: 200 });
-
-      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
-      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
-      // The whole filename stays one group instead of leaving 更新履 behind.
-      expect(textRect(line, "更新履歴.ts").height).toBeLessThan(lineHeightOf(overlay()!) * 1.5);
-      expectChipAttachedToText("ltr");
-    });
-
-    it("keeps a punctuated mixed-script filename with the chip", async () => {
-      const mixed = "Open the file 更新履歴.ts.";
-      await mountPredictionEditor({ singleLine, prediction: mixed }, { width: 200 });
-
-      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
-      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
+    // The ending group stays whole with the chip instead of wrapping mid-filename.
+    it.each([
+      [
+        "a mixed-script final filename",
+        "请先检查这些更改然后更新end-to-end.md",
+        245,
+        "end-to-end.md",
+      ],
+      [
+        "a mixed-script path on a fresh row",
+        "Please update the file src/変更.ts",
+        220,
+        "src/変更.ts",
+      ],
+      ["a mixed-script bare filename", "Open the file 更新履歴.ts", 200, "更新履歴.ts"],
       // The sentence period does not hide the extension from the filename check.
-      expect(textRect(line, "更新履歴.ts").height).toBeLessThan(lineHeightOf(overlay()!) * 1.5);
+      ["a punctuated mixed-script filename", "Open the file 更新履歴.ts.", 200, "更新履歴.ts"],
+    ])("keeps %s with the chip", async (_label, mixed, width, group) => {
+      await mountPredictionEditor({ singleLine, prediction: mixed }, { width });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
+      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
+      expect(textRect(line, group).height).toBeLessThan(lineHeightOf(overlay()!) * 1.5);
       expectChipAttachedToText("ltr");
     });
 
@@ -599,35 +595,26 @@ describe("ComposerPromptEditor prediction overlay", () => {
     });
 
     it("shows more than three rows without shortening the suggestion", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please";
       const mounted = await mountPredictionEditor(
-        { singleLine, prediction: longSuggestion },
+        { singleLine, prediction: LONG_PREDICTION },
         { width: 480 },
       );
 
       await expect.poll(() => ghostRows()).toBeGreaterThan(3);
-      expect(overlay()?.textContent).toBe(`${longSuggestion}Tab`);
+      expect(overlay()?.textContent).toBe(`${LONG_PREDICTION}Tab`);
       expectChipAttachedToText();
       expect(footer().getBoundingClientRect().top).toBeGreaterThanOrEqual(
         overlay()!.getBoundingClientRect().bottom - 0.5,
       );
-      expect(mounted.editor.getAttribute("aria-placeholder")).toBe(longSuggestion);
+      expect(mounted.editor.getAttribute("aria-placeholder")).toBe(LONG_PREDICTION);
     });
 
     it("bounds a long prediction to the editor's height and keeps its end reachable", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      const mounted = await mountPredictionEditor(
-        { singleLine, prediction: longSuggestion },
-        { width: 140 },
-      );
+      const { editor, box } = await mountScrollingPrediction();
 
-      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
-      const box = field();
       // The field scrolls at the editor's own max height instead of growing past it.
       expect(box.getBoundingClientRect().height).toBeLessThanOrEqual(200.5);
-      expect(overlay()?.textContent).toBe(`${longSuggestion}Tab`);
+      expect(overlay()?.textContent).toBe(`${SCROLLING_PREDICTION}Tab`);
 
       // The preview opens at its end, so the Tab hint is visible without scrolling.
       const chipRect = overlay()!.querySelector("kbd")!.getBoundingClientRect();
@@ -639,7 +626,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
         chipRect.left + chipRect.width / 2,
         chipRect.top + chipRect.height / 2,
       );
-      expect(hit === mounted.editor || mounted.editor.contains(hit)).toBe(true);
+      expect(hit === editor || editor.contains(hit)).toBe(true);
       // The full suggestion stays reachable: the preview still scrolls back to its start.
       expect(box.scrollHeight).toBeGreaterThan(box.clientHeight);
       box.scrollTop = 0;
@@ -702,18 +689,12 @@ describe("ComposerPromptEditor prediction overlay", () => {
     });
 
     it("keeps the editable line in view while the preview scrolls", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      const mounted = await mountPredictionEditor(
-        { singleLine, prediction: longSuggestion },
-        { width: 140 },
-      );
-      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
-      mounted.editor.focus();
+      const { editor } = await mountScrollingPrediction();
+      editor.focus();
       await settleSelection();
 
       const boxRect = field().getBoundingClientRect();
-      const editorRect = mounted.editor.getBoundingClientRect();
+      const editorRect = editor.getBoundingClientRect();
       // The editable line stays pinned at the top instead of scrolling out of the field.
       expect(editorRect.top).toBeGreaterThanOrEqual(boxRect.top - 0.5);
       expect(editorRect.top).toBeLessThanOrEqual(boxRect.bottom);
@@ -724,9 +705,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
     });
 
     it("keeps the preview at its end after a reflow only while it was there", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      await mountPredictionEditor({ singleLine, prediction: longSuggestion }, { width: 480 });
+      await mountPredictionEditor({ singleLine, prediction: LONG_PREDICTION }, { width: 480 });
       const box = field();
       const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
       await expect.poll(() => ghostRows()).toBeGreaterThan(3);
@@ -745,39 +724,24 @@ describe("ComposerPromptEditor prediction overlay", () => {
     });
 
     it("scrolls a long prediction with PageUp without replacing the draft", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      const mounted = await mountPredictionEditor(
-        { singleLine, prediction: longSuggestion },
-        { width: 140 },
-      );
-      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
-      const box = field();
-      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
-      expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+      const { ref, editor, box, distanceFromEnd } = await mountScrollingPrediction();
 
-      mounted.editor.focus();
+      editor.focus();
       await settleSelection();
       await userEvent.keyboard("{PageUp}");
 
       // The hidden opening lines are reachable, and the draft is still empty.
       expect(distanceFromEnd()).toBeGreaterThan(box.clientHeight * 0.5);
-      expect(mounted.ref.current?.readSnapshot().value).toBe("");
-      expect(overlay()?.textContent).toBe(`${longSuggestion}Tab`);
+      expect(ref.current?.readSnapshot().value).toBe("");
+      expect(overlay()?.textContent).toBe(`${SCROLLING_PREDICTION}Tab`);
 
       await userEvent.keyboard("{PageDown}");
       await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
     });
 
     it("leaves modified page keys for their shortcuts", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      const mounted = await mountPredictionEditor(
-        { singleLine, prediction: longSuggestion },
-        { width: 140 },
-      );
-      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
-      mounted.editor.focus();
+      const { editor } = await mountScrollingPrediction();
+      editor.focus();
       await settleSelection();
 
       for (const modifier of [{ ctrlKey: true }, { altKey: true }]) {
@@ -788,15 +752,13 @@ describe("ComposerPromptEditor prediction overlay", () => {
             bubbles: true,
             cancelable: true,
           });
-          mounted.editor.dispatchEvent(event);
+          editor.dispatchEvent(event);
           expect(event.defaultPrevented).toBe(false);
         }
       }
     });
 
     it("keeps the Tab hint in view when the ghost mounts after the prediction", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
       const mounted = await mountPredictionEditor(
         { singleLine, value: "Recalled draft", cursor: 14 },
         { width: 140 },
@@ -809,7 +771,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
 
       // The prediction returns while the recalled draft is still there; its effect
       // runs with no ghost to observe. The draft clears afterwards.
-      await mounted.update({ prediction: longSuggestion });
+      await mounted.update({ prediction: SCROLLING_PREDICTION });
       expect(overlay()).toBeNull();
       await mounted.update({ value: "", cursor: 0 });
       await expect.poll(() => overlay()).not.toBeNull();
@@ -832,13 +794,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
     });
 
     it("keeps following the end when a scroll event trails an automatic scroll", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      await mountPredictionEditor({ singleLine, prediction: longSuggestion }, { width: 140 });
-      const box = field();
-      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
-      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
-      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+      const { box, distanceFromEnd } = await mountScrollingPrediction();
 
       // A reflow adds rows while the scroll event queued by the last automatic write is
       // still pending: that stale event must not detach the reader.
@@ -850,13 +806,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
     });
 
     it("resumes following the end when the reader returns to the bottom", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      await mountPredictionEditor({ singleLine, prediction: longSuggestion }, { width: 140 });
-      const box = field();
-      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
-      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
-      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+      const { box, distanceFromEnd } = await mountScrollingPrediction();
 
       box.scrollTop = 0;
       box.dispatchEvent(new Event("scroll", { bubbles: true }));
@@ -872,14 +822,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
     });
 
     it("leaves a page key to a shortcut handler that consumes it", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      const mounted = await mountPredictionEditor(
-        { singleLine, prediction: longSuggestion },
-        { width: 140 },
-      );
-      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
-      const box = field();
+      const { editor, box } = await mountScrollingPrediction();
       const before = box.scrollTop;
       window.addEventListener("keydown", consumePageUp);
       try {
@@ -888,7 +831,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
           bubbles: true,
           cancelable: true,
         });
-        mounted.editor.dispatchEvent(event);
+        editor.dispatchEvent(event);
         expect(event.defaultPrevented).toBe(true);
         expect(box.scrollTop).toBe(before);
       } finally {
@@ -897,13 +840,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
     });
 
     it("stays detached when a resize clamps the scroll position", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      await mountPredictionEditor({ singleLine, prediction: longSuggestion }, { width: 140 });
-      const box = field();
-      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
-      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
-      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+      const { box, distanceFromEnd } = await mountScrollingPrediction();
 
       box.scrollTop = 200;
       box.dispatchEvent(new Event("scroll", { bubbles: true }));
@@ -921,13 +858,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
     });
 
     it("resumes following when the reader reaches the bottom after a clamp", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      await mountPredictionEditor({ singleLine, prediction: longSuggestion }, { width: 140 });
-      const box = field();
-      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
-      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
-      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+      const { box, distanceFromEnd } = await mountScrollingPrediction();
 
       box.scrollTop = 200;
       box.dispatchEvent(new Event("scroll", { bubbles: true }));
@@ -957,16 +888,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
     });
 
     it("resumes following when PageDown reaches a clamped end", async () => {
-      const longSuggestion =
-        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
-      const mounted = await mountPredictionEditor(
-        { singleLine, prediction: longSuggestion },
-        { width: 140 },
-      );
-      const box = field();
-      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
-      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
-      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+      const { editor, box, distanceFromEnd } = await mountScrollingPrediction();
 
       box.scrollTop = 200;
       box.dispatchEvent(new Event("scroll", { bubbles: true }));
@@ -977,7 +899,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
       // Freeze scroll events, so only the key handler can restore follow.
       window.addEventListener("scroll", stopScrollPropagation, true);
       try {
-        mounted.editor.focus();
+        editor.focus();
         await userEvent.keyboard("{PageDown}");
         box.style.width = "200px";
         await settleSelection();
@@ -1004,10 +926,6 @@ describe("ComposerPromptEditor prediction overlay", () => {
 });
 
 describe("ComposerPromptEditor text direction", () => {
-  afterEach(() => {
-    document.body.innerHTML = "";
-  });
-
   it("anchors a right-to-left draft to the right edge", async () => {
     const mounted = await mountEditor();
     const draft = "مرحبا بالعالم";
