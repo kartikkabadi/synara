@@ -39,8 +39,9 @@ function predictionTailStart(suggestion: string): number {
   }
   if (unspaced) return end - last.segment.length;
   // A bare filename keeps its stem too: an extension-only run would leave it behind.
+  // Trailing sentence punctuation is ignored for the check but stays in the text.
   const run = word.slice(glyphs[runStart]!.index);
-  if (/^(\.[\p{L}\d]+)+$/u.test(run)) {
+  if (/^(\.[\p{L}\d]+)+$/u.test(run.replace(/[.,;:!?]+$/u, ""))) {
     while (runStart > 0 && UNSPACED_SCRIPT.test(glyphs[runStart - 1]!.segment)) runStart -= 1;
   }
   return wordStart + glyphs[runStart]!.index;

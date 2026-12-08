@@ -1293,9 +1293,13 @@ function ComposerPromptEditorInner({
           // The scroll event queued by our own scrollTop write reports an older height,
           // so it cannot detach a reader who is still at the bottom.
           if (!atEnd && Math.abs(box.scrollTop - lastAutoScrollTopRef.current) < 1) return;
-          // A resize that clamps the position down to the new bottom is not the reader
-          // returning; a real return moves down. Keep the previous position on ignore.
-          if (atEnd && box.scrollTop < lastScrollTopRef.current) return;
+          // A resize that clamps the position down to the new bottom is not a reader
+          // move: record it, but keep the current follow state (a reader at the bottom
+          // keeps following; a detached one stays detached).
+          if (atEnd && box.scrollTop < lastScrollTopRef.current) {
+            lastScrollTopRef.current = box.scrollTop;
+            return;
+          }
           lastScrollTopRef.current = box.scrollTop;
           predictionAtEndRef.current = atEnd;
         }}

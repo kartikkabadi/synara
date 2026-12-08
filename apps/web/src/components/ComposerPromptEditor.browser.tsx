@@ -571,6 +571,17 @@ describe("ComposerPromptEditor prediction overlay", () => {
       expectChipAttachedToText("ltr");
     });
 
+    it("keeps a punctuated mixed-script filename with the chip", async () => {
+      const mixed = "Open the file 更新履歴.ts.";
+      await mountPredictionEditor({ singleLine, prediction: mixed }, { width: 200 });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
+      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
+      // The sentence period does not hide the extension from the filename check.
+      expect(textRect(line, "更新履歴.ts").height).toBeLessThan(lineHeightOf(overlay()!) * 1.5);
+      expectChipAttachedToText("ltr");
+    });
+
     it("shows more than three rows without shortening the suggestion", async () => {
       const longSuggestion =
         "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please";
@@ -891,6 +902,42 @@ describe("ComposerPromptEditor prediction overlay", () => {
       await settleSelection();
       await settleSelection();
       expect(distanceFromEnd()).toBeGreaterThan(1);
+    });
+
+    it("resumes following when the reader reaches the bottom after a clamp", async () => {
+      const longSuggestion =
+        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
+      await mountPredictionEditor({ singleLine, prediction: longSuggestion }, { width: 140 });
+      const box = field();
+      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
+      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
+      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+
+      box.scrollTop = 200;
+      box.dispatchEvent(new Event("scroll", { bubbles: true }));
+      expect(distanceFromEnd()).toBeGreaterThan(1);
+
+      // Widen until the position clamps to 0, then narrow only part way: the reader
+      // scrolls down to a bottom still below the old 200.
+      box.style.width = "900px";
+      await settleSelection();
+      box.dispatchEvent(new Event("scroll", { bubbles: true }));
+      let bottom = 0;
+      for (const width of [320, 300, 280, 260, 240, 220, 200]) {
+        box.style.width = `${width}px`;
+        await settleSelection();
+        bottom = box.scrollHeight - box.clientHeight;
+        if (bottom > 0 && bottom < 200) break;
+      }
+      expect(bottom).toBeGreaterThan(0);
+      expect(bottom).toBeLessThan(200);
+      box.scrollTop = bottom;
+      box.dispatchEvent(new Event("scroll", { bubbles: true }));
+
+      box.style.width = "140px";
+      await settleSelection();
+      await settleSelection();
+      expect(distanceFromEnd()).toBeLessThanOrEqual(1);
     });
 
     it("moves a hyphenated final word with the chip instead of leaving a prefix", async () => {
