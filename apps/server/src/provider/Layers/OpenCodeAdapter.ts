@@ -285,6 +285,8 @@ interface OpenCodeSessionContext extends OpenCodeMessageState<Part> {
   retirementFailure?: Cause.Cause<never> | undefined;
   /** Completed once the exit watcher's in-flight cleanup settles. */
   retirementSettled?: Deferred.Deferred<void> | undefined;
+  /** Set when a crash left tool work unresolved; cleared only by a confirmed abort. */
+  toolExitUnconfirmed?: boolean | undefined;
   /** Connect input, retained so a failed server teardown can be retried on Stop. */
   readonly serverInput?: OpenCodeServerConnectInput | undefined;
   readonly eventsAbortController: AbortController;
@@ -1574,7 +1576,12 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       // still needs a thread-level record so Stop can retry it.
       const retainedStartCleanups = new Map<
         ThreadId,
-        { readonly serverInput: OpenCodeServerConnectInput | undefined; readonly failure: unknown }
+        {
+          readonly serverInput: OpenCodeServerConnectInput | undefined;
+          readonly failure: unknown;
+          readonly runtimeMode: RuntimeMode;
+          readonly createdAt: string;
+        }
       >();
 
       yield* Effect.addFinalizer(() =>
@@ -1623,6 +1630,9 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       // server stop is accepted as proven.
       const isOpenCodeContextSettled = (context: OpenCodeSessionContext): boolean => {
         if (!Ref.getUnsafe(context.stopped)) return false;
+        // Empty maps after release are not evidence when a crash could not
+        // confirm the tool abort: keep that evidence until an abort succeeds.
+        if (context.toolExitUnconfirmed === true) return false;
         if (context.activeTurnId !== undefined) return false;
         if (context.pendingPermissions.size > 0 || context.pendingQuestions.size > 0) return false;
         for (const task of context.backgroundTasks.values()) if (!task.settled) return false;
@@ -1926,11 +1936,33 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               exitKind: "error",
             },
           }).pipe(Effect.ignore);
-          yield* runOpenCodeSdk("session.abort", () =>
-            context.client.session.abort({
-              sessionID: context.openCodeSessionId,
-            }),
-          ).pipe(Effect.ignore({ log: true }));
+          // The transport is gone: local interactions cannot be answered any
+          // more. This is settlement bookkeeping, never proof that tool
+          // processes stopped.
+          yield* Effect.sync(() => {
+            for (const owned of [context, ...context.subagentSessions.values()]) {
+              owned.pendingPermissions.clear();
+              owned.pendingQuestions.clear();
+              owned.pendingPermissionOwners.clear();
+              owned.pendingQuestionOwners.clear();
+            }
+          });
+          const hadOpenToolWork =
+            turnId !== undefined ||
+            context.backgroundTasks.size > 0 ||
+            context.subagentSessions.size > 0;
+          const abortExit = yield* Effect.exit(
+            runOpenCodeSdk("session.abort", () =>
+              context.client.session.abort({
+                sessionID: context.openCodeSessionId,
+              }),
+            ),
+          );
+          if (Exit.isFailure(abortExit) && hadOpenToolWork) {
+            // A worker outside the server group can outlive the context; the
+            // emptied maps after release must not be read as settlement.
+            context.toolExitUnconfirmed = true;
+          }
           const releaseExit = yield* Effect.exit(
             releaseOpenCodeSessionResources(
               context,
@@ -4666,6 +4698,8 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
                         retainedStartCleanups.set(input.threadId, {
                           serverInput: serverConnectInput,
                           failure: startError,
+                          runtimeMode: input.runtimeMode,
+                          createdAt: new Date().toISOString(),
                         });
                         yield* Effect.logError(
                           `${adapterConfig.displayName} could not prove the failed start's server tree stopped`,
@@ -5304,10 +5338,11 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       const stopSession: OpenCodeAdapterShape["stopSession"] = Effect.fn("stopSession")(
         function* (threadId) {
           const context = sessions.get(threadId);
-          if (!context) {
-            const retained = retainedStartCleanups.get(threadId);
-            if (retained === undefined) return;
-            // A failed first start left no context: retry its server teardown.
+          const retained = retainedStartCleanups.get(threadId);
+          if (!context && retained === undefined) return;
+          // The record is independent of the context: a restart can retire the
+          // old session and still leave its replacement's cleanup pending.
+          if (retained !== undefined) {
             const retried =
               retained.serverInput !== undefined &&
               openCodeRuntime.retryServerTeardown !== undefined
@@ -5317,12 +5352,22 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               return yield* toAdapterProcessError(threadId, retained.failure);
             }
             retainedStartCleanups.delete(threadId);
-            return;
           }
+          if (!context) return;
           // The exit watcher may still be releasing this context: never accept
           // its stopped flag as cleanup proof before that settles.
           if (context.retirementSettled !== undefined) {
             yield* Deferred.await(context.retirementSettled);
+          }
+          if (context.toolExitUnconfirmed === true) {
+            // A crash left tool work unconfirmed. Retry the abort; only a
+            // confirmed abort clears the evidence.
+            const abortExit = yield* Effect.exit(
+              runOpenCodeSdk("session.abort", (signal) =>
+                context.client.session.abort({ sessionID: context.openCodeSessionId }, { signal }),
+              ),
+            );
+            if (Exit.isSuccess(abortExit)) context.toolExitUnconfirmed = false;
           }
           if (context.retirementFailure !== undefined) {
             // Retry the retained server teardown before giving up: the worker
@@ -5369,7 +5414,22 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       );
 
       const listSessions: OpenCodeAdapterShape["listSessions"] = () =>
-        Effect.sync(() => [...sessions.values()].map((context) => context.session));
+        Effect.sync(() => [
+          ...[...sessions.values()].map((context) => context.session),
+          // Retained cleanup is listed so retained-session consumers see it,
+          // but hasSession stays false: it is never routable.
+          ...[...retainedStartCleanups.entries()]
+            .filter(([threadId]) => !sessions.has(threadId))
+            .map(([threadId, cleanup]) => ({
+              provider: adapterConfig.provider,
+              status: "error" as const,
+              runtimeMode: cleanup.runtimeMode,
+              threadId,
+              createdAt: cleanup.createdAt,
+              updatedAt: cleanup.createdAt,
+              lastError: "Provider server cleanup could not be proven.",
+            })),
+        ]);
 
       const hasSession: OpenCodeAdapterShape["hasSession"] = (threadId) =>
         Effect.sync(() => {

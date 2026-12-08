@@ -201,7 +201,7 @@ function createMockOpenCodeRuntime(options?: {
   readonly retryTeardownError?: () => OpenCodeRuntimeError | undefined;
   /** A finalizer on the caller's scope that can suspend cleanup. */
   readonly scopeCloseBarrier?: Effect.Effect<void>;
-  readonly connectUnprovenTeardown?: boolean;
+  readonly connectUnprovenTeardown?: boolean | (() => boolean);
   readonly connectBarrier?: Effect.Effect<void>;
   readonly abortBarrier?: () => Promise<void>;
   readonly onScopeClose?: () => void;
@@ -357,7 +357,11 @@ function createMockOpenCodeRuntime(options?: {
         if (connectError) {
           return yield* connectError;
         }
-        if (options?.connectUnprovenTeardown) {
+        const unprovenTeardown =
+          typeof options?.connectUnprovenTeardown === "function"
+            ? options.connectUnprovenTeardown()
+            : options?.connectUnprovenTeardown;
+        if (unprovenTeardown) {
           // Production carries the failed acquire's unproven teardown into the
           // start cause: a typed start failure plus the teardown defect.
           return yield* Effect.failCause(
@@ -2868,8 +2872,12 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
         expect(Exit.isFailure(startExit)).toBe(true);
         // There is no session context, but the unproven cleanup is still owned.
         expect(yield* adapter.hasRetainedSession!(threadId)).toBe(true);
+        // It is visible to retained-session consumers, never as a live session.
+        expect((yield* adapter.listSessions()).some((s) => s.threadId === threadId)).toBe(true);
+        expect(yield* adapter.hasSession(threadId)).toBe(false);
         yield* adapter.stopSession(threadId);
         expect(yield* adapter.hasRetainedSession!(threadId)).toBe(false);
+        expect((yield* adapter.listSessions()).some((s) => s.threadId === threadId)).toBe(false);
       }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
     );
   });
@@ -2913,6 +2921,36 @@ describe("OpenCodeAdapter runtime lifecycle", () => {
         abortGateResolve();
         const stopExit = yield* Effect.exit(Fiber.join(stopFiber));
         expect(Exit.isSuccess(stopExit)).toBe(true);
+      }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
+    );
+  });
+
+  it("retries a failed replacement's cleanup before accepting stop", async () => {
+    let connects = 0;
+    const runtime = createMockOpenCodeRuntime({
+      // The first start works; the replacement's teardown cannot be proven.
+      connectUnprovenTeardown: () => ++connects > 1,
+      retryTeardownError: () =>
+        new OpenCodeRuntimeError({
+          operation: "stopOpenCodeServerProcess",
+          detail: "the replacement tree is still unproven",
+        }),
+    });
+    const threadId = asThreadId("thread-replacement-retained");
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        yield* startFullAccess(adapter, threadId);
+        const restartExit = yield* Effect.exit(startFullAccess(adapter, threadId));
+        expect(Exit.isFailure(restartExit)).toBe(true);
+
+        // The old context is stopped, but the replacement cleanup is pending.
+        // Stop must retry that record instead of deleting the context and
+        // reporting success.
+        const stopExit = yield* Effect.exit(adapter.stopSession(threadId));
+        expect(Exit.isFailure(stopExit)).toBe(true);
+        expect((yield* adapter.listSessions()).some((s) => s.threadId === threadId)).toBe(true);
       }).pipe(Effect.provide(makeOpenCodeAdapterTestLayer(runtime.runtime))),
     );
   });
