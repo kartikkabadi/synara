@@ -206,6 +206,11 @@ function consumePageUp(event: KeyboardEvent) {
   if (event.key === "PageUp") event.preventDefault();
 }
 
+/** Keeps scroll events from reaching React while a test isolates the key handler. */
+function stopScrollPropagation(event: Event) {
+  event.stopPropagation();
+}
+
 const overlay = () => document.querySelector<HTMLElement>('[data-testid="composer-prediction"]');
 const field = () =>
   document.querySelector<HTMLElement>('[data-testid="composer-editor"]')!.parentElement!;
@@ -472,10 +477,7 @@ describe("ComposerPromptEditor prediction overlay", () => {
       await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
       // Adlam is right-to-left: the chip follows the word on its left.
       await expect
-        .poll(
-          () =>
-            getComputedStyle(overlay()!.querySelector("[data-prediction-tail] > span")!).direction,
-        )
+        .poll(() => getComputedStyle(ghostParts().chip.parentElement!).direction)
         .toBe("rtl");
       expectChipAttachedToText("rtl");
     });
@@ -580,6 +582,20 @@ describe("ComposerPromptEditor prediction overlay", () => {
       // The sentence period does not hide the extension from the filename check.
       expect(textRect(line, "更新履歴.ts").height).toBeLessThan(lineHeightOf(overlay()!) * 1.5);
       expectChipAttachedToText("ltr");
+    });
+
+    it("keeps a mixed-direction filename in reading order", async () => {
+      const mixed = "Open file שלום.txt";
+      await mountPredictionEditor({ singleLine, prediction: mixed });
+
+      await expect.poll(() => overlay()?.textContent).toBe(`${mixed}Tab`);
+      const line = overlay()!.querySelector<HTMLElement>("[data-prediction-line]")!;
+      const stem = textRect(line, "שלום");
+      const extension = textRect(line, ".txt");
+      const chip = overlay()!.querySelector("kbd")!.getBoundingClientRect();
+      // The Hebrew stem stays before the extension, and the chip follows both.
+      expect(stem.right).toBeLessThanOrEqual(extension.left + 0.5);
+      expect(extension.right).toBeLessThanOrEqual(chip.left + 0.5);
     });
 
     it("shows more than three rows without shortening the suggestion", async () => {
@@ -937,6 +953,38 @@ describe("ComposerPromptEditor prediction overlay", () => {
       box.style.width = "140px";
       await settleSelection();
       await settleSelection();
+      expect(distanceFromEnd()).toBeLessThanOrEqual(1);
+    });
+
+    it("resumes following when PageDown reaches a clamped end", async () => {
+      const longSuggestion =
+        "ok go ahead with the first two steps, but leave the third out for now, I do not want to touch the production table until we have a backup. tell me when both are done so I can check, and also rerun the migration dry run against staging before you open the pull request for review please, then send me a short summary of what changed and what still needs a look";
+      const mounted = await mountPredictionEditor(
+        { singleLine, prediction: longSuggestion },
+        { width: 140 },
+      );
+      const box = field();
+      const distanceFromEnd = () => box.scrollHeight - box.clientHeight - box.scrollTop;
+      await expect.poll(() => ghostRows()).toBeGreaterThan(10);
+      await expect.poll(distanceFromEnd).toBeLessThanOrEqual(1);
+
+      box.scrollTop = 200;
+      box.dispatchEvent(new Event("scroll", { bubbles: true }));
+      box.style.width = "900px";
+      expect(box.scrollHeight - box.clientHeight).toBe(0);
+      box.dispatchEvent(new Event("scroll", { bubbles: true }));
+
+      // Freeze scroll events, so only the key handler can restore follow.
+      window.addEventListener("scroll", stopScrollPropagation, true);
+      try {
+        mounted.editor.focus();
+        await userEvent.keyboard("{PageDown}");
+        box.style.width = "200px";
+        await settleSelection();
+        await settleSelection();
+      } finally {
+        window.removeEventListener("scroll", stopScrollPropagation, true);
+      }
       expect(distanceFromEnd()).toBeLessThanOrEqual(1);
     });
 

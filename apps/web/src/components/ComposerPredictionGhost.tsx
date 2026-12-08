@@ -92,14 +92,14 @@ export function ComposerPredictionGhost({
     probe.style.cssText = "position: absolute; visibility: hidden; white-space: pre;";
     tail.append(probe);
     const resolve = (mark: string) => {
-      probe.textContent = `${suggestion.slice(tailStart, tailEnd)}${mark}`;
+      probe.textContent = `${suggestion.slice(glyphStart, tailEnd)}${mark}`;
       return getComputedStyle(probe).direction;
     };
     const withRtl = resolve("\u200F");
     const next = withRtl === resolve("\u200E") ? (withRtl === "rtl" ? "rtl" : "ltr") : null;
     probe.remove();
     setTailDirection((current) => (current === next ? current : next));
-  }, [suggestion, tailEnd, tailStart]);
+  }, [glyphStart, suggestion, tailEnd]);
 
   useLayoutEffect(() => {
     const box = boxRef.current;
@@ -150,22 +150,23 @@ export function ComposerPredictionGhost({
         {suggestion.slice(0, tailStart)}
         <span data-prediction-tail="">
           {splitTail ? suggestion.slice(tailStart, glyphStart) : null}
-          {/* Embed (not isolate) so the chip follows the final run's direction without
-              reordering a preceding Latin run in an RTL line. CSS direction keeps the
-              tail out of the bidi flow only, so the outer dir="auto" still scans it. */}
-          <span
-            ref={tailRef}
-            className="whitespace-nowrap"
-            style={tailDirection ? { direction: tailDirection, unicodeBidi: "embed" } : undefined}
-          >
-            {suggestion.slice(splitTail ? glyphStart : tailStart, tailEnd)}
-            {suggestion.slice(tailEnd)}
-            <span className="ms-1.5 inline-flex h-[1lh] items-center align-top">
-              <ShortcutKbd
-                dir="ltr"
-                shortcutLabel={COMPOSER_PREDICTION_ACCEPT_KEY_LABEL}
-                className="max-h-full"
-              />
+          <span ref={tailRef} className="whitespace-nowrap">
+            {suggestion.slice(splitTail ? glyphStart : tailStart, glyphStart)}
+            {/* Embed (not isolate) only the final run and the chip: the rest of the
+                filename keeps the paragraph's bidi flow, and the chip still follows the
+                last run's direction. */}
+            <span
+              style={tailDirection ? { direction: tailDirection, unicodeBidi: "embed" } : undefined}
+            >
+              {suggestion.slice(glyphStart, tailEnd)}
+              {suggestion.slice(tailEnd)}
+              <span className="ms-1.5 inline-flex h-[1lh] items-center align-top">
+                <ShortcutKbd
+                  dir="ltr"
+                  shortcutLabel={COMPOSER_PREDICTION_ACCEPT_KEY_LABEL}
+                  className="max-h-full"
+                />
+              </span>
             </span>
           </span>
         </span>

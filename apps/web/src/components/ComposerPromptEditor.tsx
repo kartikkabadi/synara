@@ -1310,7 +1310,6 @@ function ComposerPromptEditorInner({
           if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
           if (event.key !== "PageUp" && event.key !== "PageDown") return;
           const box = event.currentTarget;
-          if (box.scrollHeight <= box.clientHeight) return;
           const native = event.nativeEvent;
           // Let the app's shortcut handlers see the key first; page only if none consumed
           // it, so their real context decides instead of a guess made here.
@@ -1318,8 +1317,20 @@ function ComposerPromptEditorInner({
             if (later !== native) return;
             window.removeEventListener("keydown", page);
             if (later.defaultPrevented) return;
+            const scrollable = box.scrollHeight > box.clientHeight;
             const amount = box.clientHeight * 0.9;
-            box.scrollTop += later.key === "PageUp" ? -amount : amount;
+            if (later.key === "PageDown") {
+              if (scrollable) box.scrollTop += amount;
+              // Reaching the bottom rearms follow even when the position did not move.
+              if (box.scrollHeight - box.clientHeight - box.scrollTop <= 1) {
+                predictionAtEndRef.current = true;
+                lastScrollTopRef.current = box.scrollTop;
+              }
+              if (scrollable) later.preventDefault();
+              return;
+            }
+            if (!scrollable) return;
+            box.scrollTop -= amount;
             later.preventDefault();
           };
           window.addEventListener("keydown", page);
