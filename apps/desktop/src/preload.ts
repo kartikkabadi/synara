@@ -285,6 +285,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   ...(betaDiagnosticsBridge ? { betaDiagnostics: betaDiagnosticsBridge } : {}),
   memoryReclamation: memoryReclamationBridge,
   getWsUrl: getDesktopWsUrl,
+  systemVersion: process.getSystemVersion(),
   whenBackendReady: () => ipcRenderer.invoke(IPC.backendReady),
   remoteResourceUrl: (hostId, reference) =>
     ipcRenderer.sendSync(IPC.remoteResourceUrl, hostId, reference),
