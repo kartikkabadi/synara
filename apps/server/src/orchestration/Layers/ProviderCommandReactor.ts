@@ -2089,7 +2089,7 @@ const make = Effect.gen(function* () {
       providerInstanceId: resolveModelSelectionInstanceId(projectedModelSelection),
       requestedRuntimeMode:
         input.thread.session?.runtimeMode ?? input.runtimeMode ?? DEFAULT_RUNTIME_MODE,
-      requestedAt: input.createdAt,
+      observedAt: new Date().toISOString(),
       sessionProviderEstablished,
     });
     if (projectedSession !== null) {
@@ -3066,17 +3066,6 @@ const make = Effect.gen(function* () {
       // When the dispatch cache has no entry (the session was started by a turn
       // without a selection), compare against the projected thread selection the
       // session was actually spawned from so spawn-fixed changes still restart.
-      const shouldRestartForModelSelectionChange =
-        currentProvider === "claudeAgent"
-          ? claudeSelectionRequiresRestart(
-              previousModelSelection ?? thread.modelSelection,
-              desiredModelSelection,
-            )
-          : (currentProvider === "droid" ||
-              currentProvider === "grok" ||
-              currentProvider === "devin") &&
-            requestedModelSelection !== undefined &&
-            !isDeepStrictEqual(previousModelSelection, requestedModelSelection);
       const requestedComputerControl = options?.enableComputerControl;
       // A missing cache entry means the session was started by a dispatch that
       // carried no computer-control flag, which provisions the default (off), so
@@ -3099,6 +3088,33 @@ const make = Effect.gen(function* () {
         previousProviderOptions,
         requestedProviderOptions: resolvedProviderOptions,
       });
+      const nativeSelectionRequiresRestart =
+        currentProvider === "claudeAgent" &&
+        desiredModelSelection.provider === "claudeAgent" &&
+        !providerChanged &&
+        !providerInstanceChanged &&
+        !runtimeModeChanged &&
+        !workspaceChanged &&
+        !additionalDirectoriesChanged &&
+        !shouldRestartForModelChange &&
+        !computerControlChanged &&
+        !autoApproveSynaraToolsChanged &&
+        !providerOptionsChanged &&
+        providerService.requiresModelSelectionRestart
+          ? yield* providerService.requiresModelSelectionRestart(threadId, desiredModelSelection)
+          : undefined;
+      const shouldRestartForModelSelectionChange =
+        currentProvider === "claudeAgent"
+          ? (nativeSelectionRequiresRestart ??
+            claudeSelectionRequiresRestart(
+              previousModelSelection ?? thread.modelSelection,
+              desiredModelSelection,
+            ))
+          : (currentProvider === "droid" ||
+              currentProvider === "grok" ||
+              currentProvider === "devin") &&
+            requestedModelSelection !== undefined &&
+            !isDeepStrictEqual(previousModelSelection, requestedModelSelection);
 
       if (
         !runtimeModeChanged &&
@@ -5669,7 +5685,7 @@ const make = Effect.gen(function* () {
           thread.modelSelection.instanceId ??
           providerName,
         requestedRuntimeMode: event.payload.runtimeMode ?? DEFAULT_RUNTIME_MODE,
-        requestedAt: event.payload.createdAt,
+        observedAt: event.payload.observedAt ?? new Date().toISOString(),
         sessionProviderEstablished,
       });
       if (turnStartSession !== null) {
@@ -6941,7 +6957,7 @@ const make = Effect.gen(function* () {
       providerName: recovery.provider as ProviderKind,
       providerInstanceId: recovery.providerInstanceId,
       requestedRuntimeMode: thread.runtimeMode,
-      requestedAt: event.payload.createdAt,
+      observedAt: new Date().toISOString(),
     });
     const settleOwnedStarting = (status: "error" | "interrupted", detail: string | null) =>
       Effect.gen(function* () {
@@ -7201,7 +7217,7 @@ const make = Effect.gen(function* () {
       providerInstanceId:
         thread.session?.providerInstanceId ?? thread.modelSelection.instanceId ?? providerName,
       requestedRuntimeMode: thread.runtimeMode,
-      requestedAt: createdAt,
+      observedAt: new Date().toISOString(),
     });
     if (turnStartSession !== null) {
       yield* setThreadSession({
@@ -7313,7 +7329,7 @@ const make = Effect.gen(function* () {
           providerInstanceId:
             thread.session?.providerInstanceId ?? thread.modelSelection.instanceId ?? providerName,
           requestedRuntimeMode: thread.runtimeMode,
-          requestedAt: createdAt,
+          observedAt: new Date().toISOString(),
         });
         if (turnStartSession !== null) {
           yield* setThreadSession({

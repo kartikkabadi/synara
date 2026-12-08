@@ -8,6 +8,7 @@ import type { ChildProcess } from "node:child_process";
 
 import type { AntigravityModelOptions, ProviderListModelsResult } from "@synara/contracts";
 import { spawnProcess as spawnPlatformProcess } from "@synara/shared/processRuntime";
+import { nonEmptyTrimmed } from "@synara/shared/text";
 
 import { buildProviderChildEnvironment } from "../providerChildEnvironment.ts";
 import { capHistoryBytes } from "../terminal/terminalHistory.ts";
@@ -283,8 +284,12 @@ export function resolveAntigravityCliModelLabel(
   const defaultEffort =
     parsed.model.toLowerCase() === "orchestrator"
       ? undefined
-      : (discoveredDefaultEffort?.trim().toLowerCase() ?? DEFAULT_EFFORT_BY_MODEL[parsed.model]);
-  const effort = parsed.effort ?? options?.reasoningEffort?.trim().toLowerCase() ?? defaultEffort;
+      : (nonEmptyTrimmed(discoveredDefaultEffort)?.toLowerCase() ??
+        DEFAULT_EFFORT_BY_MODEL[parsed.model]);
+  const effort =
+    nonEmptyTrimmed(parsed.effort) ??
+    nonEmptyTrimmed(options?.reasoningEffort)?.toLowerCase() ??
+    defaultEffort;
   // Always rebuild the CLI display label. Returning the raw input would preserve
   // corrupted `slug\tName (Effort)` rows from older discovery parsing.
   return effort ? `${parsed.model} (${effortLabel(effort)})` : parsed.model;
