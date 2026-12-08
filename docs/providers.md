@@ -252,10 +252,10 @@ warnings; the notification's URL and branch are unverified hints and do not repl
 The Environment panel's Usage section shows enabled accounts for the active provider, with a
 separate row and detail menu for each account. Providers with multiple accounts show account names
 beside the provider label. Settings → Usage uses the same account-specific snapshots.
-In Settings → Usage → Sidebar, select up to four enabled accounts for the rail rings, including
-two accounts of the same provider (for example, personal and work Claude accounts). Each ring's
-hover card identifies the account and shows its own usage. The rings use the same account color
-dots as the model picker. Existing provider selections keep
+In Settings → Usage → Sidebar, select up to four enabled accounts for the rail quota tiles, including
+two accounts of the same provider (for example, personal and work Claude accounts). Each tile shows
+the account's lowest remaining quota. Its hover card identifies the account and shows its usage
+windows. The tiles use the same account color dots as the model picker. Existing provider selections keep
 their default accounts selected. Temporarily disabled accounts keep their saved selection;
 only the first four available selected accounts appear in the rail.
 Usage checks follow each account's configured credentials; unassigned thread telemetry and

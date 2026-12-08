@@ -16,7 +16,6 @@ vi.mock("~/appSettings", () => ({
       disabledProviders: ["codex", "claudeAgent", "cursor", "antigravity"],
       railUsageProviders: ["codex", "claudeAgent", "cursor", "antigravity"],
       railUsageInstanceIds: null,
-      railUsageWindow: "both",
     },
     updateSettings,
   }),
