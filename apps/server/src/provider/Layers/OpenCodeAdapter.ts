@@ -1587,7 +1587,9 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
           const contexts = [...sessions.values()];
-          sessions.clear();
+          // Keep the contexts registered while their server scopes close: the
+          // settlement callback reads them, and removing routing first would
+          // make an unproven teardown look settled.
           yield* Effect.forEach(
             contexts,
             (context) =>
@@ -1599,6 +1601,11 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               ),
             { concurrency: "unbounded", discard: true },
           );
+          for (const context of contexts) {
+            if (sessions.get(context.session.threadId) === context) {
+              sessions.delete(context.session.threadId);
+            }
+          }
           if (managedNativeEventLogger !== undefined) {
             yield* managedNativeEventLogger.close();
           }
@@ -1947,10 +1954,14 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               owned.pendingQuestionOwners.clear();
             }
           });
+          // Completed tasks and child turns stay in the maps until release:
+          // only genuinely unresolved work may mark the abort unconfirmed.
           const hadOpenToolWork =
             turnId !== undefined ||
-            context.backgroundTasks.size > 0 ||
-            context.subagentSessions.size > 0;
+            [...context.backgroundTasks.values()].some((task) => !task.settled) ||
+            [...context.subagentSessions.values()].some(
+              (child) => !Ref.getUnsafe(child.stopped) || child.activeTurnId !== undefined,
+            );
           const abortExit = yield* Effect.exit(
             runOpenCodeSdk("session.abort", () =>
               context.client.session.abort({
@@ -6065,7 +6076,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
       const stopAll: OpenCodeAdapterShape["stopAll"] = () =>
         Effect.gen(function* () {
           const contexts = [...sessions.values()];
-          sessions.clear();
+          // As in the finalizer: settlement evidence must outlive routing.
           yield* Effect.forEach(
             contexts,
             (context) =>
@@ -6077,6 +6088,11 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
               ),
             { concurrency: "unbounded", discard: true },
           );
+          for (const context of contexts) {
+            if (sessions.get(context.session.threadId) === context) {
+              sessions.delete(context.session.threadId);
+            }
+          }
         });
 
       const didResumeSession: NonNullable<OpenCodeAdapterShape["didResumeSession"]> = (
