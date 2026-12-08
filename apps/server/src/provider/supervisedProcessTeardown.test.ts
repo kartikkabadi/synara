@@ -704,6 +704,83 @@ describe("teardownProviderProcessTree", () => {
     expect(groupSignals).toEqual(["SIGTERM", "SIGKILL"]);
   });
 
+  it("does not signal a group whose ownership changed before SIGTERM", async () => {
+    const worker: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
+    const unrelated: CapturedProcess = { pid: 93, command: "unrelated", startedAt: "new-start" };
+    let captures = 0;
+    const groupSignals: TerminalKillSignal[] = [];
+    const failure = await teardownProviderProcessTree(
+      {
+        rootPid: 91,
+        rootExited: Promise.resolve(),
+        ownershipGroupPid: 91,
+        ownershipSnapshot: { descendants: [worker], captureComplete: true },
+        termGraceMs: 5,
+        forceExitMs: 5,
+        pollMs: 1,
+      },
+      {
+        platform: "linux",
+        processTreeKiller: {
+          capture: () => ({ descendants: [], captureComplete: true }),
+          inspect: () => ({ verified: true, survivors: [] }),
+          signal: () => undefined,
+        },
+        captureProcessGroup: async () => {
+          captures += 1;
+          return {
+            // Matches at the ownership check, replaced by the pre-TERM scan.
+            descendants: captures === 1 ? [worker] : [unrelated],
+            captureComplete: true,
+          };
+        },
+        isProcessGroupRunning: () => true,
+        signalProcessGroup: (_groupPid, signal) => {
+          groupSignals.push(signal);
+          return null;
+        },
+        ...deterministicClock(),
+      },
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
+    expect(groupSignals).toEqual([]);
+  });
+
+  it("carries verified group members into the retry error", async () => {
+    const worker: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
+    let captures = 0;
+    let rootExitedResolve!: () => void;
+    const rootExited = new Promise<void>((resolve) => {
+      rootExitedResolve = resolve;
+    });
+    const failure = await teardownProviderProcessTree(
+      { rootPid: 91, rootExited, ownershipGroupPid: 91, termGraceMs: 5, forceExitMs: 5, pollMs: 1 },
+      {
+        platform: "linux",
+        isRootRunning: async () => true,
+        processTreeKiller: {
+          capture: () => ({ descendants: [], captureComplete: true }),
+          inspect: () => ({ verified: false, survivors: [] }),
+          signal: () => undefined,
+        },
+        captureProcessGroup: async () => {
+          captures += 1;
+          return captures === 1
+            ? { descendants: [worker], captureComplete: true }
+            : { descendants: [], captureComplete: false };
+        },
+        isProcessGroupRunning: () => true,
+        signalProcessGroup: (_groupPid, signal) => {
+          if (signal === "SIGTERM") rootExitedResolve();
+          return null;
+        },
+        ...deterministicClock(),
+      },
+    ).catch((error: unknown) => error);
+    // The escalation scan failed, but the member verified before TERM is kept.
+    expect(failure).toMatchObject({ remainingDescendants: [worker] });
+  });
+
   it("treats a zombie-only process group as gone", async () => {
     const result = await teardownProviderProcessTree(
       {

@@ -705,15 +705,26 @@ export async function teardownProviderProcessTree(
       };
     };
 
-    // Record current group members while ownership is fresh: after the leader
-    // exits a reparented member may be the only survivor and the parent scan
-    // cannot see it. These identities authorize the later SIGKILL.
-    if (groupPid !== undefined && canSignalGroup) {
+    // One fresh snapshot both validates group ownership and supplies the
+    // members retained for the later SIGKILL. Never reuse an older
+    // authorization: the id can be reused while the snapshot is taken.
+    if (groupPid !== undefined) {
       const members = await captureGroup(groupPid).catch(
         (): CapturedProcessTree => ({ descendants: [], captureComplete: false }),
       );
-      if (members.captureComplete !== false) {
+      if (members.captureComplete === false) {
+        canSignalGroup = false;
+      } else if (!rootExited) {
+        canSignalGroup = true;
         retainedDescendants = mergeOwnedIdentities(retainedDescendants, members.descendants);
+      } else {
+        const matched = members.descendants.filter((member) =>
+          retainedDescendants.some((known) => sameOwnedIdentity(known, member)),
+        );
+        canSignalGroup = matched.length > 0;
+        if (canSignalGroup) {
+          retainedDescendants = mergeOwnedIdentities(retainedDescendants, members.descendants);
+        }
       }
     }
     signal("SIGTERM", !rootExited);
@@ -763,10 +774,16 @@ export async function teardownProviderProcessTree(
       return provenResult(true, forced.remainingDescendants);
     }
 
+    // The retry must check everything this attempt verified as ours, even
+    // when the final inspection could not confirm the tree's survivors.
+    const remainingForRetry =
+      forced.remainingDescendants === null && retainedDescendants.length === 0
+        ? null
+        : mergeOwnedIdentities(retainedDescendants, forced.remainingDescendants ?? []);
     throw new ProviderProcessExitUnprovenError({
       rootPid: input.rootPid,
       rootExited,
-      remainingDescendants: forced.remainingDescendants,
+      remainingDescendants: remainingForRetry,
       captureComplete: tree.captureComplete !== false,
       captureError: tree.captureError,
     });
