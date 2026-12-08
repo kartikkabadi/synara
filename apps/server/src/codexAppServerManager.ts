@@ -3369,15 +3369,18 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
   }
 
   /**
-   * Completes a recorded post-exit teardown only when the root exit is known
-   * and the recorded worker identities are verified gone. Keeps those
-   * identities on the context for the next attempt otherwise.
+   * Classifies a recorded post-exit teardown. Complete only when the root exit
+   * is known and a verified inspection of the recorded workers finds none.
+   * Blocked when there is no usable worker evidence; retry when the root exit
+   * is still unconfirmed.
    */
-  private async settleRecordedTeardown(context: CodexSessionContext): Promise<boolean> {
+  private async settleRecordedTeardown(
+    context: CodexSessionContext,
+  ): Promise<"complete" | "blocked" | "retry"> {
     const error = context.teardownError;
-    if (error === undefined) return false;
+    if (error === undefined) return "retry";
     const unproven = findTeardownUnprovenError(error);
-    if (unproven === undefined) return false;
+    if (unproven === undefined) return "retry";
     if (unproven.remainingDescendants !== undefined && unproven.remainingDescendants.length > 0) {
       context.retainedTeardownTree = mergeTeardownIdentities(
         context.retainedTeardownTree,
@@ -3385,16 +3388,17 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       );
     }
     // Without the owned root's observed exit, a later scan cannot be proof.
-    if (!unproven.rootExited) return false;
-    const survivors = unproven.remainingDescendants ?? [];
-    const inspection =
-      survivors.length > 0
-        ? await this.inspectProcessTree({
-            descendants: [...survivors],
-            captureComplete: true,
-          })
-        : { verified: true, survivors: [] };
-    return inspection.verified && inspection.survivors.length === 0;
+    if (!unproven.rootExited) return "retry";
+    const survivors = unproven.remainingDescendants;
+    if (survivors === undefined || survivors.length === 0) {
+      // A missing capture is not evidence that the workers exited.
+      return "blocked";
+    }
+    const inspection = await this.inspectProcessTree({
+      descendants: [...survivors],
+      captureComplete: true,
+    });
+    return inspection.verified && inspection.survivors.length === 0 ? "complete" : "blocked";
   }
 
   private async stopSessionContext(
@@ -3412,11 +3416,16 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       // A retry after root exit cannot rescan the vanished tree. Keep the
       // recorded identities; complete only when the root exit is known and
       // those exact workers are verified gone.
-      if (await this.settleRecordedTeardown(context)) {
+      const state = await this.settleRecordedTeardown(context);
+      if (state === "complete") {
         if (this.sessions.get(threadId) === context) {
           this.sessions.delete(threadId);
         }
         return;
+      }
+      if (state === "blocked") {
+        context.teardownFailed = true;
+        throw context.teardownError;
       }
     }
     delete context.teardownError;
@@ -4399,12 +4408,14 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     if (context.teardownError) {
       // Keep the first survivor evidence across retries: a new scan of the
       // exited root cannot prove anything about workers already listed.
-      if (await this.settleRecordedTeardown(context)) {
+      const state = await this.settleRecordedTeardown(context);
+      if (state === "complete") {
         if (this.discoverySessions.get(discoveryKey) === context) {
           this.discoverySessions.delete(discoveryKey);
         }
         return;
       }
+      if (state === "blocked") throw context.teardownError;
       delete context.teardownError;
     }
 

@@ -220,6 +220,21 @@ describe("teardownProviderProcessTree", () => {
     });
   });
 
+  it("keeps captured worker command lines out of logged error fields", () => {
+    const worker = { pid: 92, command: "worker --api-key super-secret", startedAt: "start" };
+    const error = new ProviderProcessExitUnprovenError({
+      rootPid: 91,
+      rootExited: true,
+      remainingDescendantPids: [92],
+      remainingDescendants: [worker],
+      captureComplete: true,
+    });
+    // Available for identity checks, but not enumerable for log inspection.
+    expect(error.remainingDescendants).toEqual([worker]);
+    expect(Object.keys(error)).not.toContain("remainingDescendants");
+    expect(JSON.stringify(error)).not.toContain("super-secret");
+  });
+
   it("keeps failed borrowed Windows snapshots unproven after the root exits", async () => {
     const observer: TeardownProcessChildrenSnapshotObserver = {
       capture: vi.fn(async () => null),

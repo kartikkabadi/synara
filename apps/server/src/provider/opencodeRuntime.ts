@@ -1492,11 +1492,19 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
 
       const exitWatchFiber = pooledServer.exitWatchFiber;
       pooledServer.exitWatchFiber = null;
+      const rootExitObserved = () => pooledServer.server.processTreeEvidence?.rootExited === true;
+      const stopWatcher = Effect.fnUntraced(function* (fiber: Fiber.Fiber<void, never> | null) {
+        if (fiber === null) return;
+        if (rootExitObserved()) {
+          yield* Fiber.interrupt(fiber).pipe(Effect.ignore);
+        } else {
+          // Keep the only observer that can record the root's later exit.
+          pooledServer.exitWatchFiber = fiber;
+        }
+      });
 
       if (pooledServer.cleanupFailure !== undefined) {
-        if (exitWatchFiber !== null) {
-          yield* Fiber.interrupt(exitWatchFiber).pipe(Effect.ignore);
-        }
+        yield* stopWatcher(exitWatchFiber);
         // The failed close already marked the scope closed. A second close is a
         // no-op success and cannot re-prove the tree, so keep the entry.
         return;
@@ -1507,14 +1515,13 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       // watcher, observes it. A later acquire then has root-exit evidence.
       const closeExit = yield* Effect.exit(Scope.close(pooledServer.scope, Exit.void));
       pooledServer.cleanupSettled = true;
-      if (exitWatchFiber !== null) {
-        yield* Fiber.interrupt(exitWatchFiber).pipe(Effect.ignore);
-      }
       if (Exit.isFailure(closeExit)) {
         pooledServer.cleanupFailure = closeExit;
         pooledServer.reusable = false;
+        yield* stopWatcher(exitWatchFiber);
         return yield* Effect.failCause(closeExit.cause);
       }
+      yield* stopWatcher(exitWatchFiber);
       yield* detachPooledServer(pooledServer);
     });
 

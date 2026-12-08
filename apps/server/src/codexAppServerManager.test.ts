@@ -6929,7 +6929,8 @@ describe("CodexAppServerManager process teardown", () => {
       teardownError: new Error("Failed to prove Codex app-server process-tree exit", {
         cause: new ProviderProcessExitUnprovenError({
           rootPid: 42425,
-          rootExited: true,
+          // Root exit not observed yet: teardown may still be retried.
+          rootExited: false,
           remainingDescendantPids: [42_426],
           remainingDescendants: [survivor],
           captureComplete: true,
@@ -6942,7 +6943,13 @@ describe("CodexAppServerManager process teardown", () => {
       }
     ).sessions.set(threadId, context);
 
-    // A matching identity keeps the barrier, but teardown is retried with it.
+    // An unconfirmed root exit retries teardown with the retained identities.
+    await expect(manager.stopSession(threadId)).rejects.toThrow(
+      "Failed to prove Codex app-server process-tree exit",
+    );
+    expect(teardownProcessTree).toHaveBeenCalledTimes(1);
+
+    // A matching identity keeps the barrier and no further scan is attempted.
     await expect(manager.stopSession(threadId)).rejects.toThrow(
       "Failed to prove Codex app-server process-tree exit",
     );
@@ -6953,13 +6960,13 @@ describe("CodexAppServerManager process teardown", () => {
     await expect(manager.stopSession(threadId)).rejects.toThrow(
       "Failed to prove Codex app-server process-tree exit",
     );
-    expect(teardownProcessTree).toHaveBeenCalledTimes(2);
+    expect(teardownProcessTree).toHaveBeenCalledTimes(1);
 
     // Only a verified inspection without matching workers clears it, and the
     // recorded root exit then completes the stop without another scan.
     inspection = { verified: true, survivors: [] };
     await manager.stopSession(threadId);
-    expect(teardownProcessTree).toHaveBeenCalledTimes(2);
+    expect(teardownProcessTree).toHaveBeenCalledTimes(1);
   });
 });
 

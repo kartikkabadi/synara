@@ -9632,7 +9632,9 @@ function makeClaudeAdapter(options?: ClaudeAdapterLiveOptions) {
         threadId,
         Effect.gen(function* () {
           const failedOwner = failedStartupProcessOwners.get(threadId);
-          if (failedOwner) yield* recoverFailedStartupProcess(threadId, failedOwner);
+          // An explicit stop reports the cleanup failure; only replacement
+          // starts use the recovery policy that retires an unprovable owner.
+          if (failedOwner) yield* teardownFailedStartupProcess(threadId, failedOwner);
           const context = sessions.get(threadId);
           if (!context) {
             return;

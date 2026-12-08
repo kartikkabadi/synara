@@ -153,8 +153,12 @@ export class ProviderProcessExitUnprovenError extends Error {
   readonly rootPid: number;
   readonly rootExited: boolean;
   readonly remainingDescendantPids: ReadonlyArray<number> | null;
-  /** Captured identities for the remaining pids, when they were known. */
-  readonly remainingDescendants: ReadonlyArray<CapturedProcess> | undefined;
+  /**
+   * Captured identities for the remaining pids, when they were known. Kept
+   * non-enumerable: command lines can contain private arguments or secrets and
+   * this error is logged with its cause inspected.
+   */
+  declare readonly remainingDescendants: ReadonlyArray<CapturedProcess> | undefined;
   readonly captureComplete: boolean;
   readonly captureError: string | undefined;
 
@@ -182,7 +186,12 @@ export class ProviderProcessExitUnprovenError extends Error {
     this.rootPid = input.rootPid;
     this.rootExited = input.rootExited;
     this.remainingDescendantPids = input.remainingDescendantPids;
-    this.remainingDescendants = input.remainingDescendants;
+    Object.defineProperty(this, "remainingDescendants", {
+      value: input.remainingDescendants,
+      enumerable: false,
+      writable: false,
+      configurable: true,
+    });
     this.captureComplete = input.captureComplete;
     this.captureError = input.captureError;
   }

@@ -1572,7 +1572,7 @@ describe("OpenCodeRuntime local server pool", () => {
     );
   });
 
-  it("records the root exit during an explicit pooled close so recovery stays reachable", async () => {
+  it("keeps watching the root after an explicit pooled close fails", async () => {
     const exit = Effect.runSync(Deferred.make<ChildProcessSpawner.ExitCode>());
     const teardownStarted = Effect.runSync(Deferred.make<void>());
     let teardownCalls = 0;
@@ -1583,9 +1583,6 @@ describe("OpenCodeRuntime local server pool", () => {
       captureProcessTree: async () => ({ descendants: [], captureComplete: true }),
       teardown: async () => {
         teardownCalls += 1;
-        // The root exits while this explicit close, not the pool watcher, runs.
-        Effect.runSync(Deferred.succeed(exit, 0 as ChildProcessSpawner.ExitCode));
-        await new Promise((resolve) => setTimeout(resolve, 5));
         Effect.runSync(Deferred.succeed(teardownStarted, undefined));
         if (teardownCalls === 1) throw new Error("descendant verification failed");
         return { escalated: false, signalErrors: [] };
@@ -1606,8 +1603,13 @@ describe("OpenCodeRuntime local server pool", () => {
           yield* advanceOpenCodePoolIdleClock;
           yield* Deferred.await(teardownStarted);
 
-          // The exit observed during the close is recorded, so the next
-          // connection is not blocked by a missing root-exit flag.
+          // The root exits only after the close failed. The watcher must stay
+          // alive to record it; otherwise the pool key never recovers.
+          yield* Deferred.succeed(exit, 0 as ChildProcessSpawner.ExitCode);
+          for (let i = 0; i < 20; i += 1) {
+            yield* Effect.yieldNow;
+          }
+
           const secondScope = yield* Scope.make();
           const second = yield* runtime
             .connectToOpenCodeServer({ binaryPath: "opencode" })

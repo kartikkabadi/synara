@@ -6944,6 +6944,54 @@ await agent("Draft the spec", { label: "delta-agent", phase: "Two" });
     );
   });
 
+  it.effect("reports unproven startup cleanup to an explicit stop", () => {
+    const ownedProcess = {
+      pid: 73_324,
+      exitCode: 0,
+      signalCode: null,
+    } as unknown as ClaudeOwnedProcess;
+    const layer = makeClaudeAdapterLive({
+      spawnClaudeCodeProcess: () => ownedProcess,
+      captureProcessTree: async () => ({ descendants: [], captureComplete: false }),
+      teardownProcessTree: async () => {
+        throw new ProviderProcessExitUnprovenError({
+          rootPid: 73_324,
+          rootExited: true,
+          remainingDescendantPids: null,
+          captureComplete: false,
+        });
+      },
+      createQuery: (input) => {
+        input.options.spawnClaudeCodeProcess?.({
+          command: "claude",
+          args: [],
+          env: {},
+          signal: new AbortController().signal,
+        });
+        throw new Error("install failed after spawn");
+      },
+    }).pipe(
+      Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+      Layer.provideMerge(NodeServices.layer),
+    );
+
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const input = {
+        threadId: THREAD_ID,
+        provider: "claudeAgent" as const,
+        runtimeMode: "full-access" as const,
+      };
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(adapter.startSession(input))));
+      // A replacement start may retire the unprovable owner, but an explicit
+      // stop must surface the unproven cleanup instead of reporting success.
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(adapter.stopSession(THREAD_ID))));
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(layer),
+    );
+  });
+
   it.effect("retains an uninstalled Auto process through failed cleanup and explicit stop", () => {
     const query = new FakeClaudeQuery();
     (

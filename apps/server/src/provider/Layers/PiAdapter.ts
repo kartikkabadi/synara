@@ -410,6 +410,27 @@ export function makePiBashProcessSupervisor(
   };
 }
 
+// A cleanup failure that still names a live root or known worker keeps ownership;
+// only an exited root with no usable identities may be retired as unproven.
+function piCleanupHasUnresolvedSubprocesses(error: unknown, depth = 0): boolean {
+  if (depth > 8) return true;
+  if (error instanceof ProviderProcessExitUnprovenError) {
+    return (
+      !error.rootExited ||
+      (error.remainingDescendantPids?.length ?? 0) > 0 ||
+      (error.remainingDescendants?.length ?? 0) > 0
+    );
+  }
+  if (error instanceof AggregateError) {
+    return error.errors.some((nested) => piCleanupHasUnresolvedSubprocesses(nested, depth + 1));
+  }
+  if (error instanceof Error && error.cause !== undefined) {
+    return piCleanupHasUnresolvedSubprocesses(error.cause, depth + 1);
+  }
+  // Unknown teardown failure: fail closed and keep ownership.
+  return true;
+}
+
 interface PiSessionContext {
   harnessPolicyDelivered?: boolean;
   readonly enableComputerControl?: boolean;
@@ -2959,12 +2980,10 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           );
         }
         if (runtimeFailure !== undefined) {
-          if (processFailure !== undefined) {
-            context.processCleanupError = processFailure;
-          }
           throw runtimeFailure;
         }
         if (processFailure !== undefined) {
+          if (piCleanupHasUnresolvedSubprocesses(processFailure)) throw processFailure;
           // The shell was retired but its workers could not be proven gone.
           // Keep that outcome so the stop reports an error exit, while the
           // context can still be disposed and the thread can recover.
