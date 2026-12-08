@@ -234,6 +234,17 @@ function sameOwnedIdentity(expected: CapturedProcess, current: CapturedProcess):
   return expected.startedAt === undefined || current.startedAt === expected.startedAt;
 }
 
+/** Union owned identities by pid; the newer observation wins for the same pid. */
+function mergeOwnedIdentities(
+  existing: ReadonlyArray<CapturedProcess>,
+  extra: ReadonlyArray<CapturedProcess>,
+): ReadonlyArray<CapturedProcess> {
+  if (extra.length === 0) return existing;
+  const merged = new Map(existing.map((process) => [process.pid, process]));
+  for (const process of extra) merged.set(process.pid, process);
+  return [...merged.values()];
+}
+
 function waitForOwnedProcessExit(process: ProcessExitHandle): Promise<void> {
   if (process.exitCode !== null || process.signalCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
@@ -493,7 +504,18 @@ export async function teardownProviderProcessTree(
     let ownershipScanIncomplete = false;
     let lateOwnershipVerified = false;
     let retainedDescendants: ReadonlyArray<CapturedProcess> = [];
-    if (!capturedBeforeRootExit && rootExited && input.ownershipSnapshot !== undefined) {
+    if (input.ownershipSnapshot !== undefined && capturedBeforeRootExit) {
+      // The root is alive, but a worker owned during startup may have left the
+      // parent tree and the group. Revalidate the retained identities too.
+      retainedDescendants = input.ownershipSnapshot.descendants;
+      if (retainedDescendants.length > 0) {
+        const merged = new Map(tree.descendants.map((process) => [process.pid, process]));
+        for (const process of retainedDescendants) {
+          if (!merged.has(process.pid)) merged.set(process.pid, process);
+        }
+        tree = { ...tree, descendants: [...merged.values()] };
+      }
+    } else if (!capturedBeforeRootExit && rootExited && input.ownershipSnapshot !== undefined) {
       const ownership = input.ownershipSnapshot;
       retainedDescendants = ownership.descendants;
       // Once root ownership is lost the live scan may describe an unrelated
@@ -683,6 +705,17 @@ export async function teardownProviderProcessTree(
       };
     };
 
+    // Record current group members while ownership is fresh: after the leader
+    // exits a reparented member may be the only survivor and the parent scan
+    // cannot see it. These identities authorize the later SIGKILL.
+    if (groupPid !== undefined && canSignalGroup) {
+      const members = await captureGroup(groupPid).catch(
+        (): CapturedProcessTree => ({ descendants: [], captureComplete: false }),
+      );
+      if (members.captureComplete !== false) {
+        retainedDescendants = mergeOwnedIdentities(retainedDescendants, members.descendants);
+      }
+    }
     signal("SIGTERM", !rootExited);
     const graceful = await waitForExitProof(
       positiveDuration(input.termGraceMs, DEFAULT_TERM_GRACE_MS),

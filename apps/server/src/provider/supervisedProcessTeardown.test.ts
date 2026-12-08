@@ -578,7 +578,8 @@ describe("teardownProviderProcessTree", () => {
           captureProcessGroup: async () => {
             groupCaptures += 1;
             return {
-              descendants: groupCaptures === 1 ? [worker] : [unrelated],
+              // Verified at the first signal, replaced at revalidation.
+              descendants: groupCaptures <= 2 ? [worker] : [unrelated],
               captureComplete: true,
             };
           },
@@ -631,6 +632,76 @@ describe("teardownProviderProcessTree", () => {
     ).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
     expect(groupSignals).toEqual([]);
+  });
+
+  it("checks retained descendants when the root is still alive", async () => {
+    const worker: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
+    const signaled: Array<CapturedProcessTree> = [];
+    const failure = await teardownProviderProcessTree(
+      {
+        rootPid: 91,
+        rootExited: new Promise(() => undefined),
+        ownershipSnapshot: { descendants: [worker], captureComplete: true },
+        termGraceMs: 5,
+        forceExitMs: 5,
+        pollMs: 1,
+      },
+      {
+        platform: "linux",
+        isRootRunning: async () => true,
+        processTreeKiller: {
+          // The live parent scan cannot see the worker that escaped the tree.
+          capture: () => ({ descendants: [], captureComplete: true }),
+          inspect: (tree) => ({ verified: true, survivors: tree.descendants }),
+          signal: ({ tree }) => {
+            signaled.push(tree);
+          },
+        },
+        ...deterministicClock(),
+      },
+    ).catch((error: unknown) => error);
+    // The retained identity is revalidated and signalled even for a live root.
+    expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
+    expect(signaled[0]?.descendants).toEqual([worker]);
+  });
+
+  it("retains group members before the first signal for SIGKILL", async () => {
+    const worker: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
+    let rootExitedResolve!: () => void;
+    const rootExited = new Promise<void>((resolve) => {
+      rootExitedResolve = resolve;
+    });
+    const groupSignals: TerminalKillSignal[] = [];
+    await expect(
+      teardownProviderProcessTree(
+        {
+          rootPid: 91,
+          rootExited,
+          ownershipGroupPid: 91,
+          termGraceMs: 5,
+          forceExitMs: 5,
+          pollMs: 1,
+        },
+        {
+          platform: "linux",
+          processTreeKiller: {
+            capture: () => ({ descendants: [], captureComplete: true }),
+            inspect: () => ({ verified: true, survivors: [] }),
+            signal: () => undefined,
+          },
+          captureProcessGroup: async () => ({ descendants: [worker], captureComplete: true }),
+          isProcessGroupRunning: () => true,
+          signalProcessGroup: (_groupPid, signal) => {
+            groupSignals.push(signal);
+            if (signal === "SIGTERM") rootExitedResolve();
+            return null;
+          },
+          ...deterministicClock(),
+        },
+      ),
+    ).rejects.toBeInstanceOf(ProviderProcessExitUnprovenError);
+    // The member captured before TERM authorizes the escalation.
+    expect(groupSignals).toEqual(["SIGTERM", "SIGKILL"]);
   });
 
   it("treats a zombie-only process group as gone", async () => {
