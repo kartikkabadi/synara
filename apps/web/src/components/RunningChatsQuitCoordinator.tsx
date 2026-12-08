@@ -3,13 +3,25 @@
 // Layer: Root web coordinator
 // Depends on: Desktop bridge quit IPC, the orchestration store, and the quit-resume RPC.
 
-import { ThreadId } from "@synara/contracts";
+import {
+  ORCHESTRATION_WS_METHODS,
+  ThreadId,
+  type CommandId,
+  type TurnId,
+  type NativeApi,
+  type OrchestrationShellSnapshot,
+} from "@synara/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { APP_DISPLAY_NAME } from "~/branding";
+import { t } from "~/i18n";
+import { getConnectionClients } from "~/lib/hosts/connectionClients";
+import { readExecutionContext } from "~/lib/hosts/executionContext";
 import {
   listRunningChatsFromDesktopStore,
+  listRunningChatsForQuit,
   quitResumeContinuationPrompt,
+  recordRunningChatQuitInterrupts,
   stopRunningChatsForQuit,
   type RunningChatQuitSummary,
 } from "~/lib/runningChatsQuitConfirmation";
@@ -18,26 +30,38 @@ import { readNativeApi } from "~/nativeApi";
 import { useStore } from "~/store";
 
 import { RunningChatsQuitDialog, type RunningChatsQuitDecision } from "./RunningChatsQuitDialog";
+import { toastManager } from "./ui/toast";
+
+type QuitOrchestration = Pick<NativeApi["orchestration"], "dispatchCommand" | "prepareQuitResume">;
+
+function showQuitInterruptFailure() {
+  toastManager.add({
+    type: "error",
+    title: t("workspace:toast_failedToStopRun"),
+    description: t("common:pleaseTryAgain"),
+  });
+}
 
 export function RunningChatsQuitCoordinator() {
   const [chats, setChats] = useState<ReadonlyArray<RunningChatQuitSummary> | null>(null);
-  // True while the resume record is being written: the dialog stays up (inert) so the
-  // user does not see a bare window for the bounded wait before the desktop hides it.
+  // Keep the confirmation open while the server records the requested stops.
   const [quitting, setQuitting] = useState(false);
   const pendingRequestIdRef = useRef<string | null>(null);
+  const settlingRequestIdRef = useRef<string | null>(null);
+  const getOrchestrationRef = useRef<(() => QuitOrchestration | undefined) | undefined>(undefined);
+  const activeTurnsRef = useRef(new Map<string, TurnId>());
+  const interruptCommandsRef = useRef(
+    new Map<string, { commandId: CommandId; createdAt: string }>(),
+  );
 
   const settle = useCallback(
     (decision: RunningChatsQuitDecision | null) => {
       const requestId = pendingRequestIdRef.current;
-      if (!requestId) {
+      if (!requestId || settlingRequestIdRef.current === requestId) {
         return;
       }
       const allow = decision != null;
       const chatsToStop = allow ? chats : null;
-      pendingRequestIdRef.current = null;
-      if (!decision?.resume) {
-        setChats(null);
-      }
 
       const reply = (allowQuit: boolean) => {
         window.desktopBridge?.replyQuitConfirmation({
@@ -48,56 +72,65 @@ export function RunningChatsQuitCoordinator() {
       };
 
       if (!allow || chatsToStop == null || chatsToStop.length === 0) {
+        pendingRequestIdRef.current = null;
+        setChats(null);
         reply(allow);
         return;
       }
 
-      const stopped = stopRunningChatsForQuit({
-        chats: chatsToStop,
-        dispatchInterrupt: (threadId) => {
-          const api = readNativeApi();
-          if (!api) {
-            return;
-          }
-          return api.orchestration.dispatchCommand({
-            type: "thread.turn.interrupt",
-            commandId: newCommandId(),
-            threadId: ThreadId.makeUnsafe(threadId),
-            createdAt: new Date().toISOString(),
-          });
-        },
-        ...(decision.resume
-          ? {
-              resume: {
-                prepare: (threadIds: ReadonlyArray<string>) => {
-                  const api = readNativeApi();
-                  if (!api) {
-                    return Promise.reject(new Error("Native API unavailable"));
-                  }
-                  return api.orchestration.prepareQuitResume({
-                    threadIds: threadIds.map((threadId) => ThreadId.makeUnsafe(threadId)),
-                    continuationPrompt: quitResumeContinuationPrompt(APP_DISPLAY_NAME),
-                  });
-                },
-              },
-            }
-          : {}),
-      });
-
-      if (decision.resume) {
-        // The resume record must be durable before the desktop is allowed to stop the
-        // backend; the wait is bounded so quit stays snappy even if the server is slow.
-        setQuitting(true);
-        void stopped.finally(() => {
-          reply(true);
-          setQuitting(false);
-          setChats(null);
-        });
-        return;
+      let orchestration: QuitOrchestration | undefined;
+      try {
+        orchestration = getOrchestrationRef.current?.();
+      } catch {
+        // Treat a controller that cannot be reached as an unacknowledged stop.
       }
-      // Interrupt in the background so the window can close immediately.
-      void stopped;
-      reply(true);
+      const dispatchInterrupt = (threadId: string) => {
+        if (!orchestration) return Promise.reject(new Error("Local orchestration unavailable"));
+        let command = interruptCommandsRef.current.get(threadId);
+        if (!command) {
+          command = {
+            commandId: newCommandId(),
+            createdAt: new Date().toISOString(),
+          };
+          interruptCommandsRef.current.set(threadId, command);
+        }
+        const turnId = activeTurnsRef.current.get(threadId);
+        return orchestration.dispatchCommand({
+          type: "thread.turn.interrupt",
+          threadId: ThreadId.makeUnsafe(threadId),
+          ...(turnId === undefined ? {} : { turnId }),
+          ...command,
+        });
+      };
+
+      settlingRequestIdRef.current = requestId;
+      setQuitting(true);
+      const stopped = decision.resume
+        ? stopRunningChatsForQuit({
+            chats: chatsToStop,
+            dispatchInterrupt,
+            resume: {
+              prepare: (threadIds) =>
+                orchestration?.prepareQuitResume({
+                  threadIds: threadIds.map((threadId) => ThreadId.makeUnsafe(threadId)),
+                  continuationPrompt: quitResumeContinuationPrompt(APP_DISPLAY_NAME),
+                }) ?? Promise.reject(new Error("Local orchestration unavailable")),
+            },
+          }).then(() => true)
+        : recordRunningChatQuitInterrupts({ chats: chatsToStop, dispatchInterrupt });
+
+      void stopped.then((recorded) => {
+        if (pendingRequestIdRef.current !== requestId) return;
+        settlingRequestIdRef.current = null;
+        setQuitting(false);
+        if (!recorded) {
+          showQuitInterruptFailure();
+          return;
+        }
+        pendingRequestIdRef.current = null;
+        setChats(null);
+        reply(true);
+      });
     },
     [chats],
   );
@@ -109,15 +142,70 @@ export function RunningChatsQuitCoordinator() {
       return;
     }
 
-    return subscribe((request) => {
-      const running = listRunningChatsFromDesktopStore(useStore.getState());
+    return subscribe(async (request) => {
+      pendingRequestIdRef.current = request.requestId;
+      settlingRequestIdRef.current = null;
+      getOrchestrationRef.current = undefined;
+      interruptCommandsRef.current.clear();
+      activeTurnsRef.current.clear();
+      setQuitting(false);
+      let running: ReadonlyArray<RunningChatQuitSummary>;
+      if (readExecutionContext()?.remote) {
+        // The selected execution store belongs to another device. Own only the
+        // local controller's stops and continue to target it if execution changes.
+        setChats(null);
+        try {
+          const { controller } = getConnectionClients();
+          const snapshot = await controller.request<OrchestrationShellSnapshot>(
+            ORCHESTRATION_WS_METHODS.getShellSnapshot,
+            undefined,
+            { timeoutMs: 750 },
+          );
+          if (pendingRequestIdRef.current !== request.requestId) return;
+          getOrchestrationRef.current = () => ({
+            dispatchCommand: (command) =>
+              controller.request(ORCHESTRATION_WS_METHODS.dispatchCommand, { command }),
+            prepareQuitResume: (input) =>
+              controller.request(ORCHESTRATION_WS_METHODS.prepareQuitResume, input),
+          });
+          for (const thread of snapshot.threads) {
+            if (thread.latestTurn?.state === "running") {
+              activeTurnsRef.current.set(thread.id, thread.latestTurn.turnId);
+            }
+          }
+          running = listRunningChatsForQuit(
+            snapshot.threads.map((thread) => ({
+              id: thread.id,
+              title: thread.title,
+              hasLiveTailWork: thread.latestTurn?.state === "running",
+              session: thread.session,
+            })),
+          );
+        } catch {
+          if (pendingRequestIdRef.current !== request.requestId) return;
+          pendingRequestIdRef.current = null;
+          setChats(null);
+          showQuitInterruptFailure();
+          reply({ requestId: request.requestId, phase: "decision", allow: false });
+          return;
+        }
+        if (pendingRequestIdRef.current !== request.requestId) return;
+      } else {
+        getOrchestrationRef.current = () =>
+          readExecutionContext()?.remote ? undefined : readNativeApi()?.orchestration;
+        const state = useStore.getState();
+        running = listRunningChatsFromDesktopStore(state);
+        for (const { id } of running) {
+          const turn = state.sidebarThreadSummaryById[id]?.latestTurn;
+          if (turn?.state === "running") activeTurnsRef.current.set(id, turn.turnId);
+        }
+      }
       reply({
         requestId: request.requestId,
         phase: "ready",
         runningCount: running.length,
         chats: running,
       });
-      pendingRequestIdRef.current = request.requestId;
       setChats(running);
     });
   }, []);

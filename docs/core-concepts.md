@@ -122,9 +122,11 @@ Desktop quit requests ask for confirmation even when no chats are running. On ma
 workspace view, or the active open chat tab when available. If no surface handles the chord,
 macOS ⌘W confirms closing the window while the application and its running chats stay active.
 Quitting with no open window uses a native confirmation. With an open window and running chats, the quit dialog lists the work that
-will stop and offers to resume it automatically on the next launch. On macOS and Linux, a SIGINT
-or SIGTERM from a terminal or a script, such as `bun run canary:stop`, shuts the app down without
-asking.
+will stop and offers to resume it automatically on the next launch. If you leave automatic resume
+off, Quit waits for the local server to confirm it recorded the stop requests. The server finishes
+stopping the providers after the window closes. You can retry Quit if confirmation fails.
+On macOS and Linux, a SIGINT or SIGTERM from a terminal or a script, such as `bun run canary:stop`,
+shuts the app down without asking.
 
 After an unexpected server shutdown, Synara automatically continues ordinary chats that
 were actively running, using their saved conversation and provider selection. The continuation

@@ -131,6 +131,16 @@ export interface StopRunningChatsForQuitResult {
   readonly resumeRecorded: boolean;
 }
 
+/** Wait for durable command admission and leave provider teardown with the server. */
+export function recordRunningChatQuitInterrupts(
+  input: Pick<StopRunningChatsForQuitInput, "chats" | "dispatchInterrupt">,
+): Promise<boolean> {
+  return withBoundedWait(
+    () => Promise.all(input.chats.map(async (chat) => input.dispatchInterrupt(chat.id))),
+    QUIT_RESUME_PREPARE_TIMEOUT_MS,
+  );
+}
+
 export async function stopRunningChatsForQuit(
   input: StopRunningChatsForQuitInput,
 ): Promise<StopRunningChatsForQuitResult> {
