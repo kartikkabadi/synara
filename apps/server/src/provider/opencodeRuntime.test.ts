@@ -129,8 +129,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
   /** Per-spawn ready line; falls back to readyPrefix. */
   readyPrefixes?: Array<string | undefined>;
   serverExits?: Array<Effect.Effect<ChildProcessSpawner.ExitCode, never>>;
-  serverRunning?: boolean;
-  /** Per-spawn isRunning; falls back to serverRunning. */
+  /** Per-spawn isRunning. */
   isRunningEffects?: Array<Effect.Effect<boolean, never> | undefined>;
   onSpawn?: (url: string) => void;
 }) {
@@ -158,11 +157,7 @@ function mockPooledOpenCodeServerSpawnerLayer(state: {
           stderr: "",
           pid,
           ...(exitCode !== undefined ? { exitCode } : {}),
-          ...(isRunning !== undefined
-            ? { isRunning }
-            : state.serverRunning !== undefined
-              ? { isRunning: Effect.succeed(state.serverRunning) }
-              : {}),
+          ...(isRunning !== undefined ? { isRunning } : {}),
           kill: () =>
             Effect.sync(() => {
               state.killUrls.push(url);
@@ -251,7 +246,6 @@ function openCodeRuntimePoolTestLayer(state: {
             escalated: false,
             signalErrors: [],
             capturedBeforeRootExit: false,
-            ...(ownershipSnapshot !== undefined ? { ownershipSnapshotUsed: true } : {}),
             ...groupProof,
           };
         }

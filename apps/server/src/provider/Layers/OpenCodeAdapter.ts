@@ -1584,6 +1584,18 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
         }
       >();
 
+      // Retries a retained server teardown. False means no retry could run or it
+      // still failed; the caller surfaces the retained failure.
+      const retryServerTeardown = (
+        serverInput: OpenCodeServerConnectInput | undefined,
+      ): Effect.Effect<boolean> =>
+        serverInput !== undefined && openCodeRuntime.retryServerTeardown !== undefined
+          ? openCodeRuntime.retryServerTeardown(serverInput).pipe(
+              Effect.as(true),
+              Effect.catchCause(() => Effect.succeed(false)),
+            )
+          : Effect.succeed(false);
+
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
           const contexts = [...sessions.values()];
@@ -4432,14 +4444,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           // even when this attempt targets a different provider state.
           const retainedCleanup = retainedStartCleanups.get(input.threadId);
           if (retainedCleanup !== undefined) {
-            const retried =
-              retainedCleanup.serverInput !== undefined &&
-              openCodeRuntime.retryServerTeardown !== undefined
-                ? yield* Effect.exit(
-                    openCodeRuntime.retryServerTeardown(retainedCleanup.serverInput),
-                  )
-                : undefined;
-            if (retried === undefined || Exit.isFailure(retried)) {
+            if (!(yield* retryServerTeardown(retainedCleanup.serverInput))) {
               return yield* toAdapterProcessError(input.threadId, retainedCleanup.failure);
             }
             retainedStartCleanups.delete(input.threadId);
@@ -4458,12 +4463,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             // marked stopped. Retry its server teardown before replacing it, or
             // a different data directory would let the old tree stay behind.
             if (existing.retirementFailure !== undefined) {
-              const retried =
-                existing.serverInput !== undefined &&
-                openCodeRuntime.retryServerTeardown !== undefined
-                  ? yield* Effect.exit(openCodeRuntime.retryServerTeardown(existing.serverInput))
-                  : undefined;
-              if (retried === undefined || Exit.isFailure(retried)) {
+              if (!(yield* retryServerTeardown(existing.serverInput))) {
                 return yield* toAdapterProcessError(
                   input.threadId,
                   Cause.squash(existing.retirementFailure),
@@ -5354,12 +5354,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           // The record is independent of the context: a restart can retire the
           // old session and still leave its replacement's cleanup pending.
           if (retained !== undefined) {
-            const retried =
-              retained.serverInput !== undefined &&
-              openCodeRuntime.retryServerTeardown !== undefined
-                ? yield* Effect.exit(openCodeRuntime.retryServerTeardown(retained.serverInput))
-                : undefined;
-            if (retried === undefined || Exit.isFailure(retried)) {
+            if (!(yield* retryServerTeardown(retained.serverInput))) {
               return yield* toAdapterProcessError(threadId, retained.failure);
             }
             retainedStartCleanups.delete(threadId);
@@ -5381,15 +5376,9 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             if (Exit.isSuccess(abortExit)) context.toolExitUnconfirmed = false;
           }
           if (context.retirementFailure !== undefined) {
-            // Retry the retained server teardown before giving up: the worker
-            // that survived the first stop may have exited since.
-            const retried =
-              context.serverInput !== undefined && openCodeRuntime.retryServerTeardown !== undefined
-                ? yield* Effect.exit(openCodeRuntime.retryServerTeardown(context.serverInput))
-                : undefined;
-            if (retried === undefined || Exit.isFailure(retried)) {
-              // A later Stop must not report success for a retirement that could
-              // not prove the server tree stopped.
+            // A later Stop must not report success for a retirement that could
+            // not prove the server tree stopped.
+            if (!(yield* retryServerTeardown(context.serverInput))) {
               return yield* Effect.failCause(context.retirementFailure);
             }
             context.retirementFailure = undefined;

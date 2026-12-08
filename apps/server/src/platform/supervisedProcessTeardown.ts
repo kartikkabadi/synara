@@ -70,8 +70,6 @@ export interface SupervisedProcessTeardownResult {
   readonly signalErrors: ReadonlyArray<Error>;
   /** Only true when the initial descendant snapshot completed before root exit. */
   readonly capturedBeforeRootExit?: boolean;
-  /** True when retained pre-exit descendants were merged into a late snapshot. */
-  readonly ownershipSnapshotUsed?: boolean;
   /** True when the owned process group was proven empty (lifetime ownership). */
   readonly ownershipGroupUsed?: boolean;
   /** True when a complete late Windows scan matched the recorded root identity. */
@@ -235,11 +233,11 @@ function sameOwnedIdentity(expected: CapturedProcess, current: CapturedProcess):
 }
 
 /** Union owned identities by pid; the newer observation wins for the same pid. */
-function mergeOwnedIdentities(
+export function mergeOwnedIdentities(
   existing: ReadonlyArray<CapturedProcess>,
   extra: ReadonlyArray<CapturedProcess>,
-): ReadonlyArray<CapturedProcess> {
-  if (extra.length === 0) return existing;
+): CapturedProcess[] {
+  if (extra.length === 0) return [...existing];
   const merged = new Map(existing.map((process) => [process.pid, process]));
   for (const process of extra) merged.set(process.pid, process);
   return [...merged.values()];
@@ -499,7 +497,6 @@ export async function teardownProviderProcessTree(
       lateRoot !== undefined &&
       (retainedRoot === undefined || !sameOwnedIdentity(retainedRoot, lateRoot));
     const lateRootAttributable = lateCaptureComplete && !rootIdentityReused;
-    let ownershipSnapshotUsed = false;
     let lateCaptureUnverified = false;
     let ownershipScanIncomplete = false;
     let lateOwnershipVerified = false;
@@ -538,7 +535,6 @@ export async function teardownProviderProcessTree(
         captureComplete: true,
         ...(captureError !== undefined ? { captureError } : {}),
       };
-      ownershipSnapshotUsed = true;
       // Windows keeps ParentProcessId after the parent exits, so a complete
       // late scan is recoverable evidence - but only when its root is the
       // recorded one (or absent), never a reused PID.
@@ -699,7 +695,6 @@ export async function teardownProviderProcessTree(
         escalated,
         signalErrors,
         capturedBeforeRootExit,
-        ...(ownershipSnapshotUsed ? { ownershipSnapshotUsed: true } : {}),
         ...(groupPid !== undefined ? { ownershipGroupUsed: true } : {}),
         ...(lateOwnershipVerified ? { lateOwnershipVerified: true } : {}),
       };

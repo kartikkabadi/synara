@@ -9,6 +9,7 @@ import type {
 import {
   ProviderProcessExitUnprovenError,
   teardownProviderProcessTree,
+  type SupervisedProcessTeardownInput,
 } from "./supervisedProcessTeardown";
 import { defaultProcessTreeKiller } from "../platform/processTreeController";
 import type { TeardownProcessChildrenSnapshotObserver } from "../platform/windowsProcessSnapshot";
@@ -29,6 +30,35 @@ function deferred<T>() {
     resolve = complete;
   });
   return { promise, resolve };
+}
+
+/** A killer whose tree is already empty and verified; override only what a test targets. */
+function idleTreeKiller(overrides: Partial<ProcessTreeKiller> = {}): ProcessTreeKiller {
+  return {
+    capture: () => ({ descendants: [], captureComplete: true }),
+    inspect: () => ({ verified: true, survivors: [] }),
+    signal: () => undefined,
+    ...overrides,
+  };
+}
+
+/** The common owned-group teardown input; a worker marks a complete retained snapshot. */
+function ownedGroupInput(
+  worker?: CapturedProcess,
+  overrides: Partial<SupervisedProcessTeardownInput> = {},
+): SupervisedProcessTeardownInput {
+  return {
+    rootPid: 91,
+    rootExited: Promise.resolve(),
+    ownershipGroupPid: 91,
+    ...(worker !== undefined
+      ? { ownershipSnapshot: { descendants: [worker], captureComplete: true } }
+      : {}),
+    termGraceMs: 5,
+    forceExitMs: 5,
+    pollMs: 1,
+    ...overrides,
+  };
 }
 
 describe("teardownProviderProcessTree", () => {
@@ -131,11 +161,7 @@ describe("teardownProviderProcessTree", () => {
         isRootRunning: async () => {
           throw new Error("process table unavailable");
         },
-        processTreeKiller: {
-          capture: () => ({ descendants: [], captureComplete: true }),
-          inspect: () => ({ verified: true, survivors: [] }),
-          signal: () => rootExit.resolve(undefined),
-        },
+        processTreeKiller: idleTreeKiller({ signal: () => rootExit.resolve(undefined) }),
         ...deterministicClock(),
       },
     );
@@ -192,11 +218,7 @@ describe("teardownProviderProcessTree", () => {
       { rootPid: 91, rootExited: Promise.resolve() },
       {
         platform: "linux",
-        processTreeKiller: {
-          capture: () => tree,
-          inspect: () => ({ verified: true, survivors: [] }),
-          signal: () => undefined,
-        },
+        processTreeKiller: idleTreeKiller({ capture: () => tree }),
         ...deterministicClock(),
       },
     );
@@ -233,7 +255,6 @@ describe("teardownProviderProcessTree", () => {
       escalated: false,
       signalErrors: [],
       capturedBeforeRootExit: false,
-      ownershipSnapshotUsed: true,
       lateOwnershipVerified: true,
     });
   });
@@ -250,11 +271,7 @@ describe("teardownProviderProcessTree", () => {
         },
         {
           platform: "linux",
-          processTreeKiller: {
-            capture: () => live,
-            inspect: () => ({ verified: true, survivors: [] }),
-            signal: () => undefined,
-          },
+          processTreeKiller: idleTreeKiller({ capture: () => live }),
           ...deterministicClock(),
         },
       ),
@@ -365,33 +382,18 @@ describe("teardownProviderProcessTree", () => {
     const worker: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
     let groupAlive = true;
     const groupSignals: TerminalKillSignal[] = [];
-    const result = await teardownProviderProcessTree(
-      {
-        rootPid: 91,
-        rootExited: Promise.resolve(),
-        ownershipGroupPid: 91,
-        ownershipSnapshot: { descendants: [worker], captureComplete: true },
-        termGraceMs: 5,
-        forceExitMs: 5,
-        pollMs: 1,
+    const result = await teardownProviderProcessTree(ownedGroupInput(worker), {
+      platform: "linux",
+      processTreeKiller: idleTreeKiller(),
+      captureProcessGroup: async () => ({ descendants: [worker], captureComplete: true }),
+      isProcessGroupRunning: () => groupAlive,
+      signalProcessGroup: (_groupPid, signal) => {
+        groupSignals.push(signal);
+        groupAlive = false;
+        return null;
       },
-      {
-        platform: "linux",
-        processTreeKiller: {
-          capture: () => ({ descendants: [], captureComplete: true }),
-          inspect: () => ({ verified: true, survivors: [] }),
-          signal: () => undefined,
-        },
-        captureProcessGroup: async () => ({ descendants: [worker], captureComplete: true }),
-        isProcessGroupRunning: () => groupAlive,
-        signalProcessGroup: (_groupPid, signal) => {
-          groupSignals.push(signal);
-          groupAlive = false;
-          return null;
-        },
-        ...deterministicClock(),
-      },
-    );
+      ...deterministicClock(),
+    });
     // The kernel group covers reparented workers, so its emptiness is proof.
     expect(groupSignals).toEqual(["SIGTERM"]);
     expect(result).toMatchObject({ capturedBeforeRootExit: false, ownershipGroupUsed: true });
@@ -401,23 +403,12 @@ describe("teardownProviderProcessTree", () => {
     const worker: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
     let groupAlive = true;
     const result = await teardownProviderProcessTree(
-      {
-        rootPid: 91,
-        rootExited: Promise.resolve(),
-        ownershipGroupPid: 91,
-        // The launch scan failed, but it still retained this identity.
+      ownedGroupInput(worker, {
         ownershipSnapshot: { descendants: [worker], captureComplete: false },
-        termGraceMs: 5,
-        forceExitMs: 5,
-        pollMs: 1,
-      },
+      }),
       {
         platform: "linux",
-        processTreeKiller: {
-          capture: () => ({ descendants: [], captureComplete: true }),
-          inspect: () => ({ verified: true, survivors: [] }),
-          signal: () => undefined,
-        },
+        processTreeKiller: idleTreeKiller(),
         captureProcessGroup: async () => ({
           descendants: [worker],
           captureComplete: true,
@@ -437,40 +428,29 @@ describe("teardownProviderProcessTree", () => {
   it("does not signal a process group that no retained identity matches", async () => {
     const worker: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
     const groupSignals: TerminalKillSignal[] = [];
-    const failure = await teardownProviderProcessTree(
-      {
-        rootPid: 91,
-        rootExited: Promise.resolve(),
-        ownershipGroupPid: 91,
-        ownershipSnapshot: { descendants: [worker], captureComplete: true },
-        termGraceMs: 5,
-        forceExitMs: 5,
-        pollMs: 1,
-      },
-      {
-        platform: "linux",
-        processTreeKiller: {
-          capture: () => ({
-            descendants: [],
-            captureComplete: true,
-            root: { pid: 91, command: "unrelated-root", startedAt: "new-root-start" },
-          }),
-          inspect: () => ({ verified: true, survivors: [] }),
-          signal: () => undefined,
-        },
-        // The stored numeric group id now belongs to an unrelated process.
-        captureProcessGroup: async () => ({
-          descendants: [{ pid: 555, command: "unrelated", startedAt: "new-start" }],
+    const failure = await teardownProviderProcessTree(ownedGroupInput(worker), {
+      platform: "linux",
+      processTreeKiller: {
+        capture: () => ({
+          descendants: [],
           captureComplete: true,
+          root: { pid: 91, command: "unrelated-root", startedAt: "new-root-start" },
         }),
-        isProcessGroupRunning: () => true,
-        signalProcessGroup: (_groupPid, signal) => {
-          groupSignals.push(signal);
-          return null;
-        },
-        ...deterministicClock(),
+        inspect: () => ({ verified: true, survivors: [] }),
+        signal: () => undefined,
       },
-    ).catch((error: unknown) => error);
+      // The stored numeric group id now belongs to an unrelated process.
+      captureProcessGroup: async () => ({
+        descendants: [{ pid: 555, command: "unrelated", startedAt: "new-start" }],
+        captureComplete: true,
+      }),
+      isProcessGroupRunning: () => true,
+      signalProcessGroup: (_groupPid, signal) => {
+        groupSignals.push(signal);
+        return null;
+      },
+      ...deterministicClock(),
+    }).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
     expect(groupSignals).toEqual([]);
   });
@@ -554,44 +534,33 @@ describe("teardownProviderProcessTree", () => {
     let rootOccupied = true;
     const groupSignals: TerminalKillSignal[] = [];
     await expect(
-      teardownProviderProcessTree(
-        {
-          rootPid: 91,
-          rootExited: Promise.resolve(),
-          ownershipGroupPid: 91,
-          ownershipSnapshot: { descendants: [worker], captureComplete: true },
-          termGraceMs: 5,
-          forceExitMs: 5,
-          pollMs: 1,
+      teardownProviderProcessTree(ownedGroupInput(worker), {
+        platform: "linux",
+        processTreeKiller: {
+          capture: () => ({ descendants: [], captureComplete: true }),
+          // A tool outside the group keeps the tree unproven, forcing escalation.
+          inspect: () => ({
+            verified: true,
+            survivors: [{ pid: 94, command: "escaped-tool" }],
+          }),
+          signal: () => undefined,
         },
-        {
-          platform: "linux",
-          processTreeKiller: {
-            capture: () => ({ descendants: [], captureComplete: true }),
-            // A tool outside the group keeps the tree unproven, forcing escalation.
-            inspect: () => ({
-              verified: true,
-              survivors: [{ pid: 94, command: "escaped-tool" }],
-            }),
-            signal: () => undefined,
-          },
-          captureProcessGroup: async () => {
-            groupCaptures += 1;
-            return {
-              // Verified at the first signal, replaced at revalidation.
-              descendants: groupCaptures <= 2 ? [worker] : [unrelated],
-              captureComplete: true,
-            };
-          },
-          isProcessGroupRunning: () => true,
-          signalProcessGroup: (_groupPid, signal) => {
-            groupSignals.push(signal);
-            rootOccupied = true;
-            return null;
-          },
-          ...deterministicClock(),
+        captureProcessGroup: async () => {
+          groupCaptures += 1;
+          return {
+            // Verified at the first signal, replaced at revalidation.
+            descendants: groupCaptures <= 2 ? [worker] : [unrelated],
+            captureComplete: true,
+          };
         },
-      ),
+        isProcessGroupRunning: () => true,
+        signalProcessGroup: (_groupPid, signal) => {
+          groupSignals.push(signal);
+          rootOccupied = true;
+          return null;
+        },
+        ...deterministicClock(),
+      }),
     ).rejects.toBeInstanceOf(ProviderProcessExitUnprovenError);
     // The group no longer matches its retained identity, so SIGKILL is skipped.
     expect(groupSignals).toEqual(["SIGTERM"]);
@@ -600,36 +569,21 @@ describe("teardownProviderProcessTree", () => {
   it("does not signal a process group when root liveness is unknown", async () => {
     const worker: CapturedProcess = { pid: 92, command: "worker", startedAt: "worker-start" };
     const groupSignals: TerminalKillSignal[] = [];
-    const failure = await teardownProviderProcessTree(
-      {
-        rootPid: 91,
-        rootExited: Promise.resolve(),
-        ownershipGroupPid: 91,
-        ownershipSnapshot: { descendants: [worker], captureComplete: true },
-        termGraceMs: 5,
-        forceExitMs: 5,
-        pollMs: 1,
+    const failure = await teardownProviderProcessTree(ownedGroupInput(worker), {
+      platform: "linux",
+      // A failed query is not evidence that the PID is free.
+      processTreeKiller: idleTreeKiller(),
+      captureProcessGroup: async () => ({
+        descendants: [{ pid: 555, command: "unrelated", startedAt: "new-start" }],
+        captureComplete: true,
+      }),
+      isProcessGroupRunning: () => true,
+      signalProcessGroup: (_groupPid, signal) => {
+        groupSignals.push(signal);
+        return null;
       },
-      {
-        platform: "linux",
-        // A failed query is not evidence that the PID is free.
-        processTreeKiller: {
-          capture: () => ({ descendants: [], captureComplete: true }),
-          inspect: () => ({ verified: true, survivors: [] }),
-          signal: () => undefined,
-        },
-        captureProcessGroup: async () => ({
-          descendants: [{ pid: 555, command: "unrelated", startedAt: "new-start" }],
-          captureComplete: true,
-        }),
-        isProcessGroupRunning: () => true,
-        signalProcessGroup: (_groupPid, signal) => {
-          groupSignals.push(signal);
-          return null;
-        },
-        ...deterministicClock(),
-      },
-    ).catch((error: unknown) => error);
+      ...deterministicClock(),
+    }).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
     expect(groupSignals).toEqual([]);
   });
@@ -673,32 +627,18 @@ describe("teardownProviderProcessTree", () => {
     });
     const groupSignals: TerminalKillSignal[] = [];
     await expect(
-      teardownProviderProcessTree(
-        {
-          rootPid: 91,
-          rootExited,
-          ownershipGroupPid: 91,
-          termGraceMs: 5,
-          forceExitMs: 5,
-          pollMs: 1,
+      teardownProviderProcessTree(ownedGroupInput(undefined, { rootExited }), {
+        platform: "linux",
+        processTreeKiller: idleTreeKiller(),
+        captureProcessGroup: async () => ({ descendants: [worker], captureComplete: true }),
+        isProcessGroupRunning: () => true,
+        signalProcessGroup: (_groupPid, signal) => {
+          groupSignals.push(signal);
+          if (signal === "SIGTERM") rootExitedResolve();
+          return null;
         },
-        {
-          platform: "linux",
-          processTreeKiller: {
-            capture: () => ({ descendants: [], captureComplete: true }),
-            inspect: () => ({ verified: true, survivors: [] }),
-            signal: () => undefined,
-          },
-          captureProcessGroup: async () => ({ descendants: [worker], captureComplete: true }),
-          isProcessGroupRunning: () => true,
-          signalProcessGroup: (_groupPid, signal) => {
-            groupSignals.push(signal);
-            if (signal === "SIGTERM") rootExitedResolve();
-            return null;
-          },
-          ...deterministicClock(),
-        },
-      ),
+        ...deterministicClock(),
+      }),
     ).rejects.toBeInstanceOf(ProviderProcessExitUnprovenError);
     // The member captured before TERM authorizes the escalation.
     expect(groupSignals).toEqual(["SIGTERM", "SIGKILL"]);
@@ -709,39 +649,24 @@ describe("teardownProviderProcessTree", () => {
     const unrelated: CapturedProcess = { pid: 93, command: "unrelated", startedAt: "new-start" };
     let captures = 0;
     const groupSignals: TerminalKillSignal[] = [];
-    const failure = await teardownProviderProcessTree(
-      {
-        rootPid: 91,
-        rootExited: Promise.resolve(),
-        ownershipGroupPid: 91,
-        ownershipSnapshot: { descendants: [worker], captureComplete: true },
-        termGraceMs: 5,
-        forceExitMs: 5,
-        pollMs: 1,
+    const failure = await teardownProviderProcessTree(ownedGroupInput(worker), {
+      platform: "linux",
+      processTreeKiller: idleTreeKiller(),
+      captureProcessGroup: async () => {
+        captures += 1;
+        return {
+          // Matches at the ownership check, replaced by the pre-TERM scan.
+          descendants: captures === 1 ? [worker] : [unrelated],
+          captureComplete: true,
+        };
       },
-      {
-        platform: "linux",
-        processTreeKiller: {
-          capture: () => ({ descendants: [], captureComplete: true }),
-          inspect: () => ({ verified: true, survivors: [] }),
-          signal: () => undefined,
-        },
-        captureProcessGroup: async () => {
-          captures += 1;
-          return {
-            // Matches at the ownership check, replaced by the pre-TERM scan.
-            descendants: captures === 1 ? [worker] : [unrelated],
-            captureComplete: true,
-          };
-        },
-        isProcessGroupRunning: () => true,
-        signalProcessGroup: (_groupPid, signal) => {
-          groupSignals.push(signal);
-          return null;
-        },
-        ...deterministicClock(),
+      isProcessGroupRunning: () => true,
+      signalProcessGroup: (_groupPid, signal) => {
+        groupSignals.push(signal);
+        return null;
       },
-    ).catch((error: unknown) => error);
+      ...deterministicClock(),
+    }).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
     expect(groupSignals).toEqual([]);
   });
@@ -758,11 +683,9 @@ describe("teardownProviderProcessTree", () => {
       {
         platform: "linux",
         isRootRunning: async () => true,
-        processTreeKiller: {
-          capture: () => ({ descendants: [], captureComplete: true }),
+        processTreeKiller: idleTreeKiller({
           inspect: () => ({ verified: false, survivors: [] }),
-          signal: () => undefined,
-        },
+        }),
         captureProcessGroup: async () => {
           captures += 1;
           return captures === 1
@@ -782,29 +705,15 @@ describe("teardownProviderProcessTree", () => {
   });
 
   it("treats a zombie-only process group as gone", async () => {
-    const result = await teardownProviderProcessTree(
-      {
-        rootPid: 91,
-        rootExited: Promise.resolve(),
-        ownershipGroupPid: 91,
-        termGraceMs: 5,
-        forceExitMs: 5,
-        pollMs: 1,
-      },
-      {
-        platform: "linux",
-        processTreeKiller: {
-          capture: () => ({ descendants: [], captureComplete: true }),
-          inspect: () => ({ verified: true, survivors: [] }),
-          signal: () => undefined,
-        },
-        // The kernel still answers for zombies; the state scan has no live member.
-        isProcessGroupRunning: () => true,
-        captureProcessGroup: async () => ({ descendants: [], captureComplete: true }),
-        signalProcessGroup: () => null,
-        ...deterministicClock(),
-      },
-    );
+    const result = await teardownProviderProcessTree(ownedGroupInput(), {
+      platform: "linux",
+      processTreeKiller: idleTreeKiller(),
+      // The kernel still answers for zombies; the state scan has no live member.
+      isProcessGroupRunning: () => true,
+      captureProcessGroup: async () => ({ descendants: [], captureComplete: true }),
+      signalProcessGroup: () => null,
+      ...deterministicClock(),
+    });
     expect(result).toMatchObject({ ownershipGroupUsed: true });
   });
 
@@ -816,23 +725,13 @@ describe("teardownProviderProcessTree", () => {
     };
     const groupSignals: TerminalKillSignal[] = [];
     const failure = await teardownProviderProcessTree(
-      {
-        rootPid: 91,
-        rootExited: Promise.resolve(),
-        ownershipGroupPid: 91,
+      ownedGroupInput(undefined, {
         ownershipSnapshot: { descendants: [], captureComplete: true },
-        termGraceMs: 5,
-        forceExitMs: 5,
-        pollMs: 1,
-      },
+      }),
       {
         platform: "linux",
         isRootRunning: async () => false,
-        processTreeKiller: {
-          capture: () => ({ descendants: [], captureComplete: true }),
-          inspect: () => ({ verified: true, survivors: [] }),
-          signal: () => undefined,
-        },
+        processTreeKiller: idleTreeKiller(),
         captureProcessGroup: async () => ({
           descendants: [lateWorker],
           captureComplete: true,
@@ -851,31 +750,17 @@ describe("teardownProviderProcessTree", () => {
   });
 
   it("does not prove exit while the owned process group still runs", async () => {
-    const failure = await teardownProviderProcessTree(
-      {
-        rootPid: 91,
-        rootExited: Promise.resolve(),
-        ownershipGroupPid: 91,
-        termGraceMs: 5,
-        forceExitMs: 5,
-        pollMs: 1,
-      },
-      {
-        platform: "linux",
-        processTreeKiller: {
-          capture: () => ({ descendants: [], captureComplete: true }),
-          inspect: () => ({ verified: true, survivors: [] }),
-          signal: () => undefined,
-        },
-        captureProcessGroup: async () => ({
-          descendants: [{ pid: 93, command: "worker", startedAt: "worker-start" }],
-          captureComplete: true,
-        }),
-        isProcessGroupRunning: () => true,
-        signalProcessGroup: () => null,
-        ...deterministicClock(),
-      },
-    ).catch((error: unknown) => error);
+    const failure = await teardownProviderProcessTree(ownedGroupInput(), {
+      platform: "linux",
+      processTreeKiller: idleTreeKiller(),
+      captureProcessGroup: async () => ({
+        descendants: [{ pid: 93, command: "worker", startedAt: "worker-start" }],
+        captureComplete: true,
+      }),
+      isProcessGroupRunning: () => true,
+      signalProcessGroup: () => null,
+      ...deterministicClock(),
+    }).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(ProviderProcessExitUnprovenError);
   });
 
@@ -1112,11 +997,7 @@ describe("teardownProviderProcessTree", () => {
     const failure = await teardownProviderProcessTree(
       { rootPid: 501, rootExited: new Promise(() => undefined), termGraceMs: 5, forceExitMs: 5 },
       {
-        processTreeKiller: {
-          capture: () => tree,
-          inspect: () => ({ verified: true, survivors: [] }),
-          signal: () => undefined,
-        },
+        processTreeKiller: idleTreeKiller({ capture: () => tree }),
         ...clock,
       },
     ).catch((error: unknown) => error);

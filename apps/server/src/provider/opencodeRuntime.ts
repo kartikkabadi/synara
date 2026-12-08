@@ -48,11 +48,7 @@ import {
   makeEffectProcessCommand,
   spawnProviderProcess,
 } from "../platform/effectProcessRuntime.ts";
-import {
-  captureProcessTree,
-  type CapturedProcess,
-  type CapturedProcessTree,
-} from "../platform/processTreeController.ts";
+import { captureProcessTree, type CapturedProcessTree } from "../platform/processTreeController.ts";
 
 import { NetService, type NetServiceShape } from "@synara/shared/Net";
 import { expandHomePath } from "@synara/shared/synaraHome";
@@ -60,6 +56,7 @@ import { buildOpenCodeServerProcessEnv as buildOpenCodeServerLaunchEnv } from ".
 import { buildProviderProcessEnv } from "./providerProcessEnv.ts";
 import { readOpenCodeAuthFileUtf8 } from "./openCodeAuthPaths.ts";
 import {
+  mergeOwnedIdentities,
   ProviderProcessExitUnprovenError,
   teardownEffectProcessTree,
   teardownProviderProcessTree,
@@ -490,17 +487,6 @@ export function pooledServerStateIdentity(input: {
   });
 }
 
-/** Union verified owned identities into the retained tree; a pid's latest identity wins. */
-function mergeOwnedDescendants(
-  tree: CapturedProcessTree,
-  descendants: ReadonlyArray<CapturedProcess>,
-): CapturedProcessTree {
-  if (descendants.length === 0) return tree;
-  const merged = new Map(tree.descendants.map((process) => [process.pid, process]));
-  for (const process of descendants) merged.set(process.pid, process);
-  return { ...tree, descendants: [...merged.values()] };
-}
-
 /**
  * Keeps the survivors an unproven teardown verified, so the next retry checks
  * them too instead of clearing the quarantine from an older snapshot.
@@ -521,7 +507,7 @@ function retainUnprovenDescendants(
   return Ref.update(ownershipSnapshotRef, (current) =>
     current === null
       ? { descendants: [...remaining], captureComplete: unproven.captureComplete }
-      : mergeOwnedDescendants(current, remaining),
+      : { ...current, descendants: mergeOwnedIdentities(current.descendants, remaining) },
   );
 }
 
@@ -1792,10 +1778,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           const launchDescendants = current?.descendants ?? [];
           return {
             ...readinessSnapshot,
-            descendants: mergeOwnedDescendants(
-              { descendants: launchDescendants, captureComplete: true },
-              readinessSnapshot.descendants,
-            ).descendants,
+            descendants: mergeOwnedIdentities(launchDescendants, readinessSnapshot.descendants),
           };
         });
 
