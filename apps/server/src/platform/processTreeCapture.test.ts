@@ -246,20 +246,29 @@ describe("asynchronous POSIX process capture", () => {
 });
 
 describe("Windows root evidence", () => {
-  it("rejects a snapshot that does not list the owned root only when required", async () => {
-    const children = new Map([[1, [{ pid: 2, command: "other" }]]]);
+  it("keeps rows under a missing root as incomplete evidence", async () => {
+    const children = new Map([
+      [1, [{ pid: 2, command: "other" }]],
+      [100, [{ pid: 101, command: "late-worker" }]],
+    ]);
     await expect(
       captureProcessTree(100, {
         platform: "win32",
         requireRoot: true,
         captureWindowsChildren: async () => children,
       }),
-    ).resolves.toEqual({ descendants: [], captureComplete: false });
+    ).resolves.toEqual({
+      descendants: [{ pid: 101, command: "late-worker" }],
+      captureComplete: false,
+    });
     await expect(
       captureProcessTree(100, {
         platform: "win32",
         captureWindowsChildren: async () => children,
       }),
-    ).resolves.toEqual({ descendants: [], captureComplete: true });
+    ).resolves.toEqual({
+      descendants: [{ pid: 101, command: "late-worker" }],
+      captureComplete: true,
+    });
   });
 });

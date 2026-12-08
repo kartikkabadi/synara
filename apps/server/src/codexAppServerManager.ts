@@ -3222,10 +3222,15 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
   private async teardownContextProcess(context: CodexSessionContext): Promise<void> {
     try {
       const retained = context.retainedTeardownTree;
-      const teardownProcessTree = retained
-        ? (input: Parameters<typeof teardownProviderProcessTree>[0]) =>
-            this.teardownProcessTree(input, { captureProcessTree: async () => retained })
-        : this.teardownProcessTree;
+      // A live root gets a fresh scan: it may have started more workers since
+      // the retained snapshot. The retained identities only stand in once the
+      // root is gone and no scan can recover them.
+      const rootGone = context.child.exitCode !== null || context.child.signalCode !== null;
+      const teardownProcessTree =
+        retained !== undefined && rootGone
+          ? (input: Parameters<typeof teardownProviderProcessTree>[0]) =>
+              this.teardownProcessTree(input, { captureProcessTree: async () => retained })
+          : this.teardownProcessTree;
       const result = await teardownChildProcessTree(context.child, teardownProcessTree);
       context.teardownCapturedBeforeExit = result.capturedBeforeRootExit === true;
       delete context.retainedTeardownTree;
@@ -3401,7 +3406,29 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     return inspection.verified && inspection.survivors.length === 0 ? "complete" : "blocked";
   }
 
-  private async stopSessionContext(
+  /**
+   * Claims the context's stop slot before the first await so overlapping
+   * retries share one teardown instead of both signalling the same tree.
+   */
+  private serializeStop(context: CodexSessionContext, run: () => Promise<void>): Promise<void> {
+    if (context.stopPromise) return context.stopPromise;
+    const promise = run();
+    context.stopPromise = promise;
+    void promise.then(
+      () => {
+        if (context.stopPromise === promise) delete context.stopPromise;
+      },
+      () => {
+        if (context.stopPromise === promise) {
+          context.teardownFailed = true;
+          delete context.stopPromise;
+        }
+      },
+    );
+    return promise;
+  }
+
+  private stopSessionContext(
     context: CodexSessionContext,
     emitClosedLifecycle = true,
   ): Promise<void> {
@@ -3410,96 +3437,89 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
       return context.stopPromise;
     }
     if (context.stopping && context.teardownFailed !== true) {
-      return;
+      return Promise.resolve();
     }
-    if (context.teardownError) {
-      // A retry after root exit cannot rescan the vanished tree. Keep the
-      // recorded identities; complete only when the root exit is known and
-      // those exact workers are verified gone.
-      const state = await this.settleRecordedTeardown(context);
-      if (state === "complete") {
-        if (this.sessions.get(threadId) === context) {
-          this.sessions.delete(threadId);
+    return this.serializeStop(context, async () => {
+      if (context.teardownError) {
+        // A retry after root exit cannot rescan the vanished tree. Keep the
+        // recorded identities; complete only when the root exit is known and
+        // those exact workers are verified gone.
+        const state = await this.settleRecordedTeardown(context);
+        if (state === "complete") {
+          if (this.sessions.get(threadId) === context) {
+            this.sessions.delete(threadId);
+          }
+          return;
         }
-        return;
+        if (state === "blocked") {
+          throw context.teardownError;
+        }
       }
-      if (state === "blocked") {
-        context.teardownFailed = true;
-        throw context.teardownError;
-      }
-    }
-    delete context.teardownError;
-    context.teardownFailed = false;
+      delete context.teardownError;
+      context.teardownFailed = false;
 
-    let settleBeforeTeardown: Promise<void> | undefined;
-    if (!context.stopping) {
-      context.stopping = true;
-      this.clearTaskCompleteFallback(context);
-      context.collabReceiverTurns.clear();
-      context.collabReceiverParents.clear();
-      context.gatewaySessionLease?.release();
+      let settleBeforeTeardown: Promise<void> | undefined;
+      if (!context.stopping) {
+        context.stopping = true;
+        this.clearTaskCompleteFallback(context);
+        context.collabReceiverTurns.clear();
+        context.collabReceiverParents.clear();
+        context.gatewaySessionLease?.release();
 
-      const stopError =
-        historicalOpenTerminalError(context) ??
-        new Error("Session stopped before request completed.");
-      this.rejectPendingRequests(context, stopError);
-      if (this.hasPendingHumanRequests(context)) {
-        // Answer parked server requests while stdin is still writable, then close.
-        // Time-boxed so a child that stopped reading stdin cannot stall teardown.
-        settleBeforeTeardown = withCodexPendingSettleDeadline(
-          this.settlePendingHumanRequests(context, "session stopped"),
-        ).finally(() => {
+        const stopError =
+          historicalOpenTerminalError(context) ??
+          new Error("Session stopped before request completed.");
+        this.rejectPendingRequests(context, stopError);
+        if (this.hasPendingHumanRequests(context)) {
+          // Answer parked server requests while stdin is still writable, then close.
+          // Time-boxed so a child that stopped reading stdin cannot stall teardown.
+          settleBeforeTeardown = withCodexPendingSettleDeadline(
+            this.settlePendingHumanRequests(context, "session stopped"),
+          ).finally(() => {
+            context.stdinWriter?.close(stopError);
+          });
+        } else {
           context.stdinWriter?.close(stopError);
-        });
-      } else {
-        context.stdinWriter?.close(stopError);
-      }
-
-      context.detachStdout?.();
-
-      // The session becomes unroutable immediately, but remains in the map as a
-      // replacement barrier until teardown proves the old process tree exited.
-      // Otherwise a failed proof could let startSession spawn a second provider
-      // process for the same thread.
-      this.updateSession(context, {
-        status: "closed",
-        activeTurnId: undefined,
-      });
-      if (emitClosedLifecycle && this.sessions.get(threadId) === context) {
-        this.emitLifecycleEvent(context, "session/closed", "Session stopped");
-      }
-    }
-    let stopPromise: Promise<void>;
-    // Teardown starts synchronously unless parked requests still need answering,
-    // so a stop with nothing parked stays as prompt as it was before settling.
-    const teardown = settleBeforeTeardown
-      ? settleBeforeTeardown.then(() => this.teardownContextProcess(context))
-      : this.teardownContextProcess(context);
-    stopPromise = teardown.then(
-      () => {
-        if (this.sessions.get(threadId) === context) {
-          this.sessions.delete(threadId);
         }
-      },
-      (error: unknown) => {
-        context.teardownError =
-          error instanceof Error
-            ? error
-            : new Error("Failed to stop Codex app-server process tree.", { cause: error });
-        log.error("codex app-server teardown did not prove process-tree exit", {
-          threadId,
-          error,
+
+        context.detachStdout?.();
+
+        // The session becomes unroutable immediately, but remains in the map as a
+        // replacement barrier until teardown proves the old process tree exited.
+        // Otherwise a failed proof could let startSession spawn a second provider
+        // process for the same thread.
+        this.updateSession(context, {
+          status: "closed",
+          activeTurnId: undefined,
         });
-        // A later stop/start may retry proof after the process has exited.
-        if (context.stopPromise === stopPromise) {
-          context.teardownFailed = true;
-          delete context.stopPromise;
+        if (emitClosedLifecycle && this.sessions.get(threadId) === context) {
+          this.emitLifecycleEvent(context, "session/closed", "Session stopped");
         }
-        throw error;
-      },
-    );
-    context.stopPromise = stopPromise;
-    return stopPromise;
+      }
+      // Teardown starts synchronously unless parked requests still need answering,
+      // so a stop with nothing parked stays as prompt as it was before settling.
+      const teardown = settleBeforeTeardown
+        ? settleBeforeTeardown.then(() => this.teardownContextProcess(context))
+        : this.teardownContextProcess(context);
+      await teardown.then(
+        () => {
+          if (this.sessions.get(threadId) === context) {
+            this.sessions.delete(threadId);
+          }
+        },
+        (error: unknown) => {
+          context.teardownError =
+            error instanceof Error
+              ? error
+              : new Error("Failed to stop Codex app-server process tree.", { cause: error });
+          log.error("codex app-server teardown did not prove process-tree exit", {
+            threadId,
+            error,
+          });
+          throw error;
+        },
+      );
+    });
   }
 
   listSessions(): ProviderSession[] {
@@ -4393,7 +4413,7 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     return this.stopDiscoverySessionContext(context);
   }
 
-  private async stopDiscoverySessionContext(context: CodexSessionContext): Promise<void> {
+  private stopDiscoverySessionContext(context: CodexSessionContext): Promise<void> {
     const discoveryKey = context.discoveryKey ?? context.session.cwd ?? "";
     if (this.discoverySessions.get(discoveryKey) === context) {
       const idleTimer = this.discoverySessionIdleTimers.get(discoveryKey);
@@ -4405,64 +4425,59 @@ export class CodexAppServerManager extends EventEmitter<CodexAppServerManagerEve
     if (context.stopPromise) {
       return context.stopPromise;
     }
-    if (context.teardownError) {
-      // Keep the first survivor evidence across retries: a new scan of the
-      // exited root cannot prove anything about workers already listed.
-      const state = await this.settleRecordedTeardown(context);
-      if (state === "complete") {
-        if (this.discoverySessions.get(discoveryKey) === context) {
-          this.discoverySessions.delete(discoveryKey);
-        }
-        return;
-      }
-      if (state === "blocked") throw context.teardownError;
-      delete context.teardownError;
-    }
-
-    context.stopping = true;
-    const stopError = new Error("Discovery session stopped before request completed.");
-    this.rejectPendingRequests(context, stopError);
-    context.detachStdout?.();
-    context.stdinWriter?.close(stopError);
-    // Keep a non-routable replacement barrier until exit is proven.
-    let stopPromise: Promise<void>;
-    stopPromise = this.teardownContextProcess(context).then(
-      () => {
-        if (this.discoverySessions.get(discoveryKey) === context) {
-          this.discoverySessions.delete(discoveryKey);
-        }
-      },
-      (error: unknown) => {
-        log.error("codex discovery teardown did not prove process-tree exit", {
-          discoveryKey,
-          error,
-        });
-        if (context.stopPromise === stopPromise) {
-          delete context.stopPromise;
-        }
-        context.teardownError =
-          error instanceof Error
-            ? error
-            : new Error("Failed to stop Codex discovery app-server.", { cause: error });
-        // An exited root with no known survivors cannot be retried into
-        // proof. Retire the discovery entry so later discovery can spawn a
-        // replacement; known survivors keep the error and the barrier.
-        if (isPostExitTeardownUnproven(error)) {
-          log.warn("codex discovery cleanup unproven after exit; retiring discovery session", {
-            discoveryKey,
-          });
+    return this.serializeStop(context, async () => {
+      if (context.teardownError) {
+        // Keep the first survivor evidence across retries: a new scan of the
+        // exited root cannot prove anything about workers already listed.
+        const state = await this.settleRecordedTeardown(context);
+        if (state === "complete") {
           if (this.discoverySessions.get(discoveryKey) === context) {
             this.discoverySessions.delete(discoveryKey);
           }
-          // Retire the entry for later discovery, but the stop that hit the
-          // unproven cleanup must still fail: stopAll aggregates this.
-          throw error;
+          return;
         }
-        throw error;
-      },
-    );
-    context.stopPromise = stopPromise;
-    return stopPromise;
+        if (state === "blocked") throw context.teardownError;
+        delete context.teardownError;
+      }
+
+      context.stopping = true;
+      const stopError = new Error("Discovery session stopped before request completed.");
+      this.rejectPendingRequests(context, stopError);
+      context.detachStdout?.();
+      context.stdinWriter?.close(stopError);
+      // Keep a non-routable replacement barrier until exit is proven.
+      await this.teardownContextProcess(context).then(
+        () => {
+          if (this.discoverySessions.get(discoveryKey) === context) {
+            this.discoverySessions.delete(discoveryKey);
+          }
+        },
+        (error: unknown) => {
+          log.error("codex discovery teardown did not prove process-tree exit", {
+            discoveryKey,
+            error,
+          });
+          context.teardownError =
+            error instanceof Error
+              ? error
+              : new Error("Failed to stop Codex discovery app-server.", { cause: error });
+          // An exited root with no known survivors cannot be retried into
+          // proof. Retire the discovery entry so later discovery can spawn a
+          // replacement; known survivors keep the error and the barrier.
+          if (isPostExitTeardownUnproven(error)) {
+            log.warn("codex discovery cleanup unproven after exit; retiring discovery session", {
+              discoveryKey,
+            });
+            if (this.discoverySessions.get(discoveryKey) === context) {
+              this.discoverySessions.delete(discoveryKey);
+            }
+            // Retire the entry for later discovery, but the stop that hit the
+            // unproven cleanup must still fail: stopAll aggregates this.
+          }
+          throw error;
+        },
+      );
+    });
   }
 
   private attachProcessListeners(context: CodexSessionContext): void {

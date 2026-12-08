@@ -109,6 +109,7 @@ import {
   teardownChildProcessTree,
   teardownProviderProcessTree,
 } from "../supervisedProcessTeardown.ts";
+import type { CapturedProcessTree } from "../../platform/processTreeController.ts";
 
 const PROVIDER = "pi" as const;
 
@@ -218,6 +219,8 @@ interface PiActiveProcess {
   teardown: Promise<void> | undefined;
   teardownRequested: boolean;
   teardownProven: boolean;
+  /** Identities from a failed teardown, rechecked on the next attempt. */
+  retainedTree?: CapturedProcessTree;
 }
 
 export interface PiBashProcessSupervisor {
@@ -261,12 +264,33 @@ export function makePiBashProcessSupervisor(
 
   const startTeardown = (active: PiActiveProcess): Promise<void> => {
     active.teardownRequested = true;
-    active.teardown ??= teardownChildProcessTree(active.child, teardownProcessTree).then(
+    active.teardown ??= (async () => {
+      const retained = active.retainedTree;
+      const teardown = retained
+        ? (input: Parameters<typeof teardownProcessTree>[0]) =>
+            teardownProcessTree(input, { captureProcessTree: async () => retained })
+        : teardownProcessTree;
+      return teardownChildProcessTree(active.child, teardown);
+    })().then(
       () => {
         active.teardownProven = true;
       },
       (cause) => {
         active.teardown = undefined;
+        // Keep the workers a failed attempt observed: the next scan of an
+        // exited shell cannot recover them.
+        const survivors =
+          cause instanceof ProviderProcessExitUnprovenError
+            ? cause.remainingDescendants
+            : undefined;
+        if (survivors !== undefined && survivors.length > 0) {
+          const byPid = new Map<number, (typeof survivors)[number]>();
+          for (const descendant of active.retainedTree?.descendants ?? []) {
+            byPid.set(descendant.pid, descendant);
+          }
+          for (const descendant of survivors) byPid.set(descendant.pid, descendant);
+          active.retainedTree = { descendants: [...byPid.values()], captureComplete: true };
+        }
         if (
           cause instanceof ProviderProcessExitUnprovenError &&
           cause.rootExited &&
@@ -3988,6 +4012,16 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
                   }
                 : { reason: "stopped", exitKind: "graceful" },
           } satisfies ProviderRuntimeEvent);
+          if (context.processCleanupError !== undefined) {
+            // The context is retired so a later start can recover, but this
+            // explicit stop must not be recorded as successful.
+            return yield* new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/stop",
+              detail: "Pi stopped with unproven subprocess cleanup.",
+              cause: context.processCleanupError,
+            });
+          }
         }),
       );
 

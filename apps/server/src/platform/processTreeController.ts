@@ -482,7 +482,13 @@ export async function captureProcessTree(
   )();
   if (!childrenByParentPid) return { descendants: [], captureComplete: false };
   if (options.requireRoot && !processesByPid(childrenByParentPid).has(rootPid)) {
-    return { descendants: [], captureComplete: false };
+    // CIM can still list a live worker under an exited parent. Keep those
+    // rows as incomplete evidence for identity-checked signalling; they are
+    // never whole-tree proof.
+    return {
+      descendants: collectDescendantProcesses(rootPid, childrenByParentPid),
+      captureComplete: false,
+    };
   }
   return {
     descendants: collectDescendantProcesses(rootPid, childrenByParentPid),

@@ -145,7 +145,7 @@ interface PooledOpenCodeServer {
   /** False once the server root exits; the entry is never handed out again. */
   reusable: boolean;
   /** A failed scope close. Effect already closed the scope, so it is final. */
-  cleanupFailure?: Exit.Exit<void>;
+  cleanupFailure?: Cause.Cause<never>;
   /** True once a close attempt finished, so acquires never race its teardown. */
   cleanupSettled: boolean;
   idleCloseFiber: Fiber.Fiber<void, never> | null;
@@ -1505,9 +1505,36 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
 
       if (pooledServer.cleanupFailure !== undefined) {
         yield* stopWatcher(exitWatchFiber);
-        // The failed close already marked the scope closed. A second close is a
-        // no-op success and cannot re-prove the tree, so keep the entry.
-        return;
+        // The scope cannot run its finalizers twice, but the known identities
+        // can still be inspected. Only a verified empty inspection resolves
+        // the stored failure; otherwise keep returning it.
+        const evidence = pooledServer.server.processTreeEvidence;
+        const observer = createProviderTeardownSnapshotObserver();
+        try {
+          const captureWindowsChildren = observer
+            ? () => observer.captureWithin(WINDOWS_CLEANUP_RECHECK_MS)
+            : undefined;
+          const windowsOptions = captureWindowsChildren ? { captureWindowsChildren } : {};
+          const knownIdentities: CapturedProcessTree = {
+            descendants: evidence?.current?.descendants ?? [],
+            captureComplete: true,
+          };
+          const inspection = yield* Effect.promise(() =>
+            inspectProcessTree(knownIdentities, windowsOptions),
+          );
+          if (
+            evidence?.rootExited === true &&
+            inspection.verified &&
+            inspection.survivors.length === 0
+          ) {
+            delete pooledServer.cleanupFailure;
+            yield* detachPooledServer(pooledServer);
+            return;
+          }
+        } finally {
+          observer?.dispose();
+        }
+        return yield* Effect.failCause(pooledServer.cleanupFailure);
       }
 
       // Keep the exit watcher alive through this close: its pre-lock branch
@@ -1516,7 +1543,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       const closeExit = yield* Effect.exit(Scope.close(pooledServer.scope, Exit.void));
       pooledServer.cleanupSettled = true;
       if (Exit.isFailure(closeExit)) {
-        pooledServer.cleanupFailure = closeExit;
+        pooledServer.cleanupFailure = closeExit.cause;
         pooledServer.reusable = false;
         yield* stopWatcher(exitWatchFiber);
         return yield* Effect.failCause(closeExit.cause);
@@ -1577,7 +1604,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               if (Exit.isFailure(closeExit)) {
                 // Keep the entry: the scope is closed, so no later close can
                 // re-prove the tree, and a replacement must stay blocked.
-                pooledServer.cleanupFailure = closeExit;
+                pooledServer.cleanupFailure = closeExit.cause;
                 pooledServer.reusable = false;
                 return;
               }

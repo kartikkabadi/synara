@@ -597,6 +597,50 @@ describe("Pi Bash process supervision", () => {
       "Failed to prove all Pi subprocess trees exited.",
     );
   });
+
+  it("rechecks known workers on the next teardown attempt", async () => {
+    const child = Object.assign(new EventEmitter(), {
+      pid: 64_203,
+      exitCode: 0 as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+    }) as unknown as ChildProcess;
+    const survivor = { pid: 64_204, command: "worker", startedAt: "worker-start" };
+    const capturedTrees: unknown[] = [];
+    let teardownCalls = 0;
+    const supervisor = makePiBashProcessSupervisor({
+      getShellConfig: () => ({ shell: "/bin/sh", args: ["-c"] }),
+      spawnProcess: () => child,
+      teardownProcessTree: async (_input, dependencies) => {
+        teardownCalls += 1;
+        capturedTrees.push(await dependencies?.captureProcessTree?.(64_203));
+        if (teardownCalls === 1) {
+          child.emit("exit", 0, null);
+          throw new ProviderProcessExitUnprovenError({
+            rootPid: 64_203,
+            rootExited: true,
+            remainingDescendantPids: [survivor.pid],
+            remainingDescendants: [survivor],
+            captureComplete: true,
+          });
+        }
+        return { escalated: false, signalErrors: [] };
+      },
+    });
+    const abortController = new AbortController();
+    const command = supervisor.operations.exec("true", "/tmp", {
+      signal: abortController.signal,
+      onData: () => undefined,
+    });
+
+    abortController.abort();
+    await expect(command).rejects.toThrow("did not prove exit");
+    // The failed attempt's worker identities are rechecked, not dropped.
+    await expect(supervisor.teardownAll()).resolves.toBeUndefined();
+    expect(capturedTrees).toEqual([undefined, { descendants: [survivor], captureComplete: true }]);
+  });
 });
 
 function makePiModel(input: {

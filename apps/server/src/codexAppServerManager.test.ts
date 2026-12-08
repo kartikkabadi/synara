@@ -6968,6 +6968,39 @@ describe("CodexAppServerManager process teardown", () => {
     await manager.stopSession(threadId);
     expect(teardownProcessTree).toHaveBeenCalledTimes(1);
   });
+
+  it("serializes overlapping stop retries before checking recorded teardown", async () => {
+    const teardownProcessTree = vi.fn(async () => ({ escalated: false, signalErrors: [] }));
+    const manager = new CodexAppServerManager(undefined, {
+      teardownProcessTree,
+      inspectProcessTree: async () => ({ verified: true, survivors: [] }),
+    });
+    const threadId = asThreadId("thread-stop-serialize");
+    const context = createStopContext(threadId, 42425);
+    const survivor = { pid: 42_426, command: "worker" };
+    Object.assign(context, {
+      teardownError: new Error("Failed to prove Codex app-server process-tree exit", {
+        cause: new ProviderProcessExitUnprovenError({
+          rootPid: 42425,
+          rootExited: false,
+          remainingDescendantPids: [survivor.pid],
+          remainingDescendants: [survivor],
+          captureComplete: true,
+        }),
+      }),
+    });
+    (
+      manager as unknown as {
+        sessions: Map<ThreadId, unknown>;
+      }
+    ).sessions.set(threadId, context);
+
+    const first = manager.stopSession(threadId);
+    const second = manager.stopSession(threadId);
+    await Promise.all([first, second]);
+    // Both callers shared one retry instead of signalling the tree twice.
+    expect(teardownProcessTree).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe.skipIf(!process.env.CODEX_BINARY_PATH)("startSession live Codex resume", () => {
