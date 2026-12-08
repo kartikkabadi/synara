@@ -11,10 +11,12 @@ const keepAlive = setInterval(() => undefined, 1_000);
 const program = withDatabaseLifecycleLock(
   dbPath,
   Effect.sync(() => {
+    const pendingStatePath = `${statePath}.tmp`;
     fs.writeFileSync(
-      statePath,
+      pendingStatePath,
       JSON.stringify({ pid: process.pid, marker: process.env.SYNARA_DESKTOP_PARENT_STDIN ?? null }),
     );
+    fs.renameSync(pendingStatePath, statePath);
   }).pipe(
     Effect.andThen(Effect.never),
     Effect.ensuring(mode === "stubborn" ? Effect.never : Effect.void),
