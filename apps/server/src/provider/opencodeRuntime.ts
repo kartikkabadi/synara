@@ -138,6 +138,8 @@ interface PooledOpenCodeServer {
   exitWatchFiber: Fiber.Fiber<void, never> | null;
   /** Set when the entry was closed; a detached entry still reports a failed proof to leases. */
   closeExit?: Exit.Exit<void>;
+  /** Latest attaching session's tool-settlement check, read at teardown time. */
+  readonly settlement: { current?: (() => boolean) | undefined };
 }
 
 const OPENCODE_RUNTIME_ERROR_TAG = "OpenCodeRuntimeError";
@@ -255,6 +257,8 @@ export interface OpenCodeRuntimeShape {
     readonly isolationRootDir?: string;
     /** Provider-level settlement of tool calls and child sessions at proof time. */
     readonly isToolSettlementComplete?: () => boolean;
+    /** Identity already resolved by the acquiring caller, reused verbatim. */
+    readonly resolvedStateIdentity?: string;
   }) => Effect.Effect<OpenCodeServerProcess, OpenCodeRuntimeError, Scope.Scope>;
   readonly connectToOpenCodeServer: (input: {
     readonly binaryPath: string;
@@ -531,10 +535,11 @@ function acceptsPostExitProof(
   groupOwned: boolean,
   toolsSettled: boolean,
 ): boolean {
-  if (result.capturedBeforeRootExit !== false) return true;
   // A tool worker can live outside the server group: the stop is only proven
-  // when the provider settled every tool call and child session too.
+  // when the provider settled every tool call and child session too, even for
+  // a capture taken while the root was alive.
   if (!toolsSettled) return false;
+  if (result.capturedBeforeRootExit !== false) return true;
   if (groupOwned) return result.ownershipGroupUsed === true;
   // Windows has no group; a complete late scan that matched the recorded root
   // identity is the recoverable path (a Job object would be stronger).
@@ -1363,7 +1368,8 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
       Effect.gen(function* () {
         const runtimeScope = yield* Scope.Scope;
         const cliSpec = input.cliSpec ?? OPENCODE_CLI_SPEC;
-        const serverStateIdentity = yield* pooledServerStateIdentity(input);
+        const serverStateIdentity =
+          input.resolvedStateIdentity ?? (yield* pooledServerStateIdentity(input));
         // Pre-exit descendants retained for a teardown that may start after exit.
         const ownershipSnapshotRef = yield* Ref.make<CapturedProcessTree | null>(null);
 
@@ -1777,12 +1783,21 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           });
         }
         // Keep the readiness scan only when it completed; an incomplete scan
-        // must not discard the launch snapshot. Neither is lifetime proof alone.
-        yield* Ref.update(ownershipSnapshotRef, (current) =>
-          readinessSnapshot !== null && readinessSnapshot.captureComplete !== false
-            ? readinessSnapshot
-            : current,
-        );
+        // must not discard the launch snapshot. Merge instead of replacing so a
+        // helper that already left the parent tree stays retained.
+        yield* Ref.update(ownershipSnapshotRef, (current) => {
+          if (readinessSnapshot === null || readinessSnapshot.captureComplete === false) {
+            return current;
+          }
+          const launchDescendants = current?.descendants ?? [];
+          return {
+            ...readinessSnapshot,
+            descendants: mergeOwnedDescendants(
+              { descendants: launchDescendants, captureComplete: true },
+              readinessSnapshot.descendants,
+            ).descendants,
+          };
+        });
 
         return {
           url: readyOption.value,
@@ -1916,6 +1931,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
           // lexically can cross a symlink differently or hide a missing directory. Keep the same
           // spelling in both the pool key and spawn options, without adding filesystem work here.
           const { stateIdentitySink, ...launchInput } = input;
+          const settlement: { current?: (() => boolean) | undefined } = {
+            current: input.isToolSettlementComplete,
+          };
           const hasParentTraversal = input.cwd?.split(/[\\/]/).includes("..");
           // node:path never expands `~` the way a shell would — a literal tilde
           // ENOENTs at spawn and would pool under the wrong key.
@@ -1929,6 +1947,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
                     : resolvePath(expandHomePath(input.cwd)),
                 }
               : {}),
+            // Late-bound: a later lease on this pooled server can register its
+            // own settlement check without restarting the process.
+            isToolSettlementComplete: () => settlement.current?.() ?? true,
           };
           const key = pooledOpenCodeServerKey(pooledInput);
           const existing = pooledServers.get(key);
@@ -1936,6 +1957,9 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
             // Reuse is bound to the pooled server's real identity, not a path
             // that may have been retargeted since it launched.
             if (stateIdentitySink !== undefined) stateIdentitySink.current = existing.stateIdentity;
+            if (input.isToolSettlementComplete !== undefined) {
+              existing.settlement.current = input.isToolSettlementComplete;
+            }
             yield* cancelPooledServerIdleClose(existing);
             existing.refCount += 1;
             return existing;
@@ -1948,9 +1972,10 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               const serverScope = yield* Scope.make();
               const startedExit = yield* Effect.exit(
                 restore(
-                  startOpenCodeServerProcess(pooledInput).pipe(
-                    Effect.provideService(Scope.Scope, serverScope),
-                  ),
+                  startOpenCodeServerProcess({
+                    ...pooledInput,
+                    resolvedStateIdentity: stateIdentity,
+                  }).pipe(Effect.provideService(Scope.Scope, serverScope)),
                 ),
               );
 
@@ -1969,6 +1994,7 @@ const makeOpenCodeRuntime = (options?: OpenCodeRuntimeLiveOptions) =>
               const pooledServer: PooledOpenCodeServer = {
                 key,
                 stateIdentity,
+                settlement,
                 server: startedExit.value,
                 scope: serverScope,
                 closeOnRelease: pooledInput.poolIsolationKey !== undefined,
