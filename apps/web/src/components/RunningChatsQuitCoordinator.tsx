@@ -18,20 +18,24 @@ import { t } from "~/i18n";
 import { getConnectionClients } from "~/lib/hosts/connectionClients";
 import { readExecutionContext } from "~/lib/hosts/executionContext";
 import {
+  confirmQuitResumeCancellation,
   listRunningChatsFromDesktopStore,
   listRunningChatsForQuit,
   quitResumeContinuationPrompt,
   stopRunningChatsForQuit,
   type RunningChatQuitSummary,
 } from "~/lib/runningChatsQuitConfirmation";
-import { newCommandId } from "~/lib/utils";
+import { newCommandId, randomUUID } from "~/lib/utils";
 import { readNativeApi } from "~/nativeApi";
 import { useStore } from "~/store";
 
 import { RunningChatsQuitDialog, type RunningChatsQuitDecision } from "./RunningChatsQuitDialog";
 import { toastManager } from "./ui/toast";
 
-type QuitOrchestration = Pick<NativeApi["orchestration"], "dispatchCommand" | "prepareQuitResume">;
+type QuitOrchestration = Pick<
+  NativeApi["orchestration"],
+  "dispatchCommand" | "prepareQuitResume" | "cancelQuitResume"
+>;
 
 function showQuitInterruptFailure() {
   toastManager.add({
@@ -47,7 +51,7 @@ export function RunningChatsQuitCoordinator() {
   const [quitting, setQuitting] = useState(false);
   const pendingRequestIdRef = useRef<string | null>(null);
   const settlingRequestIdRef = useRef<string | null>(null);
-  const resumeFallbackRequestIdRef = useRef<string | null>(null);
+  const outstandingResumeRef = useRef<{ requestId: string; confirmationId: string } | null>(null);
   const getOrchestrationRef = useRef<(() => QuitOrchestration | undefined) | undefined>(undefined);
   const activeTurnsRef = useRef(new Map<string, TurnId>());
   const interruptCommandsRef = useRef(
@@ -62,6 +66,7 @@ export function RunningChatsQuitCoordinator() {
       }
       const allow = decision != null;
       const chatsToStop = allow ? chats : null;
+      const outstandingResume = outstandingResumeRef.current;
 
       const reply = (allowQuit: boolean) => {
         window.desktopBridge?.replyQuitConfirmation({
@@ -71,12 +76,13 @@ export function RunningChatsQuitCoordinator() {
         });
       };
 
-      if (!allow || chatsToStop == null || chatsToStop.length === 0) {
+      if (!allow || (chatsToStop?.length === 0 && outstandingResume === null)) {
         pendingRequestIdRef.current = null;
         setChats(null);
         reply(allow);
         return;
       }
+      if (chatsToStop == null) return;
 
       let orchestration: QuitOrchestration | undefined;
       try {
@@ -105,31 +111,49 @@ export function RunningChatsQuitCoordinator() {
 
       settlingRequestIdRef.current = requestId;
       setQuitting(true);
-      const prepareResume = decision.resume && resumeFallbackRequestIdRef.current !== requestId;
-      const stopped = stopRunningChatsForQuit({
-        chats: chatsToStop,
-        dispatchInterrupt,
-        ...(prepareResume
-          ? {
-              resume: {
-                prepare: (threadIds) =>
-                  orchestration?.prepareQuitResume({
-                    threadIds: threadIds.map((threadId) => ThreadId.makeUnsafe(threadId)),
-                    continuationPrompt: quitResumeContinuationPrompt(APP_DISPLAY_NAME),
-                  }) ?? Promise.reject(new Error("Local orchestration unavailable")),
-              },
-            }
-          : {}),
-      });
+      const stop = async () => {
+        if (
+          outstandingResume !== null &&
+          (!decision.resume || outstandingResume.requestId !== requestId)
+        ) {
+          const canceled = await confirmQuitResumeCancellation(async () =>
+            orchestration?.cancelQuitResume({ confirmationId: outstandingResume.confirmationId }),
+          );
+          if (!canceled || pendingRequestIdRef.current !== requestId) return false;
+          outstandingResumeRef.current = null;
+        }
 
-      void stopped.then((recorded) => {
+        // Once preparation is unconfirmed, retry its fallback without replacing
+        // the server record. An acknowledged cancellation permits a new intent.
+        const prepareResume = decision.resume && outstandingResumeRef.current === null;
+        return stopRunningChatsForQuit({
+          chats: chatsToStop,
+          dispatchInterrupt,
+          ...(prepareResume
+            ? {
+                resume: {
+                  prepare: (threadIds) => {
+                    if (!orchestration)
+                      return Promise.reject(new Error("Local orchestration unavailable"));
+                    const confirmationId = randomUUID();
+                    outstandingResumeRef.current = { requestId, confirmationId };
+                    return orchestration.prepareQuitResume({
+                      confirmationId,
+                      threadIds: threadIds.map((threadId) => ThreadId.makeUnsafe(threadId)),
+                      continuationPrompt: quitResumeContinuationPrompt(APP_DISPLAY_NAME),
+                    });
+                  },
+                },
+              }
+            : {}),
+        });
+      };
+
+      void stop().then((recorded) => {
         if (pendingRequestIdRef.current !== requestId) return;
         settlingRequestIdRef.current = null;
         setQuitting(false);
         if (!recorded) {
-          // A failed fallback receipt can be retried by ID. Preparing again
-          // could replace a resume record whose original reply was lost.
-          if (prepareResume) resumeFallbackRequestIdRef.current = requestId;
           showQuitInterruptFailure();
           return;
         }
@@ -151,7 +175,6 @@ export function RunningChatsQuitCoordinator() {
     return subscribe(async (request) => {
       pendingRequestIdRef.current = request.requestId;
       settlingRequestIdRef.current = null;
-      resumeFallbackRequestIdRef.current = null;
       getOrchestrationRef.current = undefined;
       interruptCommandsRef.current.clear();
       activeTurnsRef.current.clear();
@@ -174,6 +197,8 @@ export function RunningChatsQuitCoordinator() {
               controller.request(ORCHESTRATION_WS_METHODS.dispatchCommand, { command }),
             prepareQuitResume: (input) =>
               controller.request(ORCHESTRATION_WS_METHODS.prepareQuitResume, input),
+            cancelQuitResume: (input) =>
+              controller.request(ORCHESTRATION_WS_METHODS.cancelQuitResume, input),
           });
           for (const thread of snapshot.threads) {
             if (thread.latestTurn?.state === "running") {

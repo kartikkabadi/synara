@@ -151,8 +151,21 @@ export async function stopRunningChatsForQuit(
   );
 }
 
-/** Resolves true only when `run` settles successfully within `timeoutMs`. */
-async function withBoundedWait(run: () => Promise<unknown>, timeoutMs: number): Promise<boolean> {
+export function confirmQuitResumeCancellation(
+  cancel: () => Promise<{ readonly canceled: boolean } | undefined>,
+): Promise<boolean> {
+  return withBoundedWait(
+    cancel,
+    QUIT_RESUME_PREPARE_TIMEOUT_MS,
+    (result) => result?.canceled === true,
+  );
+}
+
+async function withBoundedWait<Result>(
+  run: () => Promise<Result>,
+  timeoutMs: number,
+  confirmed: (result: Result) => boolean = () => true,
+): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<false>((resolve) => {
     timer = setTimeout(() => resolve(false), timeoutMs);
@@ -161,10 +174,7 @@ async function withBoundedWait(run: () => Promise<unknown>, timeoutMs: number): 
     return await Promise.race([
       Promise.resolve()
         .then(run)
-        .then(
-          () => true,
-          () => false,
-        ),
+        .then(confirmed, () => false),
       timeout,
     ]);
   } finally {

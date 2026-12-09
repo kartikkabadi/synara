@@ -79,6 +79,7 @@ export const ORCHESTRATION_WS_METHODS = {
   listProviderDeliveryBlockers: "orchestration.listProviderDeliveryBlockers",
   reconcileProviderDelivery: "orchestration.reconcileProviderDelivery",
   prepareQuitResume: "orchestration.prepareQuitResume",
+  cancelQuitResume: "orchestration.cancelQuitResume",
   subscribeShell: "orchestration.subscribeShell",
   unsubscribeShell: "orchestration.unsubscribeShell",
   subscribeThread: "orchestration.subscribeThread",
@@ -3387,8 +3388,11 @@ export type OrchestrationReconcileProviderDeliveryResult =
  */
 export const QUIT_RESUME_MAX_THREADS = 256;
 export const QUIT_RESUME_MAX_PROMPT_CHARS = TURN_RESUME_MAX_PROMPT_CHARS;
+export const QuitResumeConfirmationId = TrimmedNonEmptyString.check(Schema.isMaxLength(128));
 
 export const OrchestrationPrepareQuitResumeInput = Schema.Struct({
+  /** Identifies a desktop quit through retries or a fallback to plain Quit. */
+  confirmationId: Schema.optionalKey(QuitResumeConfirmationId),
   threadIds: Schema.Array(ThreadId).check(
     Schema.isMinLength(1),
     Schema.isMaxLength(QUIT_RESUME_MAX_THREADS),
@@ -3404,6 +3408,16 @@ export const OrchestrationPrepareQuitResumeResult = Schema.Struct({
   recordedAt: IsoDateTime,
 });
 export type OrchestrationPrepareQuitResumeResult = typeof OrchestrationPrepareQuitResumeResult.Type;
+
+export const OrchestrationCancelQuitResumeInput = Schema.Struct({
+  confirmationId: QuitResumeConfirmationId,
+});
+export type OrchestrationCancelQuitResumeInput = typeof OrchestrationCancelQuitResumeInput.Type;
+
+export const OrchestrationCancelQuitResumeResult = Schema.Struct({
+  canceled: Schema.Literal(true),
+});
+export type OrchestrationCancelQuitResumeResult = typeof OrchestrationCancelQuitResumeResult.Type;
 
 export const OrchestrationSubscribeShellInput = Schema.Struct({});
 export type OrchestrationSubscribeShellInput = typeof OrchestrationSubscribeShellInput.Type;
@@ -3576,6 +3590,10 @@ export const OrchestrationRpcSchemas = {
   prepareQuitResume: {
     input: OrchestrationPrepareQuitResumeInput,
     output: OrchestrationPrepareQuitResumeResult,
+  },
+  cancelQuitResume: {
+    input: OrchestrationCancelQuitResumeInput,
+    output: OrchestrationCancelQuitResumeResult,
   },
   subscribeShell: {
     input: OrchestrationSubscribeShellInput,
