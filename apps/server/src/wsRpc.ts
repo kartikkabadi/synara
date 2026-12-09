@@ -1433,7 +1433,7 @@ const makeWsRpcHandlersLayer = () =>
       const mergeCleanup = yield* resolveManagedWorktreeMergeCleanup;
       const pruneManagedWorktrees = pruneProjectedArchivedManagedWorktrees({
         ...(mergeCleanup ? { mergeCleanup } : {}),
-        homeDir: config.homeDir,
+        baseDir: config.baseDir,
         worktreesDir: config.worktreesDir,
         snapshotQuery: projectionReadModelQuery,
         git,
@@ -2852,7 +2852,7 @@ const makeWsRpcHandlersLayer = () =>
                               })
                             : discardManagedWorktreeResidue({
                                 worktreesDir: config.worktreesDir,
-                                snapshotsDir: managedWorktreeSnapshotsDir(config.homeDir),
+                                snapshotsDir: managedWorktreeSnapshotsDir(config.baseDir),
                                 worktreePath: input.path,
                               }),
                       ),

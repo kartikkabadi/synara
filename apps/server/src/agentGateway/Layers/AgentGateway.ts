@@ -1184,7 +1184,7 @@ export const makeAgentGateway = Effect.gen(function* () {
           yield* Effect.forkDetach(
             pruneProjectedArchivedManagedWorktrees({
               ...(mergeCleanup ? { mergeCleanup } : {}),
-              homeDir: serverConfig.homeDir,
+              baseDir: serverConfig.baseDir,
               worktreesDir: serverConfig.worktreesDir,
               snapshotQuery,
               git,
