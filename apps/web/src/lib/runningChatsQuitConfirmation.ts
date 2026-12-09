@@ -117,8 +117,7 @@ export interface StopRunningChatsForQuitInput {
   readonly dispatchInterrupt: (threadId: string) => Promise<unknown> | unknown;
   /**
    * When set, ask the server to durably record the chats for resume (it also
-   * interrupts them) and wait — bounded — for that ack. On failure or timeout
-   * fall back to plain interrupts so quit never hangs and never double-resumes.
+   * interrupts them). On failure or timeout, wait for ordinary stop receipts.
    */
   readonly resume?: {
     readonly prepare: (threadIds: ReadonlyArray<string>) => Promise<unknown>;
@@ -126,46 +125,30 @@ export interface StopRunningChatsForQuitInput {
   };
 }
 
-export interface StopRunningChatsForQuitResult {
-  /** True when the server acknowledged the resume record (and owns the interrupts). */
-  readonly resumeRecorded: boolean;
-}
-
 /** Wait for durable command admission and leave provider teardown with the server. */
-export function recordRunningChatQuitInterrupts(
-  input: Pick<StopRunningChatsForQuitInput, "chats" | "dispatchInterrupt">,
+export async function stopRunningChatsForQuit(
+  input: StopRunningChatsForQuitInput,
 ): Promise<boolean> {
+  if (input.chats.length === 0) {
+    return true;
+  }
+
+  const resume = input.resume;
+  if (resume) {
+    const threadIds = input.chats.map((chat) => chat.id);
+    const recorded = await withBoundedWait(
+      () => resume.prepare(threadIds),
+      resume.timeoutMs ?? QUIT_RESUME_PREPARE_TIMEOUT_MS,
+    );
+    if (recorded) {
+      return true;
+    }
+  }
+
   return withBoundedWait(
     () => Promise.all(input.chats.map(async (chat) => input.dispatchInterrupt(chat.id))),
     QUIT_RESUME_PREPARE_TIMEOUT_MS,
   );
-}
-
-export async function stopRunningChatsForQuit(
-  input: StopRunningChatsForQuitInput,
-): Promise<StopRunningChatsForQuitResult> {
-  if (input.chats.length === 0) {
-    return { resumeRecorded: false };
-  }
-  const threadIds = input.chats.map((chat) => chat.id);
-
-  if (input.resume) {
-    const recorded = await withBoundedWait(
-      () => input.resume!.prepare(threadIds),
-      input.resume.timeoutMs ?? QUIT_RESUME_PREPARE_TIMEOUT_MS,
-    );
-    if (recorded) {
-      return { resumeRecorded: true };
-    }
-  }
-
-  // Fire-and-forget: the window must close as soon as the outcome is known, and an
-  // interrupt RPC against an unresponsive server could otherwise hold quit for its
-  // full transport timeout.
-  for (const threadId of threadIds) {
-    void new Promise((resolve) => resolve(input.dispatchInterrupt(threadId))).catch(() => {});
-  }
-  return { resumeRecorded: false };
 }
 
 /** Resolves true only when `run` settles successfully within `timeoutMs`. */

@@ -4,7 +4,6 @@ import {
   isRunningChatForQuit,
   listRunningChatsFromDesktopStore,
   QUIT_RESUME_PREPARE_TIMEOUT_MS,
-  recordRunningChatQuitInterrupts,
   stopRunningChatsForQuit,
 } from "./runningChatsQuitConfirmation";
 
@@ -17,7 +16,7 @@ describe("running chats quit confirmation", () => {
     const dispatchInterrupt = vi.fn((id: string) =>
       id === "second" ? pendingStop : Promise.resolve(),
     );
-    const records = recordRunningChatQuitInterrupts({
+    const records = stopRunningChatsForQuit({
       chats: [{ id: "first" }, { id: "second" }],
       dispatchInterrupt,
     });
@@ -33,7 +32,7 @@ describe("running chats quit confirmation", () => {
   it("reports an unacknowledged stop at the bounded deadline", async () => {
     vi.useFakeTimers();
     try {
-      const records = recordRunningChatQuitInterrupts({
+      const records = stopRunningChatsForQuit({
         chats: [{ id: "pending" }],
         dispatchInterrupt: () => new Promise(() => {}),
       });
@@ -76,29 +75,7 @@ describe("running chats quit confirmation", () => {
     ]);
   });
 
-  it("interrupts running chats without waiting for them to settle", async () => {
-    const interrupted: string[] = [];
-    let settleInterrupt: (() => void) | undefined;
-    const hanging = new Promise<void>((resolve) => {
-      settleInterrupt = resolve;
-    });
-
-    const stopping = stopRunningChatsForQuit({
-      chats: [{ id: "a" }, { id: "b" }],
-      dispatchInterrupt: async (threadId) => {
-        interrupted.push(threadId);
-        if (threadId === "b") {
-          await hanging;
-        }
-      },
-    });
-
-    expect(interrupted).toEqual(["a", "b"]);
-    settleInterrupt?.();
-    await stopping;
-  });
-
-  it("still returns if interrupt dispatch fails", async () => {
+  it("reports a rejected interrupt receipt", async () => {
     await expect(
       stopRunningChatsForQuit({
         chats: [{ id: "a" }],
@@ -106,7 +83,7 @@ describe("running chats quit confirmation", () => {
           throw new Error("rpc failed");
         },
       }),
-    ).resolves.toEqual({ resumeRecorded: false });
+    ).resolves.toBe(false);
   });
 
   it("lets the server record and interrupt when resume is requested", async () => {
@@ -125,7 +102,7 @@ describe("running chats quit confirmation", () => {
           },
         },
       }),
-    ).resolves.toEqual({ resumeRecorded: true });
+    ).resolves.toBe(true);
 
     expect(prepared).toEqual([["a", "b"]]);
     expect(interrupted).toEqual([]);
@@ -146,30 +123,55 @@ describe("running chats quit confirmation", () => {
           },
         },
       }),
-    ).resolves.toEqual({ resumeRecorded: false });
+    ).resolves.toBe(true);
 
     expect(interrupted).toEqual(["a"]);
   });
 
-  it("falls back to plain interrupts when recording does not ack in time, without waiting on them", async () => {
-    const interrupted: string[] = [];
+  it("waits for the fallback receipt when resume preparation is rejected", async () => {
+    const stop = Promise.withResolvers<void>();
+    const fallbackStarted = Promise.withResolvers<void>();
+    const result = stopRunningChatsForQuit({
+      chats: [{ id: "a" }],
+      dispatchInterrupt: () => {
+        fallbackStarted.resolve();
+        return stop.promise;
+      },
+      resume: {
+        prepare: () => Promise.reject(new Error("Resume record was rejected")),
+      },
+    });
 
-    await expect(
-      stopRunningChatsForQuit({
+    await fallbackStarted.promise;
+    const pending = Symbol("pending");
+    expect(await Promise.race([result, Promise.resolve(pending)])).toBe(pending);
+    stop.resolve();
+    await expect(result).resolves.toBe(true);
+  });
+
+  it("bounds how long a timed-out resume preparation and unacknowledged fallback can wait", async () => {
+    vi.useFakeTimers();
+    try {
+      const dispatchInterrupt = vi.fn(() => new Promise(() => {}));
+      const prepare = vi.fn(() => new Promise(() => {}));
+      const result = stopRunningChatsForQuit({
         chats: [{ id: "a" }],
-        dispatchInterrupt: (threadId) => {
-          interrupted.push(threadId);
-          // A hanging interrupt (unresponsive server) must not hold the quit.
-          return new Promise(() => {});
-        },
-        resume: {
-          prepare: () => new Promise(() => {}),
-          timeoutMs: 5,
-        },
-      }),
-    ).resolves.toEqual({ resumeRecorded: false });
-
-    expect(interrupted).toEqual(["a"]);
+        dispatchInterrupt,
+        resume: { prepare, timeoutMs: 5 },
+      });
+      const settled = vi.fn();
+      void result.then(settled);
+      await vi.advanceTimersByTimeAsync(4);
+      expect(prepare).toHaveBeenCalledExactlyOnceWith(["a"]);
+      expect(dispatchInterrupt).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(dispatchInterrupt).toHaveBeenCalledExactlyOnceWith("a");
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(QUIT_RESUME_PREPARE_TIMEOUT_MS);
+      await expect(result).resolves.toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("survives an interrupt dispatcher that throws synchronously", async () => {
@@ -180,7 +182,7 @@ describe("running chats quit confirmation", () => {
           throw new Error("sync failure");
         },
       }),
-    ).resolves.toEqual({ resumeRecorded: false });
+    ).resolves.toBe(false);
   });
 
   it("skips recording entirely when there is nothing running", async () => {
@@ -195,7 +197,7 @@ describe("running chats quit confirmation", () => {
           },
         },
       }),
-    ).resolves.toEqual({ resumeRecorded: false });
+    ).resolves.toBe(true);
     expect(prepared).toBe(false);
   });
 });

@@ -21,7 +21,6 @@ import {
   listRunningChatsFromDesktopStore,
   listRunningChatsForQuit,
   quitResumeContinuationPrompt,
-  recordRunningChatQuitInterrupts,
   stopRunningChatsForQuit,
   type RunningChatQuitSummary,
 } from "~/lib/runningChatsQuitConfirmation";
@@ -48,6 +47,7 @@ export function RunningChatsQuitCoordinator() {
   const [quitting, setQuitting] = useState(false);
   const pendingRequestIdRef = useRef<string | null>(null);
   const settlingRequestIdRef = useRef<string | null>(null);
+  const resumeFallbackRequestIdRef = useRef<string | null>(null);
   const getOrchestrationRef = useRef<(() => QuitOrchestration | undefined) | undefined>(undefined);
   const activeTurnsRef = useRef(new Map<string, TurnId>());
   const interruptCommandsRef = useRef(
@@ -105,25 +105,31 @@ export function RunningChatsQuitCoordinator() {
 
       settlingRequestIdRef.current = requestId;
       setQuitting(true);
-      const stopped = decision.resume
-        ? stopRunningChatsForQuit({
-            chats: chatsToStop,
-            dispatchInterrupt,
-            resume: {
-              prepare: (threadIds) =>
-                orchestration?.prepareQuitResume({
-                  threadIds: threadIds.map((threadId) => ThreadId.makeUnsafe(threadId)),
-                  continuationPrompt: quitResumeContinuationPrompt(APP_DISPLAY_NAME),
-                }) ?? Promise.reject(new Error("Local orchestration unavailable")),
-            },
-          }).then(() => true)
-        : recordRunningChatQuitInterrupts({ chats: chatsToStop, dispatchInterrupt });
+      const prepareResume = decision.resume && resumeFallbackRequestIdRef.current !== requestId;
+      const stopped = stopRunningChatsForQuit({
+        chats: chatsToStop,
+        dispatchInterrupt,
+        ...(prepareResume
+          ? {
+              resume: {
+                prepare: (threadIds) =>
+                  orchestration?.prepareQuitResume({
+                    threadIds: threadIds.map((threadId) => ThreadId.makeUnsafe(threadId)),
+                    continuationPrompt: quitResumeContinuationPrompt(APP_DISPLAY_NAME),
+                  }) ?? Promise.reject(new Error("Local orchestration unavailable")),
+              },
+            }
+          : {}),
+      });
 
       void stopped.then((recorded) => {
         if (pendingRequestIdRef.current !== requestId) return;
         settlingRequestIdRef.current = null;
         setQuitting(false);
         if (!recorded) {
+          // A failed fallback receipt can be retried by ID. Preparing again
+          // could replace a resume record whose original reply was lost.
+          if (prepareResume) resumeFallbackRequestIdRef.current = requestId;
           showQuitInterruptFailure();
           return;
         }
@@ -145,6 +151,7 @@ export function RunningChatsQuitCoordinator() {
     return subscribe(async (request) => {
       pendingRequestIdRef.current = request.requestId;
       settlingRequestIdRef.current = null;
+      resumeFallbackRequestIdRef.current = null;
       getOrchestrationRef.current = undefined;
       interruptCommandsRef.current.clear();
       activeTurnsRef.current.clear();
