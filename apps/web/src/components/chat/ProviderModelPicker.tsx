@@ -11,7 +11,7 @@ import {
 } from "@synara/contracts";
 import { resolveSelectableModel } from "@synara/shared/model";
 import * as Schema from "effect/Schema";
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
 import { type ProviderPickerKind, PROVIDER_OPTIONS } from "../../session-logic";
 import { appHistory } from "../../appNavigation";
 import {
@@ -964,6 +964,8 @@ type ProviderModelPickerProps = {
   selectedProviderInstanceId?: ProviderInstanceId;
   showProviderInstanceChoices?: boolean;
   activeProviderIconClassName?: string;
+  /** ID of visible context to announce before the selected model. */
+  triggerLabelledBy?: string;
   compact?: boolean;
   // Icon-only trigger for narrow composers; the model name moves to title/sr-only.
   hideLabel?: boolean;
@@ -981,6 +983,7 @@ type ProviderModelPickerProps = {
 
 export const ProviderModelPicker = function ProviderModelPicker(props: ProviderModelPickerProps) {
   const { t } = useTranslation();
+  const triggerLabelId = useId();
 
   const { onOpenChange, onSelectionCommitted, open } = props;
   const [uncontrolledMenuOpen, setUncontrolledMenuOpen] = useState(false);
@@ -1066,6 +1069,12 @@ export const ProviderModelPicker = function ProviderModelPicker(props: ProviderM
       compact={props.compact ?? false}
       hideLabel={props.hideLabel ?? false}
       className="text-[var(--color-text-foreground)]"
+      {...(props.triggerLabelledBy
+        ? {
+            "aria-labelledby": `${props.triggerLabelledBy} ${triggerLabelId}`,
+            labelId: triggerLabelId,
+          }
+        : {})}
       icon={
         <span className="relative flex">
           <ProviderIcon

@@ -47,6 +47,7 @@ import {
   UsageLimitRecovery,
   UsageLimitRecoverySource,
   ModelSelection,
+  ParallelRunAttempt,
   type ServerSettings,
 } from "@synara/contracts";
 import { Effect, Layer, Option, Schema, Struct } from "effect";
@@ -178,6 +179,7 @@ const ProjectionThreadDbRowSchema = ProjectionThread.mapFields(
     claudeCacheReview: Schema.optional(
       Schema.NullOr(Schema.fromJsonString(PendingClaudeCacheReview)),
     ),
+    parallelRun: Schema.optional(Schema.NullOr(Schema.fromJsonString(ParallelRunAttempt))),
     lastKnownPr: Schema.NullOr(Schema.fromJsonString(OrchestrationThreadPullRequest)),
     pullRequests: Schema.optional(PullRequestLinksJsonColumn),
     sidechatContext: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadSidechatContext))),
@@ -218,6 +220,7 @@ const ProjectionThreadShellDbRowSchema = Schema.Struct(ProjectionThreadShellFiel
     claudeCacheReview: Schema.optional(
       Schema.NullOr(Schema.fromJsonString(PendingClaudeCacheReview)),
     ),
+    parallelRun: Schema.optional(Schema.NullOr(Schema.fromJsonString(ParallelRunAttempt))),
     lastKnownPr: Schema.NullOr(Schema.fromJsonString(OrchestrationThreadPullRequest)),
     pullRequests: Schema.optional(PullRequestLinksJsonColumn),
     sidechatContext: Schema.optional(Schema.NullOr(Schema.fromJsonString(ThreadSidechatContext))),
@@ -244,6 +247,7 @@ const ProjectionManagedWorktreeThreadRowSchema = Schema.Struct({
   deletedAt: ProjectionThread.fields.deletedAt,
   worktreePath: ProjectionThread.fields.worktreePath,
   associatedWorktreePath: ProjectionThread.fields.associatedWorktreePath,
+  retainOnArchive: Schema.BooleanFromBit,
 });
 const ProjectionThreadActivityDbRowSchema = ProjectionThreadActivity.mapFields(
   Struct.assign({
@@ -1005,6 +1009,7 @@ function toProjectedThreadShellFromStoredSummary(input: {
     creationSource: threadRow.creationSource ?? null,
     sourceThreadId: threadRow.sourceThreadId ?? null,
     sourceTurnId: threadRow.sourceTurnId ?? null,
+    ...(threadRow.parallelRun ? { parallelRun: threadRow.parallelRun } : {}),
     gatewayOperationId: threadRow.gatewayOperationId ?? null,
     gatewayOperationIndex: threadRow.gatewayOperationIndex ?? null,
     subagentAgentId: threadRow.subagentAgentId ?? null,
@@ -1085,6 +1090,7 @@ function toProjectedThread(input: {
     creationSource: threadRow.creationSource ?? null,
     sourceThreadId: threadRow.sourceThreadId ?? null,
     sourceTurnId: threadRow.sourceTurnId ?? null,
+    ...(threadRow.parallelRun ? { parallelRun: threadRow.parallelRun } : {}),
     gatewayOperationId: threadRow.gatewayOperationId ?? null,
     gatewayOperationIndex: threadRow.gatewayOperationIndex ?? null,
     subagentAgentId: threadRow.subagentAgentId ?? null,
@@ -1323,6 +1329,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           creation_source AS "creationSource",
           source_thread_id AS "sourceThreadId",
           source_turn_id AS "sourceTurnId",
+          parallel_run_json AS "parallelRun",
           gateway_operation_id AS "gatewayOperationId",
           gateway_operation_index AS "gatewayOperationIndex",
           subagent_agent_id AS "subagentAgentId",
@@ -1391,6 +1398,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           creation_source AS "creationSource",
           source_thread_id AS "sourceThreadId",
           source_turn_id AS "sourceTurnId",
+          parallel_run_json AS "parallelRun",
           gateway_operation_id AS "gatewayOperationId",
           gateway_operation_index AS "gatewayOperationIndex",
           subagent_agent_id AS "subagentAgentId",
@@ -1450,7 +1458,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           archived_at AS "archivedAt",
           deleted_at AS "deletedAt",
           worktree_path AS "worktreePath",
-          associated_worktree_path AS "associatedWorktreePath"
+          associated_worktree_path AS "associatedWorktreePath",
+          parallel_run_json IS NOT NULL AS "retainOnArchive"
         FROM projection_threads
         WHERE worktree_path IS NOT NULL
            OR associated_worktree_path IS NOT NULL
@@ -2220,6 +2229,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           creation_source AS "creationSource",
           source_thread_id AS "sourceThreadId",
           source_turn_id AS "sourceTurnId",
+          parallel_run_json AS "parallelRun",
           gateway_operation_id AS "gatewayOperationId",
           gateway_operation_index AS "gatewayOperationIndex",
           subagent_agent_id AS "subagentAgentId",
@@ -2292,6 +2302,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           creation_source AS "creationSource",
           source_thread_id AS "sourceThreadId",
           source_turn_id AS "sourceTurnId",
+          parallel_run_json AS "parallelRun",
           gateway_operation_id AS "gatewayOperationId",
           gateway_operation_index AS "gatewayOperationIndex",
           subagent_agent_id AS "subagentAgentId",
@@ -2784,6 +2795,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           creation_source AS "creationSource",
           source_thread_id AS "sourceThreadId",
           source_turn_id AS "sourceTurnId",
+          parallel_run_json AS "parallelRun",
           gateway_operation_id AS "gatewayOperationId",
           gateway_operation_index AS "gatewayOperationIndex",
           subagent_agent_id AS "subagentAgentId",
@@ -3856,6 +3868,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               deletedAt: row.deletedAt ?? null,
               worktreePath: row.worktreePath ?? null,
               associatedWorktreePath: row.associatedWorktreePath ?? null,
+              retainOnArchive: row.retainOnArchive,
             }),
           ),
         ),
