@@ -1648,6 +1648,7 @@ export interface NativeApi {
      * than failing — an expired session is a state, not an error.
      */
     status: () => Promise<AccountStatus>;
+    recordOpening: () => Promise<void>;
     billingStatus: () => Promise<AccountBillingStatus>;
     billingCheckout: (input: AccountBillingCheckoutRequest) => Promise<AccountBillingRedirect>;
     billingPortal: () => Promise<AccountBillingRedirect>;
