@@ -27,6 +27,7 @@ import {
   WS_QUIT_RESUME_CANCEL_CAPABILITY,
   WS_GIT_ACTION_RECOVERY_CAPABILITY,
   WS_SERVER_RUNTIME_STATUS_CAPABILITY,
+  WS_MATES_CAPABILITY,
   WsCompatibilityError,
   WsOrchestrationDispatchCommandRpc,
   WsRpcError,
@@ -65,6 +66,7 @@ import {
   WsTransport,
   RemoteConnectionUnavailableError,
   WsTransportRequestInterruptedError,
+  matesRefusalForHost,
   type WsThreadStreamFailure,
 } from "./wsTransport";
 import {
@@ -4626,3 +4628,22 @@ it.each(["accepted", "rejected", "typed-error"] as const)(
     }
   },
 );
+
+describe("matesRefusalForHost", () => {
+  it("refuses mates.* locally on a host that does not advertise SynMate", () => {
+    const refusal = matesRefusalForHost("mates.list", ["rpc.typed-errors"]);
+    expect(refusal).toMatchObject({
+      _tag: "WsRpcError",
+      code: "FEATURE_UNAVAILABLE",
+      retryable: false,
+      message: "Mates aren't available on this host.",
+    });
+    expect(matesRefusalForHost("mates.subscribe", undefined)?.code).toBe("FEATURE_UNAVAILABLE");
+  });
+
+  it("lets mates.* through to a host with SynMate and never touches other methods", () => {
+    expect(matesRefusalForHost("mates.list", [WS_MATES_CAPABILITY])).toBeNull();
+    expect(matesRefusalForHost(WS_METHODS.serverGetConfig, [])).toBeNull();
+    expect(matesRefusalForHost("matesLike.list", undefined)).toBeNull();
+  });
+});
