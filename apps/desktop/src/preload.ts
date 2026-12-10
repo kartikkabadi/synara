@@ -421,6 +421,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     };
   },
   setMenuShortcuts: (shortcuts) => ipcRenderer.invoke(IPC.setMenuShortcuts, shortcuts),
+  setAttentionBadgeCount: (count) => ipcRenderer.send(IPC.setAttentionBadgeCount, count),
   onQuitConfirmationRequest: (listener) =>
     subscribeQuitConfirmation(IPC.quitConfirmationRequest, listener),
   replyQuitConfirmation: (response) => {
@@ -451,13 +452,6 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     return () => {
       ipcRenderer.removeListener(IPC.zoomFactorChanged, wrappedListener);
     };
-  },
-  beta: {
-    getState: () => ipcRenderer.invoke(IPC.beta.getState),
-    install: () => ipcRenderer.invoke(IPC.beta.install),
-    launch: () => ipcRenderer.invoke(IPC.beta.launch),
-    importAndLaunch: () => ipcRenderer.invoke(IPC.beta.importAndLaunch),
-    leave: (input: { readonly moveToTrash: boolean }) => ipcRenderer.invoke(IPC.beta.leave, input),
   },
   getUpdateState: () => ipcRenderer.invoke(IPC.updateGetState),
   checkForUpdates: () => ipcRenderer.invoke(IPC.updateCheck),
