@@ -6,7 +6,7 @@ inputs:
     description: Install the Electron runtime binary.
     default: "false"
   scope:
-    description: "Install scope: full, static (root and scripts), runtime (all except marketing), web (root and web), or server (root, CLI, Desktop and analytics)."
+    description: "Install scope: full, static (root and scripts), runtime (all except marketing), web (root and web), or server (root, CLI, Desktop and analytics); acceptance adds the acceptance harness."
     default: "full"
   turbo:
     description: Restore Turbo build artifacts for jobs that use Turbo; pushes to main also save them.
@@ -31,11 +31,11 @@ runs:
         ELECTRON: ${{ inputs.electron }}
       run: |
         case "$WORKSPACE_SCOPE" in
-          full|static|runtime|web|server) ;;
+          full|static|runtime|web|server|acceptance) ;;
           *) echo "::error::Unknown workspace scope: $WORKSPACE_SCOPE"; exit 1 ;;
         esac
-        if [ "$ELECTRON" = "true" ] && [ "$WORKSPACE_SCOPE" != "full" ] && [ "$WORKSPACE_SCOPE" != "runtime" ] && [ "$WORKSPACE_SCOPE" != "server" ]; then
-          echo "::error::Electron requires a full, runtime, or server install."
+        if [ "$ELECTRON" = "true" ] && [ "$WORKSPACE_SCOPE" != "full" ] && [ "$WORKSPACE_SCOPE" != "runtime" ] && [ "$WORKSPACE_SCOPE" != "server" ] && [ "$WORKSPACE_SCOPE" != "acceptance" ]; then
+          echo "::error::Electron requires a full, runtime, server, or acceptance install."
           exit 1
         fi
 
@@ -52,7 +52,7 @@ runs:
 
     - name: Fingerprint dependency inputs
       id: modules-key
-      if: ${{ runner.os != 'Windows' && (inputs.scope == 'full' || inputs.scope == 'web' || inputs.scope == 'server') }}
+      if: ${{ runner.os != 'Windows' && (inputs.scope == 'full' || inputs.scope == 'web' || inputs.scope == 'server' || inputs.scope == 'acceptance') }}
       shell: bash
       run: |
         fingerprint="$(node scripts/ci-install-key.ts)"
@@ -73,7 +73,7 @@ runs:
     # One job per exact key sets save-modules to seed the archive after a miss.
     - name: Restore node_modules
       id: modules
-      if: ${{ runner.os != 'Windows' && (inputs.scope == 'full' || inputs.scope == 'web' || inputs.scope == 'server') }}
+      if: ${{ runner.os != 'Windows' && (inputs.scope == 'full' || inputs.scope == 'web' || inputs.scope == 'server' || inputs.scope == 'acceptance') }}
       uses: actions/cache/restore@v5
       with:
         path: |
@@ -202,12 +202,13 @@ runs:
           web) bun install --frozen-lockfile --filter './' --filter '@synara/web' --concurrent-scripts=1 ;;
           # The server host-usage tests import the Desktop relay and analytics Worker.
           server) bun install --frozen-lockfile --filter './' --filter '@synara/cli' --filter '@synara/desktop' --filter '@synara/analytics' --concurrent-scripts=1 ;;
+          acceptance) bun install --frozen-lockfile --filter './' --filter '@synara/cli' --filter '@synara/desktop' --filter '@synara/analytics' --filter '@synara/acceptance' --concurrent-scripts=1 ;;
         esac
 
     # The packed Electron runtime has a separate cache. Save dependencies
-    # before extracting it so Server and Desktop can share the same archive.
+    # before extracting it so the runtime never enters the node_modules archive.
     - name: Save node_modules
-      if: ${{ runner.os != 'Windows' && (inputs.scope == 'full' || inputs.scope == 'web' || inputs.scope == 'server') && inputs.save-modules == 'true' && steps.modules.outputs.cache-hit != 'true' }}
+      if: ${{ runner.os != 'Windows' && (inputs.scope == 'full' || inputs.scope == 'web' || inputs.scope == 'server' || inputs.scope == 'acceptance') && inputs.save-modules == 'true' && steps.modules.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v5
       with:
         path: |

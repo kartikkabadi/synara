@@ -89,8 +89,11 @@ test("no lane waits on another; each detects docs-only changes before any work",
         assert.ok(String(steps.find((other) => other.id === step.wait)?.if).startsWith(condition));
         continue;
       }
+      const stepCondition = String(step.if).replaceAll(/\s+/g, " ");
+      const artifactUpload = step.uses?.startsWith("actions/upload-artifact@") === true;
       assert.ok(
-        String(step.if).replaceAll(/\s+/g, " ").startsWith(condition),
+        stepCondition.startsWith(condition) ||
+          (artifactUpload && stepCondition.startsWith(`always() && ${condition}`)),
         `${name}: ${step.name}`,
       );
     }
@@ -294,7 +297,7 @@ test("caches restore in every consumer and save from one owner per key", () => {
   const modulesKey =
     "${{ runner.os }}-${{ runner.arch }}-bun-modules-v3-electron-false-${{ inputs.scope != 'full' && format('{0}-', inputs.scope) || '' }}${{ steps.modules-key.outputs.fingerprint }}";
   const modulesConsumers =
-    "runner.os != 'Windows' && (inputs.scope == 'full' || inputs.scope == 'web' || inputs.scope == 'server')";
+    "runner.os != 'Windows' && (inputs.scope == 'full' || inputs.scope == 'web' || inputs.scope == 'server' || inputs.scope == 'acceptance')";
   // The Bun package archive shared the modules hash, so it missed whenever it was needed.
   assert.ok(!setup.includes("~/.bun/install/cache"));
   const fingerprint = steps["Fingerprint dependency inputs"];
@@ -329,18 +332,18 @@ test("caches restore in every consumer and save from one owner per key", () => {
   );
   const actionDefault = setup.split("  save-modules:\n")[1].split("\n\n")[0];
   assert.ok(actionDefault.includes('default: "false"'), "restore-only unless a job opts in");
-  // Typecheck owns the full key. The Web and Server matrix
-  // entries below each nominate one owner for their own key.
+  // Typecheck owns the full key, Desktop Build owns the acceptance key,
+  // and the Web and Server matrix entries below each nominate one owner for their own key.
   const savers = Object.entries(jobs)
     .filter(([, job]) => job.steps.some((step) => step.with?.["save-modules"] === "true"))
     .map(([name]) => name);
-  assert.deepEqual(savers, ["static-typecheck"]);
+  assert.deepEqual(savers, ["static-typecheck", "build"]);
   const desktopSetup = jobs.build.steps.find(
     (step) => step.uses === "./.github/actions/setup-workspace",
   );
-  assert.equal(desktopSetup.with.scope, "server");
+  assert.equal(desktopSetup.with.scope, "acceptance");
   assert.equal(desktopSetup.with.electron, "true");
-  assert.equal(desktopSetup.with["save-modules"], undefined);
+  assert.equal(desktopSetup.with["save-modules"], "true");
   const unitSetup = jobs.unit.steps.find(
     (step) => step.uses === "./.github/actions/setup-workspace",
   );

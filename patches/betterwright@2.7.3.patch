@@ -98,18 +98,19 @@ index 429dc05..7e53848 100644
 diff --git a/package.json b/package.json
 --- a/package.json
 +++ b/package.json
-@@ -8,6 +8,11 @@
-   "main": "dist/src/index.js",
-   "types": "types/index.d.ts",
+@@ -8,7 +8,12 @@
    "exports": {
+     "./capture": {
+       "types": "./types/capture.d.ts",
+       "import": "./dist/src/vault-capture.js",
+       "default": "./dist/src/vault-capture.js"
+     },
 +    "./guard-proxy": {
 +      "types": "./types/guard-proxy.d.ts",
 +      "import": "./dist/src/guard-proxy.js",
 +      "default": "./dist/src/guard-proxy.js"
 +    },
-     "./capture": {
-       "types": "./types/capture.d.ts",
-       "import": "./dist/src/vault-capture.js",
+     "./electron": {
 diff --git a/types/guard-proxy.d.ts b/types/guard-proxy.d.ts
 new file mode 100644
 --- /dev/null

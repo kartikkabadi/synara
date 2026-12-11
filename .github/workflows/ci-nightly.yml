@@ -53,3 +53,43 @@ jobs:
         continue-on-error: true
         timeout-minutes: 10
         run: bun run --cwd apps/web test:browser:geometry
+
+  acceptance:
+    name: Electron Acceptance Matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          scope: "acceptance"
+          electron: "true"
+          turbo: "true"
+
+      - name: Configure Electron sandbox helper
+        run: |
+          sandbox_helper="$(node -p "require('node:path').join(require('node:path').dirname(require('./apps/desktop/node_modules/electron')), 'chrome-sandbox')")"
+          sudo chown root:root "$sandbox_helper"
+          sudo chmod 4755 "$sandbox_helper"
+
+      - name: Build desktop pipeline
+        run: bun run build:desktop
+
+      - name: Run full deterministic Electron acceptance matrix
+        timeout-minutes: 25
+        run: bun run --cwd apps/acceptance test:all
+
+      - name: Upload acceptance traces
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: electron-acceptance-results
+          path: apps/acceptance/.e2e
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: ignore

@@ -1,0 +1,29 @@
+{
+  "name": "@synara/acceptance",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:electron": "E2E_TELEMETRY_DISABLED=1 xvfb-run -a e2e run --target electron --reporter list,junit",
+    "test:pr": "E2E_TELEMETRY_DISABLED=1 xvfb-run -a e2e run tests/shell.e2e.ts tests/projects.e2e.ts tests/provider-edge-cases.e2e.ts tests/thread-workflows.e2e.ts --workers 3 --reporter list,junit",
+    "test:providers": "E2E_TELEMETRY_DISABLED=1 xvfb-run -a e2e run tests/providers.e2e.ts --workers 3 --reporter list,junit",
+    "test:ui": "E2E_TELEMETRY_DISABLED=1 xvfb-run -a e2e run tests/ui-surfaces.e2e.ts --workers 3 --reporter list,junit",
+    "test:all": "E2E_TELEMETRY_DISABLED=1 xvfb-run -a e2e run --workers 3 --reporter list,junit"
+  },
+  "dependencies": {
+    "@e2e-dev/core": "0.26.1",
+    "@e2e-dev/electron": "0.1.1",
+    "@synara/contracts": "workspace:*",
+    "e2e": "0.26.1",
+    "electron": "43.8.12",
+    "opencode-ai": "1.19.6",
+    "ws": "^8.21.0"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:",
+    "@types/node": "catalog:",
+    "@types/ws": "^8.5.13",
+    "typescript": "catalog:"
+  }
+}

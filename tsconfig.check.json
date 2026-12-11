@@ -5,6 +5,9 @@
       "path": "apps/analytics"
     },
     {
+      "path": "apps/acceptance"
+    },
+    {
       "path": "apps/api"
     },
     {
