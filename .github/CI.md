@@ -130,8 +130,8 @@ workflow recovery. The nightly job runs every acceptance test;
 `bun run --cwd apps/acceptance test:all` runs it locally. The acceptance control
 snapshots deliberately freeze accessible named controls across the shell,
 settings and primary/library surfaces; update them only as part of an intentional
-UI change. On the development VM, the 17-test pull-request lane took 58.11 s
-inside e2e (59.46 s wall clock) with three workers; the 68-test full
+UI change. On the development VM, the 17-test pull-request lane took 77.73 s
+inside e2e (79.00 s wall clock) with three workers; the 68-test full
 matrix took 234.78 s inside e2e (236.29 s wall clock). Pull-request and nightly
 lanes upload `.e2e` reports and retained failure traces as hidden-file artifacts.
 The first hosted acceptance measurements must recalibrate the Desktop Build
