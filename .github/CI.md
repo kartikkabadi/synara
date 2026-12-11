@@ -47,7 +47,7 @@ Browser (chat-follow)         135   226   253      285       35
 Browser (chat-projects)       175   250   267      315       35
 Browser (chat-workflows)      174   258   356      405       35
 Browser (components, each)    178   261   288      330       35
-Desktop Build                 120   196   254      285       35
+Desktop Build                 120   196   254      390       35
 Windows Process Regression    104   150   171      195       35
 ```
 
@@ -117,14 +117,34 @@ sending synthetic input. Run it locally with
 from an unlocked graphical session. It does not certify physical keyboard or IME
 delivery on macOS or Windows.
 
+The same lane runs the deterministic pull-request Electron acceptance suite in
+`apps/acceptance` after the desktop pipeline exists. These tests launch the real
+built Electron application under Xvfb in isolated homes and exercise cold boot,
+local project creation, Codex protocol turns, command/file work, approvals,
+failure, usage-limit and interruption behavior through executable-level provider
+boundaries. They do not use model-backed semantic steps and need no model key.
+The exhaustive provider, settings, GitHub, task, automation, thread-workflow and
+control-inventory matrix runs in the nightly `Electron Acceptance Matrix` job;
+the smaller pull-request lane covers boot, projects, Codex edge cases and thread
+workflow recovery. The nightly job runs every acceptance test;
+`bun run --cwd apps/acceptance test:all` runs it locally. The acceptance control
+snapshots deliberately freeze accessible named controls across the shell,
+settings and primary/library surfaces; update them only as part of an intentional
+UI change. On the development VM, the 17-test pull-request lane took 58.11 s
+inside e2e (59.46 s wall clock) with three workers; the 68-test full
+matrix took 234.78 s inside e2e (236.29 s wall clock). Pull-request and nightly
+lanes upload `.e2e` reports and retained failure traces as hidden-file artifacts.
+The first hosted acceptance measurements must recalibrate the Desktop Build
+budget because local VM timing is not a substitute for `ci-audit.mjs`.
+
 Windows checks are grouped by package, removing six separate Vitest startups
 while keeping the same runtime, lifecycle and migration test files. The credential
 reader's filtered compilation test and native Bun PTY probe remain separate.
 
 ## Install scopes and caches
 
-The shared setup action defaults to `full`. Typecheck, Core Unit, and Desktop
-Build install the entire workspace. Other jobs select the dependencies they use.
+The shared setup action defaults to `full`. Typecheck and Core Unit install the
+entire workspace. Other jobs select the dependencies they use.
 
 - `static`: root and `@synara/scripts`, including its workspace dependencies.
   Identity, Windows boundary, formatting, lint, release smoke and CI contract
@@ -135,8 +155,11 @@ Build install the entire workspace. Other jobs select the dependencies they use.
   dependencies, for Web Unit and the six stable Browser jobs.
 - The `server` scope installs the root, `@synara/cli`, `@synara/desktop` and
   `@synara/analytics`, including their Web and other workspace dependencies,
-  for the three server unit shards and Desktop Build. The server host-usage
-  tests import the Desktop relay and analytics Worker.
+  for the three server unit shards. The server host-usage tests import the
+  Desktop relay and analytics Worker.
+- The `acceptance` scope is the server scope plus `@synara/acceptance` and its
+  e2e/OpenCode dependencies. Desktop Build and the nightly acceptance matrix use
+  it because the acceptance runner launches the built desktop/server product.
 - Native release artifact builders exclude marketing with `--ignore-scripts`
   exactly as before. macOS device jobs select `@synara/scripts`, retaining their
   existing `--ignore-scripts`, Xcode pairs, probe, simulator smoke and diagnostics.
@@ -144,7 +167,7 @@ Build install the entire workspace. Other jobs select the dependencies they use.
   `@synara/cli` with `--ignore-scripts`. The smoke also imports the server's
   supervised process teardown, so `@synara/scripts` alone cannot resolve `effect`.
 
-The `full`, `web`, and `server` scopes use separate exact `node_modules` keys.
+The `full`, `web`, `server`, and `acceptance` scopes use separate exact `node_modules` keys.
 The install fingerprint includes the Node ABI, Bun configuration, manifests,
 dependency resolutions and patch inputs. A release-only version bump leaves
 the fingerprint stable because workspace links read the current checkout's
@@ -161,7 +184,7 @@ Bun package cache on the hosted checkout's drive so Bun can hardlink package
 files. Each archive has one writer after a miss. Typecheck owns the full
 Linux key, Web Unit owns the Web key, server shard 1/3 owns the server key,
 and the macOS editor integration job owns its macOS key. Desktop Build
-restores the server archive and extracts Electron from its separate runtime
+restores the acceptance archive and extracts Electron from its separate runtime
 cache after the frozen install. A cache miss still installs dependencies.
 Frozen installation and lifecycle patches run on cache hits. Every scope uses
 `--concurrent-scripts=1` to serialize the workspace `prepare` hooks that patch

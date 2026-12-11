@@ -55,3 +55,6 @@ __screenshots__/
 
 # Local Cloudflare deployment bundles and source maps.
 .wrangler/
+
+# Acceptance runner output
+apps/acceptance/.e2e/

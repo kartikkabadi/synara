@@ -10,6 +10,7 @@ import { Readable, Writable } from "node:stream";
 import * as OfficialAcp from "@agentclientprotocol/sdk";
 import * as Effect from "effect/Effect";
 import type * as AcpSchema from "@agentclientprotocol/sdk";
+import { z } from "zod";
 
 const requestLogPath = process.env.SYNARA_ACP_REQUEST_LOG_PATH;
 const exitLogPath = process.env.SYNARA_ACP_EXIT_LOG_PATH;
@@ -21,6 +22,7 @@ const emitUpstreamAssistantMessageIds =
 const emitReasoningThenToolCall = process.env.SYNARA_ACP_EMIT_REASONING_THEN_TOOL_CALL === "1";
 const emitGenericToolPlaceholders = process.env.SYNARA_ACP_EMIT_GENERIC_TOOL_PLACEHOLDERS === "1";
 const emitAskQuestion = process.env.SYNARA_ACP_EMIT_ASK_QUESTION === "1";
+const hangPromptUntilCancel = process.env.SYNARA_ACP_HANG_PROMPT_UNTIL_CANCEL === "1";
 const emitDevinTaskReplay = process.env.SYNARA_ACP_DEVIN_TASK_REPLAY === "1";
 const failSessionNewOnce = process.env.SYNARA_ACP_FAIL_SESSION_NEW_ONCE === "1";
 const failSetConfigOption = process.env.SYNARA_ACP_FAIL_SET_CONFIG_OPTION === "1";
@@ -35,6 +37,11 @@ const supportsSessionLoad = process.env.SYNARA_ACP_SUPPORT_SESSION_LOAD !== "0";
 const supportsSessionFork = process.env.SYNARA_ACP_SUPPORT_SESSION_FORK === "1";
 const emitAvailableCommands = process.env.SYNARA_ACP_EMIT_AVAILABLE_COMMANDS === "1";
 const advertiseAuthMethods = process.env.SYNARA_ACP_ADVERTISE_AUTH_METHODS === "1";
+const configuredAuthMethods = (process.env.SYNARA_ACP_AUTH_METHODS ?? "")
+  .split(",")
+  .map((entry) => entry.trim())
+  .filter((entry) => entry.length > 0)
+  .map((id) => ({ id, name: id }));
 const requireAuthForSession = process.env.SYNARA_ACP_REQUIRE_AUTH_FOR_SESSION === "1";
 const emitOrphanUpdate = process.env.SYNARA_ACP_EMIT_ORPHAN_UPDATE === "1";
 const orphanUpdateDelayMs = Number(process.env.SYNARA_ACP_ORPHAN_UPDATE_DELAY_MS || "0");
@@ -59,6 +66,7 @@ let authenticated = false;
 let currentModeId = "ask";
 let currentModelId = "default";
 let parameterizedModelPicker = false;
+const configuredModelOptions = JSON.parse(process.env.SYNARA_ACP_MODEL_OPTIONS ?? "[]");
 let currentReasoning = "medium";
 let currentContext = "272k";
 let currentFast = false;
@@ -70,7 +78,9 @@ function logExit(reason: string): void {
   if (!exitLogPath) {
     return;
   }
-  appendFileSync(exitLogPath, `${reason}\n`, "utf8");
+  try {
+    appendFileSync(exitLogPath, `${reason}\n`, "utf8");
+  } catch {}
 }
 
 process.once("SIGTERM", () => {
@@ -113,6 +123,7 @@ function configOptions(): Array<AcpSchema.SessionConfigOption> {
           { value: "composer-2", name: "Composer 2" },
           { value: "gpt-5.4", name: "GPT-5.4" },
           { value: "claude-opus-4-6", name: "Opus 4.6" },
+          ...configuredModelOptions,
         ],
       },
     ];
@@ -213,12 +224,18 @@ function configOptions(): Array<AcpSchema.SessionConfigOption> {
         { value: "composer-2", name: "Composer 2" },
         { value: "composer-2[fast=true]", name: "Composer 2 Fast" },
         { value: "gpt-5.3-codex[reasoning=medium,fast=false]", name: "Codex 5.3" },
+        ...configuredModelOptions,
       ],
     },
   ];
 }
 
 const availableModes: Array<AcpSchema.SessionMode> = [
+  {
+    id: "default",
+    name: "Default",
+    description: "Use the provider default permission mode",
+  },
   {
     id: "ask",
     name: "Ask",
@@ -353,12 +370,15 @@ app.onRequest(OfficialAcp.methods.agent.initialize, ({ params: request }) =>
             ...(supportsSessionFork ? { fork: {} } : {}),
           },
         },
-        authMethods: advertiseAuthMethods
-          ? [{ id: "test-key", name: "Test Key" }]
-          : [
-              { id: "device-pairing", name: "Device Pairing" },
-              { id: "factory-api-key", name: "Factory API Key" },
-            ],
+        authMethods:
+          configuredAuthMethods.length > 0
+            ? configuredAuthMethods
+            : advertiseAuthMethods
+              ? [{ id: "test-key", name: "Test Key" }]
+              : [
+                  { id: "device-pairing", name: "Device Pairing" },
+                  { id: "factory-api-key", name: "Factory API Key" },
+                ],
       };
     }),
   ),
@@ -524,6 +544,32 @@ app.onRequest(OfficialAcp.methods.agent.session.resume, () => ({
   ...(legacyModesOnly ? {} : { configOptions: configOptions() }),
 }));
 
+app.onRequest("cursor/list_available_models", z.unknown(), () => {
+  const modelOption = configOptions().find(
+    (option) => option.id === "model" && option.type === "select",
+  );
+  if (!modelOption || modelOption.type !== "select") {
+    return { models: [] };
+  }
+  const previousModelId = currentModelId;
+  try {
+    return {
+      models: modelOption.options
+        .flatMap((option) => ("options" in option ? option.options : [option]))
+        .map((option) => {
+          currentModelId = option.value;
+          return {
+            value: option.value,
+            name: option.name,
+            configOptions: configOptions(),
+          };
+        }),
+    };
+  } finally {
+    currentModelId = previousModelId;
+  }
+});
+
 app.onRequest(OfficialAcp.methods.agent.session.fork, () => {
   if (rejectForkDuringLoadReplay && pendingLoadReplayUpdates > 0) {
     throw new OfficialAcp.RequestError(-32603, "Fork arrived before load replay settled.");
@@ -536,7 +582,6 @@ app.onRequest(OfficialAcp.methods.agent.session.fork, () => {
 });
 
 app.onRequest(OfficialAcp.methods.agent.session.setMode, ({ params }) => {
-  if (!legacyModesOnly) throw OfficialAcp.RequestError.methodNotFound("session/set_mode");
   if (params.sessionId !== sessionId || !availableModes.some((mode) => mode.id === params.modeId)) {
     throw OfficialAcp.RequestError.invalidParams(params, "Unknown legacy session or mode");
   }
@@ -784,6 +829,14 @@ app.onRequest(OfficialAcp.methods.agent.session.prompt, ({ client: context, para
           },
         });
 
+        yield* client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "reasoned tool completed" },
+          },
+        });
+
         return { stopReason: "end_turn" };
       }
 
@@ -907,6 +960,21 @@ app.onRequest(OfficialAcp.methods.agent.session.prompt, ({ client: context, para
         return { stopReason: "end_turn" };
       }
 
+      if (hangPromptUntilCancel) {
+        yield* client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "waiting for cancellation" },
+          },
+        });
+        while (!cancelledSessions.has(requestedSessionId)) {
+          yield* Effect.sleep(50);
+        }
+        cancelledSessions.delete(requestedSessionId);
+        return { stopReason: "cancelled" as const };
+      }
+
       if (emitAskQuestion) {
         yield* client.extRequest("cursor/ask_question", {
           toolCallId: "ask-question-tool-call-1",
@@ -1003,4 +1071,8 @@ app.onRequest(
 
 const output = Writable.toWeb(process.stdout) as WritableStream<Uint8Array>;
 const connection = app.connect(OfficialAcp.ndJsonStream(output, requestInput()));
+void connection.closed.then(() => {
+  logExit("transport-closed");
+  process.exit(0);
+});
 await connection.closed;

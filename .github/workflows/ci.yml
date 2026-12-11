@@ -416,7 +416,7 @@ jobs:
   build:
     name: Desktop Build
     runs-on: ubuntu-24.04
-    timeout-minutes: 7
+    timeout-minutes: 8
     outputs:
       code: ${{ steps.changes.outputs.code }}
     steps:
@@ -437,7 +437,8 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         uses: ./.github/actions/setup-workspace
         with:
-          scope: "server"
+          scope: "acceptance"
+          save-modules: "true"
           electron: "true"
           turbo: "true"
           web-transform-cache: desktop-production
@@ -486,13 +487,27 @@ jobs:
           test -f apps/desktop/dist-electron/preload.js
           grep -nE "desktopBridge|getWsUrl|PICK_FOLDER_CHANNEL|wsUrl" apps/desktop/dist-electron/preload.js
 
+      - name: Run deterministic Electron acceptance tests
+        if: steps.changes.outputs.code == 'true'
+        run: bun run --cwd apps/acceptance test:pr
+
+      - name: Upload acceptance traces
+        if: always() && steps.changes.outputs.code == 'true'
+        uses: actions/upload-artifact@v5
+        with:
+          name: electron-acceptance-pr-results
+          path: apps/acceptance/.e2e
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: ignore
+
       - name: Verify server performance budgets
         if: steps.changes.outputs.code == 'true'
         run: node scripts/check-server-perf-budgets.ts
 
       - name: Enforce job budget
         env:
-          CI_JOB_BUDGET_SECONDS: "285"
+          CI_JOB_BUDGET_SECONDS: "390"
         run: node .github/scripts/job-budget.mjs
 
   # Aggregate only: no checkout, install, build or test execution.
