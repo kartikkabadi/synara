@@ -69,7 +69,7 @@ describe("ComputerSpaceBroker", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it("refuses current, unproven and unsupported Space identities", async () => {
+  it("refuses current or unproven Spaces and fullscreen without a window", async () => {
     const { broker, set } = setup();
     await expect(broker.reserve(owner, 1, [1])).rejects.toMatchObject({
       code: "computer_space_current",
@@ -84,7 +84,10 @@ describe("ComputerSpaceBroker", () => {
         windows: [window],
       });
       await expect(broker.reserve(owner, 2, [2])).rejects.toMatchObject({
-        code: "computer_space_identity_unproven",
+        code:
+          patch.kind === "fullscreen"
+            ? "computer_space_window_not_selected"
+            : "computer_space_identity_unproven",
       });
     }
   });

@@ -78,7 +78,13 @@ import {
   currentComputerCall,
   timedComputerLeg,
 } from "./computerCallContext.ts";
-import { rectContainsPoint, rectsOverlap } from "./computerGeometry.ts";
+import {
+  type ObservedWindowBounds,
+  rectContainsPoint,
+  rectsOverlap,
+  sameDisplayIds,
+  sameRect,
+} from "./computerGeometry.ts";
 import { jpegDimensions } from "../jpegHeader.ts";
 import { pngDimensions } from "../pngHeader.ts";
 import {
@@ -166,8 +172,20 @@ function rect(value: unknown): ComputerRect {
     );
   return bounds;
 }
-const sameRect = (a: ComputerRect, b: ComputerRect) =>
-  a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+function displayIds(value: unknown): readonly number[] | undefined {
+  if (value === undefined) return undefined;
+  if (
+    !Array.isArray(value) ||
+    value.length > COMPUTER_WINDOW_LIST_MAX_LENGTH ||
+    !value.every((id) => Number.isSafeInteger(id) && id > 0 && id <= 0xffff_ffff)
+  )
+    throw new CuaActionError(
+      "Invalid window display identity.",
+      "not-dispatched",
+      "stale_geometry",
+    );
+  return value.toSorted((a, b) => a - b);
+}
 /**
  * The driver's proof a visibility mutation landed: `effect: confirmed` backed
  * by a `value_readback` evidence row — the AXMinimized/isHidden re-read the
@@ -324,7 +342,14 @@ export class CuaComputerBackend implements ComputerBackend {
   }
   private readonly endpoint: string | undefined;
   private readonly capability: string | undefined;
-  private windows: readonly ComputerWindow[] = [];
+  private windowRows: readonly ComputerWindow[] = [];
+
+  // The native inventory is cached. The agent's selection can change between reads.
+  private get windows(): readonly ComputerWindow[] {
+    const aimed = this.aimedWindowId;
+    if (aimed === undefined) return this.windowRows;
+    return this.windowRows.map((row) => (row.id === aimed ? { ...row, focused: true } : row));
+  }
   private windowListIncomplete = false;
   private size: ComputerScreenSize = { width: 1, height: 1 };
   private permissions: ComputerPermission[] = [];
@@ -343,7 +368,7 @@ export class CuaComputerBackend implements ComputerBackend {
   private snapshotAt = 0;
   private hadMissingPermissions = false;
   private snapshot: Promise<void> | undefined;
-  private selectedWindow: string | undefined;
+  private selectedWindow: { id: string; task?: CuaComputerTask } | undefined;
   private readonly elementTokens = new WeakMap<ComputerUiNode, string>();
   /**
    * The AX action names the element advertised in the snapshot that produced
@@ -366,7 +391,7 @@ export class CuaComputerBackend implements ComputerBackend {
    * child node alive for the WeakMap token lookups.
    */
   private readonly recentTrees = new Map<string, { at: number; root: ComputerUiNode }>();
-  private readonly observedGeometry = new Map<string, ComputerRect>();
+  private readonly observedGeometry = new Map<string, ObservedWindowBounds>();
   private readonly stills: StillFramePublisher;
   private desktopEpoch: number | undefined;
   // Distinguishes delayed replies from a host whose epoch already reset.
@@ -911,15 +936,18 @@ export class CuaComputerBackend implements ComputerBackend {
         })
       ).structuredContent ?? {};
     if (!Array.isArray(data.windows)) throw new Error("Invalid Cua window list.");
-    this.windowListIncomplete = data.truncated !== undefined && data.truncated !== false;
+    this.windowListIncomplete =
+      (data.truncated !== undefined && data.truncated !== false) ||
+      data.windows.length > COMPUTER_WINDOW_LIST_MAX_LENGTH;
     const rows = data.windows
       .map(record)
       .sort((a, b) => (number(b.z_index) || 0) - (number(a.z_index) || 0));
-    this.windows = rows
+    this.windowRows = rows
       .flatMap((w, i): ComputerWindow[] => {
         const pid = number(w.pid),
           windowId = number(w.window_id),
           bounds = optionalRect(w.bounds);
+        const displays = displayIds(w.display_ids);
         const currentSpaceId = number(w.current_space_id);
         const spaceIds =
           Array.isArray(w.space_ids) &&
@@ -946,7 +974,8 @@ export class CuaComputerBackend implements ComputerBackend {
             title: text(w.title),
             appName: text(w.app_name),
             bounds,
-            focused: this.selectedWindow === `cua:${pid}:${windowId}`,
+            focused: false,
+            ...(displays !== undefined ? { displayIds: displays } : {}),
             ...(typeof w.keyboard_focused === "boolean"
               ? { keyboardFocused: w.keyboard_focused }
               : {}),
@@ -1040,7 +1069,7 @@ export class CuaComputerBackend implements ComputerBackend {
     return this.size;
   }
   private async target(
-    windowId = this.selectedWindow,
+    windowId = this.aimedWindowId,
     fresh = true,
   ): Promise<{
     pid: number;
@@ -1073,7 +1102,12 @@ export class CuaComputerBackend implements ComputerBackend {
     };
   }
   get aimedWindowId(): string | undefined {
-    return this.selectedWindow;
+    // The gateway snapshots aim before consent and checks again inside the task.
+    const task = currentComputerTask();
+    const owner = this.selectedWindow?.task;
+    if (task && (task.threadId !== owner?.threadId || task.turnId !== owner?.turnId))
+      return undefined;
+    return this.selectedWindow?.id;
   }
 
   async focusWindow(windowId: string): Promise<void> {
@@ -1083,7 +1117,7 @@ export class CuaComputerBackend implements ComputerBackend {
     assertDesktopOperationActive();
     const task = currentComputerTask();
     if (task) this.trackPreviewTask(task);
-    this.selectedWindow = windowId;
+    this.selectedWindow = { id: windowId, ...(task ? { task } : {}) };
     // The pane still follows the window the task aims at, so a watching pane
     // mirrors the work without a per-action capture request.
     this.stillTarget = { kind: "window", windowId, ...(task ? { task } : {}) };
@@ -1171,9 +1205,16 @@ export class CuaComputerBackend implements ComputerBackend {
     this.selectedWindow = undefined;
     this.stillTarget = undefined;
   }
-  private screenshot(result: CuaToolResult, fallback?: ComputerRect): ComputerScreenshot {
+  private screenshot(
+    result: CuaToolResult,
+    fallback?: ComputerRect,
+    displays?: readonly number[],
+  ): ComputerScreenshot {
     const data = result.structuredContent ?? {};
-    if (data.screenshot_frame_freshness === "unverified_off_space")
+    if (
+      data.screenshot_frame_freshness === "unverified_off_space" ||
+      data.window_on_current_space === false
+    )
       throw new CuaActionError(
         "The exact window is on another macOS Space. Cua returned pixels, but their freshness cannot be proven without switching Spaces, so Synara will not present them as a live observation.",
         "not-dispatched",
@@ -1212,7 +1253,7 @@ export class CuaComputerBackend implements ComputerBackend {
       ...dimensions,
       sizeBytes: Buffer.byteLength(image.data, "base64"),
       bytesBase64: image.data,
-      region,
+      region: displays === undefined ? region : { ...region, displayIds: displays },
       scale,
       capturedAt: new Date().toISOString(),
     };
@@ -1283,23 +1324,43 @@ export class CuaComputerBackend implements ComputerBackend {
         include_screenshot: true,
         max_dimension: request.maxDimension ?? 1536,
       });
-      this.assertObservedWindow(result, pid, window_id);
-      const image = { ...this.screenshot(result), windowId: window.id };
+      this.assertObservedWindow(result, window);
+      const image = {
+        ...this.screenshot(result, undefined, window.displayIds),
+        windowId: window.id,
+      };
       this.observedGeometry.set(window.id, image.region!);
       return image;
     } catch (error) {
       // Targeting failures above never reach here; anything failing past the
       // target produced no usable pixels, so health flips while the throw —
       // and any input verdict — stands exactly as before.
-      if (!(error instanceof CuaActionError) || error.code !== "off_space_capture_unverified")
+      if (
+        !(error instanceof CuaActionError) ||
+        !["off_space_capture_unverified", "stale_geometry"].includes(error.code)
+      )
         this.markCaptureFailed(error);
       throw error;
     }
   }
-  private assertObservedWindow(result: CuaToolResult, pid: number, windowId: number): void {
+  private assertObservedWindow(result: CuaToolResult, window: ComputerWindow): void {
     const data = result.structuredContent ?? {};
-    if (number(data.pid) !== pid || number(data.window_id) !== windowId)
+    if (window.id !== `cua:${number(data.pid)}:${number(data.window_id)}`)
       throw new CuaActionError("Cua observation belongs to a different window.", "not-dispatched");
+    if (window.displayIds === undefined) return;
+    const bounds = optionalRect(data.window_bounds);
+    if (
+      !sameDisplayIds(window.displayIds, displayIds(data.window_display_ids)) ||
+      (bounds && window.bounds && !sameRect(bounds, window.bounds))
+    ) {
+      this.snapshotAt = 0;
+      this.observedGeometry.delete(window.id);
+      throw new CuaActionError(
+        "The window moved or changed displays during observation. Observe its exact window_id again.",
+        "not-dispatched",
+        "stale_geometry",
+      );
+    }
   }
   async getState(options: {
     includeScreenshot?: boolean;
@@ -1375,13 +1436,14 @@ export class CuaComputerBackend implements ComputerBackend {
         max_elements: 1024,
         max_depth: 25,
       });
-      this.assertObservedWindow(result, pid, window_id);
+      this.assertObservedWindow(result, window);
     } catch (error) {
       // Past the target, a read that asked for pixels produced no frame, so
       // capture health flips. A tree-only failure never touched capture — a
       // timed-out AX walk on a heavy app must not mark it unavailable — while
       // the throw itself stands exactly as before.
-      if (wantsPixels) this.markCaptureFailed(error);
+      if (wantsPixels && !(error instanceof CuaActionError && error.code === "stale_geometry"))
+        this.markCaptureFailed(error);
       throw error;
     }
     const data = result.structuredContent ?? {};
@@ -1395,7 +1457,7 @@ export class CuaComputerBackend implements ComputerBackend {
         "stale_target",
       );
     }
-    const image = wantsPixels ? this.previewImage(result, window.id) : undefined;
+    const image = wantsPixels ? this.previewImage(result, window) : undefined;
     // AX and pixels must share this exact on-screen observation. The previous
     // list_windows bounds can differ when the window moved during the read.
     const scrollViewport =
@@ -1526,10 +1588,11 @@ export class CuaComputerBackend implements ComputerBackend {
    */
   private previewImage(
     result: CuaToolResult,
-    windowId: string,
+    window: ComputerWindow,
   ): { readonly screenshot: ComputerScreenshot } | { readonly previewNote: string } {
     try {
-      return { screenshot: { ...this.screenshot(result), windowId } };
+      const screenshot = this.screenshot(result, undefined, window.displayIds);
+      return { screenshot: { ...screenshot, windowId: window.id } };
     } catch (error) {
       if (
         !(error instanceof CuaActionError) ||
@@ -1553,7 +1616,7 @@ export class CuaComputerBackend implements ComputerBackend {
     args: Record<string, unknown>,
     windowId?: string,
     point?: ComputerPoint,
-    preparedBounds?: ComputerRect,
+    preparedBounds?: ObservedWindowBounds,
     preparedEpoch?: number,
   ): Promise<ComputerBackendActionResult> {
     const { pid, window_id, window, baseline } = await this.target(windowId);
@@ -1718,7 +1781,7 @@ export class CuaComputerBackend implements ComputerBackend {
     args: Record<string, unknown>,
     windowId: string | undefined,
     point: ComputerPoint | undefined,
-    preparedBounds: ComputerRect | undefined,
+    preparedBounds: ObservedWindowBounds | undefined,
     exactSemanticTarget: boolean,
     resolved: {
       pid: number;
@@ -1800,19 +1863,27 @@ export class CuaComputerBackend implements ComputerBackend {
       });
     }
     const bounds = window.bounds!;
-    if (preparedBounds && !sameRect(preparedBounds, bounds))
+    if (
+      preparedBounds &&
+      (!sameRect(preparedBounds, bounds) ||
+        !sameDisplayIds(preparedBounds.displayIds, window.displayIds))
+    )
       throw new CuaActionError(
         "Target moved after preparation; obtain a new screenshot.",
         "not-dispatched",
         "stale_geometry",
       );
     const observed = this.observedGeometry.get(window.id);
+    const expected = preparedBounds ?? observed;
     if (
       (point || args.require_visible_scroll_area === true) &&
-      (!observed || !sameRect(observed, bounds))
+      (!observed ||
+        !sameRect(observed, bounds) ||
+        window.displayIds?.length === 0 ||
+        !sameDisplayIds(observed.displayIds, window.displayIds))
     )
       throw new CuaActionError(
-        "Window geometry changed since observation; obtain a new screenshot.",
+        "Window bounds or displays changed since observation. Obtain a new screenshot.",
         "not-dispatched",
         "stale_geometry",
       );
@@ -1869,8 +1940,18 @@ export class CuaComputerBackend implements ComputerBackend {
             : {}),
           ...nativeArgs,
           ...pixel,
-          ...(!linux && (point || preparedBounds)
-            ? { expected_window_bounds: preparedBounds ?? bounds }
+          ...(!linux && (point || preparedBounds) && expected
+            ? {
+                expected_window_bounds: {
+                  x: expected.x,
+                  y: expected.y,
+                  width: expected.width,
+                  height: expected.height,
+                  ...(expected.displayIds !== undefined
+                    ? { display_ids: expected.displayIds }
+                    : {}),
+                },
+              }
             : {}),
         },
         true,
@@ -2002,9 +2083,14 @@ export class CuaComputerBackend implements ComputerBackend {
       );
     const target = await this.target(windowId);
     const observed = this.observedGeometry.get(target.window.id);
-    if (!observed || !sameRect(observed, target.window.bounds!))
+    if (
+      !observed ||
+      !sameRect(observed, target.window.bounds!) ||
+      target.window.displayIds?.length === 0 ||
+      !sameDisplayIds(observed.displayIds, target.window.displayIds)
+    )
       throw new CuaActionError(
-        "Window geometry changed since observation; obtain a new screenshot.",
+        "Window bounds or displays changed since observation. Obtain a new screenshot.",
         "not-dispatched",
         "stale_geometry",
       );
@@ -2037,7 +2123,7 @@ export class CuaComputerBackend implements ComputerBackend {
       },
       target.window.id,
       undefined,
-      bounds,
+      observed,
     );
   }
   /**
@@ -2265,7 +2351,7 @@ export class CuaComputerBackend implements ComputerBackend {
     windowId: string,
     node: ComputerUiNode,
   ): Promise<{ token: string; index: number; value: string | null } | undefined> {
-    const { pid, window_id } = await this.target(windowId);
+    const { pid, window_id, window } = await this.target(windowId);
     const result = await this.call("get_window_state", {
       pid,
       window_id,
@@ -2274,6 +2360,7 @@ export class CuaComputerBackend implements ComputerBackend {
       max_elements: 1024,
       max_depth: 25,
     });
+    this.assertObservedWindow(result, window);
     const elements = result.structuredContent?.elements;
     if (!Array.isArray(elements)) return undefined;
     let match: { token: string; index: number; value: string | null } | undefined;
@@ -2622,9 +2709,14 @@ export class CuaComputerBackend implements ComputerBackend {
     // confirmation is a fresh list_windows read showing the exact frame on
     // the exact window; a readback that cannot be taken or disagrees leaves
     // the outcome unknown — never a silent success.
-    let observed: ComputerRect | undefined;
+    let observed: ObservedWindowBounds | undefined;
     try {
-      observed = (await this.readWindows()).find((candidate) => candidate.id === window.id)?.bounds;
+      const current = (await this.readWindows()).find((candidate) => candidate.id === window.id);
+      if (current?.bounds)
+        observed = {
+          ...current.bounds,
+          ...(current.displayIds !== undefined ? { displayIds: current.displayIds } : {}),
+        };
     } catch {
       observed = undefined;
     }
@@ -2861,9 +2953,12 @@ export class CuaComputerBackend implements ComputerBackend {
         include_accessibility_tree: false,
         include_screenshot: true,
       });
-      this.assertObservedWindow(state, pid, window_id);
+      this.assertObservedWindow(state, window);
     } catch (error) {
-      if (!(error instanceof CuaActionError) || error.code !== "off_space_capture_unverified")
+      if (
+        !(error instanceof CuaActionError) ||
+        !["off_space_capture_unverified", "stale_geometry"].includes(error.code)
+      )
         this.markCaptureFailed(error);
       throw error;
     }
@@ -3050,7 +3145,7 @@ export class CuaComputerBackend implements ComputerBackend {
   private async captureWindowStill(target: {
     readonly windowId: string;
   }): Promise<Uint8Array | undefined> {
-    const { pid, window_id } = await this.target(target.windowId);
+    const { pid, window_id, window } = await this.target(target.windowId);
     if (this.stillTarget !== target || this.disposed) return undefined;
     const result = await this.call(
       "get_window_state",
@@ -3064,6 +3159,7 @@ export class CuaComputerBackend implements ComputerBackend {
       false,
       false,
     );
+    this.assertObservedWindow(result, window);
     return Buffer.from(this.screenshot(result).bytesBase64, "base64");
   }
   /**
@@ -3133,6 +3229,8 @@ export class CuaComputerBackend implements ComputerBackend {
   }
   async stopInput(task?: { readonly threadId: string; readonly turnId?: string }) {
     if (task) {
+      if (this.selectedWindow?.task && matchesPreviewTask(this.selectedWindow.task, task))
+        this.selectedWindow = undefined;
       for (const [key, owned] of this.previewTasks) {
         if (matchesPreviewTask(owned, task)) this.previewTasks.delete(key);
       }
@@ -3140,6 +3238,7 @@ export class CuaComputerBackend implements ComputerBackend {
       if (!owner || matchesPreviewTask(owner, task)) this.stillTarget = undefined;
     } else {
       this.previewTasks.clear();
+      this.selectedWindow = undefined;
       this.stillTarget = undefined;
     }
     if (this.endpoint) {
@@ -3162,6 +3261,8 @@ export class CuaComputerBackend implements ComputerBackend {
   async endTask(threadId: string, turnId?: string): Promise<void> {
     if (!this.endpoint || this.disposed) return;
     const task = { threadId, ...(turnId !== undefined ? { turnId } : {}) };
+    if (this.selectedWindow?.task && matchesPreviewTask(this.selectedWindow.task, task))
+      this.selectedWindow = undefined;
     const owner = this.stillTarget?.task;
     if (owner && matchesPreviewTask(owner, task)) this.stillTarget = undefined;
     const matches = [...this.previewTasks].filter(([, owned]) => matchesPreviewTask(owned, task));

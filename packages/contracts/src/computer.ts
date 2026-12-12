@@ -440,6 +440,11 @@ const ObservedComputerSpaceId = Schema.Int.check(
   Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
 );
 
+/** Core Graphics display numbers, independent of managed Space identities. */
+const ComputerDisplayIds = Schema.Array(
+  Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 0xffff_ffff })),
+).check(Schema.isMaxLength(COMPUTER_WINDOW_LIST_MAX_LENGTH));
+
 export const ComputerWindow = Schema.Struct({
   id: ComputerWindowId,
   title: Schema.String.check(Schema.isMaxLength(COMPUTER_LABEL_MAX_LENGTH)),
@@ -453,6 +458,8 @@ export const ComputerWindow = Schema.Struct({
    * this is.
    */
   bounds: Schema.optional(ComputerRect),
+  /** Displays intersecting this window, sorted by id. Absent on older drivers. */
+  displayIds: Schema.optional(ComputerDisplayIds),
   focused: Schema.Boolean,
   /** Actual app keyboard window when proven by the native backend; absent means unknown. */
   keyboardFocused: Schema.optional(Schema.Boolean),
@@ -560,7 +567,9 @@ export const ComputerScreenshot = Schema.Struct({
   /** Exact window captured, when the image is scoped to one native window. */
   windowId: Schema.optional(ComputerWindowId),
   /** Desktop rect the capture covers, in the same global space as window bounds. */
-  region: Schema.optional(ComputerRect),
+  region: Schema.optional(
+    Schema.Struct({ ...ComputerRect.fields, displayIds: Schema.optional(ComputerDisplayIds) }),
+  ),
   /** Screenshot pixels per desktop pixel, so `desktop = region.origin + pixel / scale`. */
   scale: Schema.optional(Schema.Finite.check(Schema.isGreaterThan(0))),
   capturedAt: IsoDateTime,

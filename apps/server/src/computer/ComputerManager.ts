@@ -89,8 +89,11 @@ import {
   withComputerCallContext,
 } from "./computerCallContext.ts";
 import {
+  type ObservedWindowBounds,
   rectContainsPoint,
   rectsOverlap,
+  sameDisplayIds,
+  sameRect,
   topmostWindowAtPoint,
   windowsCoveringPoint,
 } from "./computerGeometry.ts";
@@ -1106,7 +1109,7 @@ export class ComputerManager {
           );
         this.engageBackend();
         const inventory = await this.backend.listSpaces();
-        const windows = await this.readWindows();
+        const windows = await this.readWindows({ fresh: true, requireComplete: true });
         return { inventory, windows };
       },
     });
@@ -1315,6 +1318,40 @@ export class ComputerManager {
     this.lastKnownWindows = new Map(windows.map((window) => [window.id, window]));
     this.rememberObservedAppNames(windows);
     return windows;
+  }
+
+  /** No IPC before approval. Keep the observed identity across the wait. */
+  observedWindow(windowId: string): ComputerWindow | undefined {
+    const row = this.lastKnownWindows.get(windowId);
+    return row && structuredClone(row);
+  }
+
+  /** Run inside the authorized operation, before any input or foreground excursion. */
+  async assertObservedWindowCurrent(observed: ComputerWindow): Promise<void> {
+    assertDesktopOperationActive();
+    const windows = await this.readWindows({ fresh: true, requireComplete: true });
+    assertDesktopOperationActive();
+    const matches = windows.filter((row) => row.id === observed.id);
+    const current = matches.length === 1 ? matches[0] : undefined;
+    if (
+      !current ||
+      current.pid !== observed.pid ||
+      current.appName !== observed.appName ||
+      current.currentSpaceId !== observed.currentSpaceId ||
+      current.onCurrentSpace !== observed.onCurrentSpace ||
+      current.visible !== observed.visible ||
+      current.minimized !== observed.minimized ||
+      !sameDisplayIds(current.displayIds, observed.displayIds) ||
+      !sameDisplayIds(current.spaceIds, observed.spaceIds) ||
+      (observed.bounds
+        ? !current.bounds || !sameRect(observed.bounds, current.bounds)
+        : current.bounds !== undefined)
+    )
+      throw new ComputerTargetError({
+        code: "computer_target_refused",
+        message:
+          "The target window, owner, Space, display or bounds changed. Observe the exact window again before sending input.",
+      });
   }
 
   async listWindows(): Promise<ComputerListWindowsResult> {
@@ -1815,11 +1852,31 @@ export class ComputerManager {
   private async focusedCapturableWindow(
     agentFocusOnly = false,
   ): Promise<ComputerWindow | undefined> {
-    const candidates = (await this.readWindows()).filter(
+    const aimed = this.backend.aimedWindowId;
+    const windows = await this.readWindows();
+    const candidates = windows.filter(
       (window) => window.bounds !== undefined && window.visible && !window.minimized,
     );
+    if (aimed !== undefined) {
+      const target = candidates.find((window) => window.id === aimed);
+      if (!target)
+        throw new ComputerTargetError({
+          code: "computer_target_offscreen",
+          message:
+            "The selected window is no longer visible. Inspect its exact window_id before continuing.",
+        });
+      return target;
+    }
     const agentFocused = candidates.find((window) => window.focused);
     if (agentFocused !== undefined || agentFocusOnly) return agentFocused;
+    if (this.agentDialect === "macos" && candidates.length > 1) {
+      const active = candidates.filter((window) => window.active === true);
+      if (active.length === 1) return active[0];
+      throw new ComputerTargetError({
+        code: "computer_target_ambiguous",
+        message: "No single active window is known. Pass an exact window_id for the screenshot.",
+      });
+    }
     return (
       candidates.find((window) => window.active === true) ??
       candidates.toSorted(
@@ -4857,7 +4914,7 @@ export class ComputerManager {
     if (target.windowId && hasCoordinates(target)) {
       const window = (await this.readWindows()).find((window) => window.id === target.windowId);
       const bounds = window?.bounds;
-      const observed = (target as ComputerTarget & { observedWindowBounds?: ComputerRect })
+      const observed = (target as ComputerTarget & { observedWindowBounds?: ObservedWindowBounds })
         .observedWindowBounds;
       if (window && !bounds)
         throw new ComputerTargetError({
@@ -4867,10 +4924,7 @@ export class ComputerManager {
       if (
         !bounds ||
         (observed &&
-          (bounds.x !== observed.x ||
-            bounds.y !== observed.y ||
-            bounds.width !== observed.width ||
-            bounds.height !== observed.height))
+          (!sameRect(bounds, observed) || !sameDisplayIds(window?.displayIds, observed.displayIds)))
       )
         throw new ComputerTargetError({
           code: "computer_target_not_found",

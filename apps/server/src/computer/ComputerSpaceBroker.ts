@@ -1,4 +1,5 @@
 import type {
+  ComputerRect,
   ComputerSpace,
   ComputerSpaceErrorCode,
   ComputerSpaceInventory,
@@ -6,6 +7,7 @@ import type {
   ComputerWindow,
 } from "@synara/contracts";
 
+import { sameDisplayIds, sameRect } from "./computerGeometry.ts";
 import { ComputerTargetError } from "./uiTreeTargeting.ts";
 
 export class ComputerSpaceError extends ComputerTargetError {
@@ -25,6 +27,12 @@ export interface ComputerSpaceSnapshot {
   readonly windows: readonly ComputerWindow[];
 }
 
+interface Reservation extends ComputerSpaceReservation {
+  readonly kind: ComputerSpace["kind"];
+  readonly bounds: ComputerRect | undefined;
+  readonly displayIds: readonly number[] | undefined;
+}
+
 const MAX_RESERVATIONS = 64;
 
 function sameOwner(reservation: ComputerSpaceReservation, owner: ComputerSpaceOwner): boolean {
@@ -40,7 +48,7 @@ function sameOwner(reservation: ComputerSpaceReservation, owner: ComputerSpaceOw
 export class ComputerSpaceBroker {
   readonly #readSnapshot: () => Promise<ComputerSpaceSnapshot>;
   readonly #assertActive: () => void;
-  readonly #reservations = new Map<string, ComputerSpaceReservation>();
+  readonly #reservations = new Map<string, Reservation>();
   #revision = 0;
   #disposed = false;
 
@@ -68,7 +76,9 @@ export class ComputerSpaceBroker {
 
   reservationFor(owner: ComputerSpaceOwner): ComputerSpaceReservation | null {
     const reservation = this.#reservations.get(owner.threadId);
-    return reservation && sameOwner(reservation, owner) ? { ...reservation } : null;
+    if (!reservation || !sameOwner(reservation, owner)) return null;
+    const { kind: _kind, bounds: _bounds, displayIds: _displayIds, ...result } = reservation;
+    return result;
   }
 
   async reserve(
@@ -107,6 +117,11 @@ export class ComputerSpaceBroker {
       );
     }
     const selected = windowId === undefined ? undefined : this.#window(snapshot, windowId, spaceId);
+    if (space.kind === "fullscreen" && !selected)
+      throw new ComputerSpaceError(
+        "computer_space_window_not_selected",
+        "Reserving a fullscreen Space requires an exact window_id on that Space.",
+      );
     const admissionRevision = this.#revision;
     if (recheckDesignation && !(await recheckDesignation())) {
       throw new ComputerSpaceError(
@@ -116,7 +131,10 @@ export class ComputerSpaceBroker {
     }
     this.#assertActive();
     this.#assertUnchanged(admissionRevision);
-    const reservation: ComputerSpaceReservation = {
+    const reservation: Reservation = {
+      kind: space.kind,
+      bounds: selected?.bounds,
+      displayIds: selected?.displayIds,
       threadId: owner.threadId,
       turnId: owner.turnId,
       spaceId,
@@ -129,7 +147,7 @@ export class ComputerSpaceBroker {
     this.#assertActive();
     this.#reservations.set(owner.threadId, reservation);
     this.#revision += 1;
-    return { ...reservation };
+    return this.reservationFor(owner)!;
   }
 
   async select(owner: ComputerSpaceOwner, windowId: string): Promise<ComputerSpaceReservation> {
@@ -139,11 +157,17 @@ export class ComputerSpaceBroker {
     this.#reconcile(snapshot.inventory);
     const reservation = this.#requireReservation(owner);
     const window = this.#window(snapshot, windowId, reservation.spaceId);
-    const selected = { ...reservation, selectedWindowId: window.id, selectedPid: window.pid! };
+    const selected = {
+      ...reservation,
+      selectedWindowId: window.id,
+      selectedPid: window.pid!,
+      bounds: window.bounds,
+      displayIds: window.displayIds,
+    };
     this.#assertActive();
     this.#reservations.set(owner.threadId, selected);
     this.#revision += 1;
-    return { ...selected };
+    return this.reservationFor(owner)!;
   }
 
   release(threadId: string, turnId?: string): void {
@@ -241,6 +265,14 @@ export class ComputerSpaceBroker {
           "Select this exact current window with computer_spaces before driving it. Space selection does not activate or move the window.",
         );
       }
+      if (
+        !sameDisplayIds(own.displayIds, current.displayIds) ||
+        (own.bounds && (!current.bounds || !sameRect(own.bounds, current.bounds)))
+      )
+        throw new ComputerSpaceError(
+          "computer_space_reservation_changed",
+          "The selected window changed bounds or displays. Inspect and select it again before acting.",
+        );
       return;
     }
     const current = snapshot.windows.find(
@@ -312,19 +344,22 @@ export class ComputerSpaceBroker {
         "computer_space_current",
         "The user is currently on this Space. Synara will not reserve or switch it. Choose an existing noncurrent Space explicitly designated by the user.",
       );
-    if (!inventory.complete || space.current === null || !space.uuid || space.kind !== "desktop") {
+    if (!inventory.complete || space.current === null || !space.uuid || space.kind === "unknown") {
       throw new ComputerSpaceError(
         "computer_space_identity_unproven",
-        "This Space has incomplete identity, current-state information or unsupported fullscreen behavior. It cannot be reserved safely.",
+        "This Space has incomplete identity, kind or current-state information.",
       );
     }
     return space;
   }
 
   #window(snapshot: ComputerSpaceSnapshot, id: string, spaceId: number): ComputerWindow {
-    const window = snapshot.windows.find((candidate) => candidate.id === id);
+    const matches = snapshot.windows.filter((candidate) => candidate.id === id);
+    const window = matches.length === 1 ? matches[0] : undefined;
+    const space = this.#findSpace(snapshot.inventory, spaceId);
     if (
       !window?.pid ||
+      (space.kind === "fullscreen" && (!window.bounds || window.displayIds?.length !== 1)) ||
       !window.spaceIds ||
       window.spaceIds.length !== 1 ||
       window.onCurrentSpace !== false
@@ -354,6 +389,7 @@ export class ComputerSpaceBroker {
           : !inventory.complete ||
               !space ||
               space.uuid !== entry.spaceUuid ||
+              space.kind !== entry.kind ||
               space.displayId !== entry.displayId ||
               space.current !== false
             ? "computer_space_reservation_changed"
@@ -365,9 +401,9 @@ export class ComputerSpaceBroker {
     }
   }
 
-  #requireReservation(owner: ComputerSpaceOwner): ComputerSpaceReservation {
-    const reservation = this.reservationFor(owner);
-    if (!reservation)
+  #requireReservation(owner: ComputerSpaceOwner): Reservation {
+    const reservation = this.#reservations.get(owner.threadId);
+    if (!reservation || !sameOwner(reservation, owner))
       throw new ComputerSpaceError(
         "computer_space_reservation_required",
         "Reserve an existing noncurrent Space explicitly designated by the user before selecting its windows.",
