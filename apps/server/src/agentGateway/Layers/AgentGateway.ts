@@ -1366,7 +1366,9 @@ export const makeAgentGateway = Effect.gen(function* () {
     resolveWorkspaceRoot,
   });
   // Synara Browser: the person's own Chrome, gated on the host by Synara Pro.
-  const browserExtensionTools = makeBrowserExtensionTools(browserAutomationHost);
+  const browserExtensionTools = makeBrowserExtensionTools(browserAutomationHost, {
+    resolveWorkspaceRoot,
+  });
   const connectorTools = mcpConnectors
     ? makeConnectorTools({
         connectors: mcpConnectors,
