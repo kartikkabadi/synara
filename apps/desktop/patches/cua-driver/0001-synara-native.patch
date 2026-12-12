@@ -29547,3 +29547,358 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/type_text.rs b
      }
  
      #[test]
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/input/target_guard.rs b/libs/cua-driver/rust/crates/platform-macos/src/input/target_guard.rs
+index 88fe456..c3694b4 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/input/target_guard.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/input/target_guard.rs
+@@ -26,6 +26,7 @@ pub struct ExpectedBounds {
+     y: f64,
+     width: f64,
+     height: f64,
++    display_ids: Option<Vec<u32>>,
+ }
+ impl ExpectedBounds {
+     fn valid(&self) -> bool {
+@@ -34,12 +35,19 @@ impl ExpectedBounds {
+             .all(|v| v.is_finite())
+             && self.width > 0.0
+             && self.height > 0.0
++            && self.display_ids.as_ref().is_none_or(|ids| {
++                !ids.is_empty() && ids[0] != 0 && ids.windows(2).all(|pair| pair[0] < pair[1])
++            })
+     }
+     fn matches(&self, actual: &WindowBounds) -> bool {
+         self.x == actual.x
+             && self.y == actual.y
+             && self.width == actual.width
+             && self.height == actual.height
++            && self.display_ids.as_ref().is_none_or(|ids| {
++                crate::windows::DisplayLayout::current()
++                    .is_some_and(|layout| layout.ids_for(actual) == *ids)
++            })
+     }
+ }
+ 
+@@ -114,11 +122,25 @@ impl InputTarget {
+                 ))
+             }
+         };
+-        let expected = args.get("expected_window_bounds").map(|value| {
+-            serde_json::from_value::<ExpectedBounds>(value.clone()).ok()
+-                .filter(ExpectedBounds::valid).ok_or_else(|| TargetRefusal::new(
+-                    "stale_geometry", "expected_window_bounds must contain finite x/y and positive width/height.", pid, window_id))
+-        }).transpose()?;
++        let expected = args
++            .get("expected_window_bounds")
++            .map(|value| {
++                serde_json::from_value::<ExpectedBounds>(value.clone())
++                    .ok()
++                    .filter(|bounds| {
++                        bounds.valid()
++                            && (value.get("display_ids").is_none() || bounds.display_ids.is_some())
++                    })
++                    .ok_or_else(|| {
++                        TargetRefusal::new(
++                            "stale_geometry",
++                            "Expected bounds require finite coordinates, positive dimensions and, if supplied, sorted unique positive display ids.",
++                            pid,
++                            window_id,
++                        )
++                    })
++            })
++            .transpose()?;
+         Ok(Self {
+             pid,
+             window_id,
+@@ -265,7 +287,7 @@ impl InputTarget {
+         {
+             return Err(refuse(
+                 "stale_geometry",
+-                "The target bounds differ from the observed coordinate frame.",
++                "The target bounds or displays no longer match the observed coordinate frame.",
+             ));
+         }
+         Ok(())
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/check_input_ready.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/check_input_ready.rs
+index 81e4f0f..fa2c691 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/check_input_ready.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/check_input_ready.rs
+@@ -12,11 +12,13 @@ impl Tool for CheckInputReadyTool {
+     fn def(&self) -> &ToolDef {
+         DEF.get_or_init(|| ToolDef {
+             name: "check_input_ready".into(),
+-            description: "Read-only exact-window input readiness. Checks owner, active Space, visibility, modal-sheet focus and optional observed bounds. Never captures, activates, moves or sends input.".into(),
++            description: "Read-only exact-window input readiness. Checks owner, active Space, visibility, modal-sheet focus and optional observed bounds and display ids. Never captures, activates, moves or sends input.".into(),
+             input_schema: serde_json::json!({"type":"object","required":["pid","window_id"],"properties":{
+                 "pid":{"type":"integer","minimum":1},"window_id":{"type":"integer","minimum":1},
+                 "expected_window_bounds":{"type":"object","required":["x","y","width","height"],"properties":{
+-                    "x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number","exclusiveMinimum":0},"height":{"type":"number","exclusiveMinimum":0}},"additionalProperties":false}},"additionalProperties":false}),
++                    "x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number","exclusiveMinimum":0},"height":{"type":"number","exclusiveMinimum":0},
++                    "display_ids":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":4294967295u64},"description":"Sorted Quartz display ids from this window's list_windows record."}
++                },"additionalProperties":false}},"additionalProperties":false}),
+             read_only: true, destructive: false, idempotent: true, open_world: false,
+         })
+     }
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
+index 750eff1..e084431 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
+@@ -369,6 +369,15 @@ impl Tool for GetWindowStateTool {
+         // Returns the encoded/file capture, delivered dimensions, optional
+         // downscale source width, the WindowServer bounds it was validated
+         // against, and the raw capture's backing scale.
++        let read_window = move || {
++            let info = crate::windows::input_window_info_by_id(window_id)
++                .or_else(|| crate::windows::window_info_by_id(window_id))
++                .filter(|info| info.pid == pid)?;
++            let ids = crate::windows::DisplayLayout::current()
++                .map(|layout| layout.ids_for(&info.bounds));
++            Some((info, ids))
++        };
++        let mut captured_window = None;
+         let mut screenshot_frame_error = None;
+         let screenshot = if should_capture {
+             let out_file = screenshot_out_file.clone();
+@@ -379,29 +388,50 @@ impl Tool for GetWindowStateTool {
+                     u32,
+                     u32,
+                     Option<u32>,
+-                    crate::windows::WindowBounds,
++                    (crate::windows::WindowInfo, Option<Vec<u32>>),
+                     f64,
+                 ),
+                 super::px_frame::PxFrameError,
+             > {
+                 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+-                let bounds = crate::windows::window_bounds_by_id(window_id)
+-                    .filter(|b| b.width > 0.0 && b.height > 0.0)
++                let before = crate::windows::window_info_by_id(window_id)
++                    .filter(|w| w.pid == pid && w.bounds.width > 0.0 && w.bounds.height > 0.0)
+                     .ok_or(super::px_frame::PxFrameError::WindowNotFound { window_id })?;
++                let displays = crate::windows::DisplayLayout::current()
++                    .map(|layout| layout.ids_for(&before.bounds))
++                    .filter(|ids| !ids.is_empty());
+                 let raw = crate::capture::screenshot_window_bytes(window_id).map_err(|e| {
+                     super::px_frame::PxFrameError::CaptureUnavailable {
+                         window_id,
+                         reason: e.to_string(),
+                     }
+                 })?;
++                // A same-size move between displays can pass the scale check.
++                // Reuse the post-capture identity read before exposing any bytes.
++                let snapshot = read_window()
++                    .filter(|(after, ids)| {
++                        before.bounds == after.bounds
++                            && before.layer == after.layer
++                            && before.on_screen_evidence == after.on_screen_evidence
++                            && displays.is_some()
++                            && displays == *ids
++                    })
++                    .ok_or_else(|| super::px_frame::PxFrameError::CaptureUnavailable {
++                        window_id,
++                        reason: "Window ownership, bounds, visibility or displays changed or could not be verified during capture.".into(),
++                    })?;
+                 let (orig_w, orig_h) = crate::capture::png_dimensions(&raw).map_err(|e| {
+                     super::px_frame::PxFrameError::CaptureUnavailable {
+                         window_id,
+                         reason: e.to_string(),
+                     }
+                 })?;
+-                let scale =
+-                    super::px_frame::validate_capture_frame(window_id, &bounds, orig_w, orig_h)?;
++                let scale = super::px_frame::validate_capture_frame(
++                    window_id,
++                    &before.bounds,
++                    orig_w,
++                    orig_h,
++                )?;
+                 let png = crate::capture::resize_png_if_needed(&raw, max_dim).map_err(|e| {
+                     super::px_frame::PxFrameError::CaptureUnavailable {
+                         window_id,
+@@ -428,7 +458,7 @@ impl Tool for GetWindowStateTool {
+                         w,
+                         h,
+                         original_w,
+-                        bounds,
++                        snapshot,
+                         scale,
+                     ))
+                 } else {
+@@ -438,13 +468,15 @@ impl Tool for GetWindowStateTool {
+                         w,
+                         h,
+                         original_w,
+-                        bounds,
++                        snapshot,
+                         scale,
+                     ))
+                 }
+             }).await;
+             match res {
+-                Ok(Ok((b64, file_path, w, h, orig_w, bounds, scale))) => {
++                Ok(Ok((b64, file_path, w, h, orig_w, snapshot, scale))) => {
++                    let bounds = snapshot.0.bounds.clone();
++                    captured_window = Some(snapshot);
+                     // Record resize ratio so ClickTool can scale coordinates back
+                     // up. Keyed per window: two windows of one pid can carry
+                     // different ratios (only the large one downscales), and a
+@@ -714,9 +746,10 @@ impl Tool for GetWindowStateTool {
+         // names the surface even on the capture-only path, where no AX tree is
+         // present to identify it. Omitted per-field when WindowServer reports an
+         // empty string.
+-        if let Some(info) = crate::windows::input_window_info_by_id(window_id)
+-            .or_else(|| crate::windows::window_info_by_id(window_id))
+-        {
++        if let Some((info, ids)) = captured_window.or_else(read_window) {
++            if let Some(ids) = ids {
++                structured["window_display_ids"] = serde_json::json!(ids);
++            }
+             if !info.app_name.is_empty() {
+                 structured["app_name"] = serde_json::json!(info.app_name);
+             }
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/list_windows.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/list_windows.rs
+index cf7f9ca..7714392 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/list_windows.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/list_windows.rs
+@@ -18,7 +18,8 @@ fn def() -> &'static ToolDef {
+             Per-record fields: window_id, pid, app_name, title, bounds \
+             (x/y/width/height, top-left origin), z_index (integer or null; higher values are \
+             closer to the front; null means stacking order is unavailable and callers must not \
+-            infer one), is_on_screen, space_ids, current_space_id (the active Space on that \
++            infer one), is_on_screen, display_ids (active Quartz displays intersecting the bounds, \
++            omitted if unknown), space_ids, current_space_id (the active Space on that \
+             window's display), and on_current_space. When include_keyboard_focus is true, optional \
+             keyboard_focused reports the app's observed keyboard window; missing means unknown, not \
+             false. The top-level current_space_id is \
+@@ -178,8 +179,16 @@ fn window_records_with_keyboard_focus(
+         .iter()
+         .filter(|window| Some(window.window_id) != overlay_window_id)
+         .collect();
++    let layout = crate::windows::DisplayLayout::current();
++    let make_record = |window: &crate::windows::WindowInfo| {
++        let mut record = window_record_json(window);
++        if let Some(layout) = &layout {
++            record["display_ids"] = serde_json::json!(layout.ids_for(&window.bounds));
++        }
++        record
++    };
+     if !include_keyboard_focus {
+-        return windows.into_iter().map(window_record_json).collect();
++        return windows.into_iter().map(make_record).collect();
+     }
+     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+     let mut by_pid = std::collections::HashMap::<i32, Option<u32>>::new();
+@@ -196,7 +205,7 @@ fn window_records_with_keyboard_focus(
+                         .any(|candidate| candidate.pid == window.pid && candidate.window_id == *id)
+                 })
+             });
+-            let mut record = window_record_json(window);
++            let mut record = make_record(window);
+             if let Some(focused) = focused {
+                 record["keyboard_focused"] = Value::Bool(window.window_id == focused);
+             }
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/px_frame.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/px_frame.rs
+index 37008fb..0417097 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/px_frame.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/px_frame.rs
+@@ -226,7 +226,7 @@ pub fn is_window_points(args: &serde_json::Value) -> bool {
+ 
+ fn logical_frame(args: &serde_json::Value) -> Result<WindowPxFrame, ToolResult> {
+     let refuse = || {
+-        ToolResult::error("Logical coordinates require exact finite window bounds and in-window points; zoom is not supported.")
++        ToolResult::error("Logical coordinates require exact window bounds and in-window points on a display. Zoom is not supported.")
+         .with_structured(serde_json::json!({"effect":"refused","code":"stale_geometry"}))
+     };
+     if args.get("from_zoom").and_then(serde_json::Value::as_bool) == Some(true) {
+@@ -248,6 +248,13 @@ fn logical_frame(args: &serde_json::Value) -> Result<WindowPxFrame, ToolResult>
+     if bounds.width <= 0.0 || bounds.height <= 0.0 {
+         return Err(refuse());
+     }
++    // A window can span a gap between staggered displays. An in-window
++    // point in that gap has no physical destination.
++    let layout = if b.get("display_ids").is_some() {
++        Some(crate::windows::DisplayLayout::current().ok_or_else(refuse)?)
++    } else {
++        None
++    };
+     for (x, y) in [("x", "y"), ("from_x", "from_y"), ("to_x", "to_y")] {
+         if args.get(x).is_none() && args.get(y).is_none() {
+             continue;
+@@ -262,7 +269,14 @@ fn logical_frame(args: &serde_json::Value) -> Result<WindowPxFrame, ToolResult>
+             .and_then(serde_json::Value::as_f64)
+             .filter(|v| v.is_finite())
+             .ok_or_else(refuse)?;
+-        if px < 0.0 || py < 0.0 || px >= bounds.width || py >= bounds.height {
++        if px < 0.0
++            || py < 0.0
++            || px >= bounds.width
++            || py >= bounds.height
++            || layout
++                .as_ref()
++                .is_some_and(|layout| !layout.contains(bounds.x + px, bounds.y + py))
++        {
+             return Err(refuse());
+         }
+     }
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs b/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
+index 8332a9d..d7b1898 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
+@@ -3,9 +3,10 @@
+ //! Uses the C-level CGWindowListCopyWindowInfo API which returns a CFArray
+ //! of CFDictionary objects describing each window.
+ 
++use core_graphics::display::{CGDisplay, CGPoint, CGRect, CGSize};
+ use serde::{Deserialize, Serialize};
+ 
+-#[derive(Debug, Clone, Serialize, Deserialize)]
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+ pub struct WindowBounds {
+     pub x: f64,
+     pub y: f64,
+@@ -13,6 +14,45 @@ pub struct WindowBounds {
+     pub height: f64,
+ }
+ 
++/// Active Quartz displays in global points. These ids describe geometry,
++/// independently of Space membership, full-screen status and keyboard focus.
++pub(crate) struct DisplayLayout(Vec<(u32, CGRect)>);
++
++impl DisplayLayout {
++    pub(crate) fn current() -> Option<Self> {
++        let mut ids = CGDisplay::active_displays().ok()?;
++        if ids.is_empty() || ids.contains(&0) {
++            return None;
++        }
++        ids.sort_unstable();
++        let mut displays = Vec::with_capacity(ids.len());
++        for id in ids {
++            let rect = CGDisplay::new(id).bounds();
++            if rect.is_empty() {
++                return None;
++            }
++            displays.push((id, rect));
++        }
++        Some(Self(displays))
++    }
++
++    pub(crate) fn ids_for(&self, bounds: &WindowBounds) -> Vec<u32> {
++        let rect = CGRect::new(
++            &CGPoint::new(bounds.x, bounds.y),
++            &CGSize::new(bounds.width, bounds.height),
++        );
++        self.0
++            .iter()
++            .filter_map(|(id, screen)| screen.is_intersects(&rect).then_some(*id))
++            .collect()
++    }
++
++    pub(crate) fn contains(&self, x: f64, y: f64) -> bool {
++        let point = CGPoint::new(x, y);
++        self.0.iter().any(|(_, screen)| screen.contains(&point))
++    }
++}
++
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+ pub struct WindowInfo {
+     pub window_id: u32,
