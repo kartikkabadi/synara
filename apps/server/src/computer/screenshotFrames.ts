@@ -22,6 +22,7 @@ import { createHash } from "node:crypto";
 
 import type { ComputerPoint, ComputerRect, ComputerScreenshot } from "@synara/contracts";
 
+import { type ObservedWindowBounds, sameDisplayIds, sameRect } from "./computerGeometry.ts";
 import { ComputerTargetError } from "./uiTreeTargeting.ts";
 
 export interface ScreenshotFrame {
@@ -31,7 +32,7 @@ export interface ScreenshotFrame {
   readonly width: number;
   readonly height: number;
   /** Desktop rect the image covers, in logical pixels. */
-  readonly region: ComputerRect;
+  readonly region: ObservedWindowBounds;
   /** Screenshot pixels per desktop logical pixel. */
   readonly scale: number;
   /** The window the image is a capture of, when it is one. */
@@ -138,10 +139,8 @@ export class ScreenshotFrameRegistry {
       frame.width !== screenshot.width ||
       frame.height !== screenshot.height ||
       frame.scale !== (screenshot.scale ?? screenshot.width / region.width) ||
-      frame.region.x !== region.x ||
-      frame.region.y !== region.y ||
-      frame.region.width !== region.width ||
-      frame.region.height !== region.height ||
+      !sameRect(frame.region, region) ||
+      !sameDisplayIds(frame.region.displayIds, region.displayIds) ||
       this.hashes.get(frame) !== this.imageHash(screenshot)
     ) {
       return undefined;

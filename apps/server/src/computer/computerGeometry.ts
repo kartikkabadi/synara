@@ -1,7 +1,26 @@
 /** Window geometry shared by action routing, observation and fake captures. */
-import type { ComputerPoint, ComputerRect, ComputerWindow } from "@synara/contracts";
+import type {
+  ComputerPoint,
+  ComputerRect,
+  ComputerScreenshot,
+  ComputerWindow,
+} from "@synara/contracts";
 
 import { ComputerBackendError } from "./ComputerBackend.ts";
+
+export type ObservedWindowBounds = NonNullable<ComputerScreenshot["region"]>;
+
+/** Display ids are canonicalized at ingestion. Lost membership is a change too. */
+export function sameDisplayIds(
+  a: readonly number[] | undefined,
+  b: readonly number[] | undefined,
+): boolean {
+  return a === b || (!!a && !!b && a.length === b.length && a.every((id, i) => id === b[i]));
+}
+
+export function sameRect(a: ComputerRect, b: ComputerRect): boolean {
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
 
 /**
  * Windows stacked above `windowId` whose bounds contain `point` — what a bare
