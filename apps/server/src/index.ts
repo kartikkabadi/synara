@@ -11,6 +11,7 @@ import { ServerLive } from "./effectServer";
 import { NetService } from "@synara/shared/Net";
 import { FetchHttpClient } from "effect/unstable/http";
 import { consumeDesktopParentInput, withDesktopParentLifetime } from "./desktopParentLifetime";
+import { initializeDesktopByokBridge } from "./desktopByokBridge";
 import { initializeDesktopUpdateBridge } from "./desktopUpdateBridge";
 import {
   releaseBackendCompileCacheEnvironment,
@@ -20,6 +21,7 @@ import {
 // First, before anything can start a child process.
 scheduleBackendCompileCacheFlush(releaseBackendCompileCacheEnvironment(process.env));
 const desktopParentInput = consumeDesktopParentInput(process.env, () => process.stdin);
+initializeDesktopByokBridge(desktopParentInput !== undefined);
 initializeDesktopUpdateBridge();
 
 const RuntimeLayer = Layer.empty.pipe(

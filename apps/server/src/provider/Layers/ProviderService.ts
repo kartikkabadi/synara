@@ -3460,7 +3460,13 @@ const makeProviderService = (options?: ProviderServiceLiveOptions) =>
                 runtimePayloadRecord(persistedBinding.runtimePayload)[
                   PRIOR_TRANSCRIPT_BOOTSTRAP_PENDING
                 ] === true;
-              const { resumeCursor: _inputResumeCursor, ...adapterStartInput } = input;
+              // Only the resolved options can reach an adapter. An absent override must
+              // not restore a caller's CLI defaults on a built-in account.
+              const {
+                resumeCursor: _inputResumeCursor,
+                providerOptions: _inputProviderOptions,
+                ...adapterStartInput
+              } = input;
               const effectiveProviderOptions = resolved.providerOptions;
               const effectiveComputerControl =
                 input.enableComputerControl ??

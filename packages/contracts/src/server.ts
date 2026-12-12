@@ -16,6 +16,7 @@ import {
   ProviderInstanceConfigMap,
   ProviderInstanceId,
 } from "./providerInstance";
+import { SECRET_VALUE_MAX_LENGTH } from "./secretRequest";
 import { KeepAwakeMode, ServerSettingsPatch, ServerSettingsView } from "./settings";
 import { ExecutionEnvironmentDescriptor } from "./environment";
 import { AutomationCompletionPolicy, AutomationMode, AutomationSchedule } from "./automation";
@@ -118,6 +119,7 @@ const ServerProviderStatusWire = Schema.Struct({
   unavailableReason: Schema.optional(TrimmedNonEmptyString),
   authStatus: ServerProviderAuthStatus,
   authType: Schema.optional(TrimmedNonEmptyString),
+  apiKeyStorage: Schema.optionalKey(Schema.Literals(["protected", "session"])),
   authLabel: Schema.optional(TrimmedNonEmptyString),
   accountEmail: Schema.optional(TrimmedNonEmptyString),
   accountOrganization: Schema.optional(TrimmedNonEmptyString),
@@ -170,6 +172,7 @@ const ServerProviderStatusSource = Schema.Struct({
   unavailableReason: Schema.optional(TrimmedNonEmptyString),
   authStatus: ServerProviderAuthStatus,
   authType: Schema.optional(TrimmedNonEmptyString),
+  apiKeyStorage: Schema.optionalKey(Schema.Literals(["protected", "session"])),
   authLabel: Schema.optional(TrimmedNonEmptyString),
   accountEmail: Schema.optional(TrimmedNonEmptyString),
   accountOrganization: Schema.optional(TrimmedNonEmptyString),
@@ -759,6 +762,19 @@ export type ServerGetSettingsResult = typeof ServerGetSettingsResult.Type;
 
 export const ServerGetEnvironmentResult = ExecutionEnvironmentDescriptor;
 export type ServerGetEnvironmentResult = typeof ServerGetEnvironmentResult.Type;
+
+// This write-only RPC never carries a key through the settings schema.
+export const ServerSetPiByokKeyStruct = Schema.Struct({
+  baseUrl: Schema.optional(Schema.String.check(Schema.isMaxLength(2048)).pipe(Schema.redact)),
+  instanceId: ProviderInstanceId,
+  apiKey: Schema.NullOr(
+    Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(SECRET_VALUE_MAX_LENGTH)).pipe(
+      Schema.redact,
+    ),
+  ),
+});
+export const ServerSetPiByokKeyInput = Schema.redact(ServerSetPiByokKeyStruct);
+export type ServerSetPiByokKeyInput = typeof ServerSetPiByokKeyInput.Type;
 
 export const ServerUpdateSettingsInput = Schema.Struct({
   ...ServerSettingsPatch.fields,

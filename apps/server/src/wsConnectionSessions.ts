@@ -27,6 +27,7 @@ export const CurrentWsSessionRole = ServiceMap.Reference<WsSessionRole>(
 );
 
 export interface WsConnectionSession {
+  readonly localOwner?: boolean;
   readonly role: WsSessionRole;
   readonly attachmentPrincipal: ManagedAttachmentPrincipal;
   readonly desktopUpdateAuthority?: string | undefined;

@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  piByokProvider,
   type ProviderComposerCapabilities,
   ProviderGetComposerCapabilitiesInput,
   type ProviderKind,
@@ -280,6 +281,12 @@ const make = Effect.gen(function* () {
       if (!resolved.enabled) {
         return disabledCapabilitiesForProvider(resolved.provider);
       }
+      if (piByokProvider(resolved.instanceId)) {
+        return {
+          ...disabledCapabilitiesForProvider(resolved.provider),
+          supportsRuntimeModelList: true,
+        };
+      }
       const adapter = yield* registry.getByProvider(resolved.provider);
       const capabilities = adapter.getComposerCapabilities
         ? yield* adapter.getComposerCapabilities()
@@ -301,7 +308,7 @@ const make = Effect.gen(function* () {
         payload: input,
       });
       const resolved = yield* resolveDiscoveryInput(parsed);
-      if (!resolved.enabled) {
+      if (!resolved.enabled || piByokProvider(resolved.instanceId)) {
         return {
           skills: [],
           source: "disabled",
@@ -360,7 +367,7 @@ const make = Effect.gen(function* () {
         payload: input,
       });
       const resolved = yield* resolveDiscoveryInput(parsed);
-      if (!resolved.enabled) {
+      if (!resolved.enabled || piByokProvider(resolved.instanceId)) {
         return {
           commands: [],
           source: "disabled",
@@ -475,6 +482,8 @@ const make = Effect.gen(function* () {
             isolateMalformedModelDescriptors({ provider: resolved.provider, result }),
           ),
         );
+      // A bundled catalog is local and must reflect the current session's key immediately.
+      if (piByokProvider(resolved.instanceId)) return yield* discover(resolved);
       // OMP owns a five-minute CLI catalog cache. Do not layer the shared
       // thirty-minute fresh window or persisted catalogs over that cadence.
       if (resolved.provider === "omp") {
