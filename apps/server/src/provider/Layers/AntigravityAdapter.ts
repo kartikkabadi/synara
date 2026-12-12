@@ -62,7 +62,11 @@ import {
   type AgentGatewaySessionLease,
   withAgentGatewayTurnCancellation,
 } from "../../agentGateway/sessionLease.ts";
-import { buildProviderProcessEnv } from "../providerProcessEnv.ts";
+import {
+  buildProviderProcessEnv,
+  isUnsupportedAntigravityAccount,
+  ANTIGRAVITY_ACCOUNT_ERROR,
+} from "../providerProcessEnv.ts";
 import { ServerConfig, type ServerConfigShape } from "../../config.ts";
 import {
   ProviderAdapterProcessError,
@@ -144,9 +148,7 @@ import {
 } from "../acp/AntigravityAcpSupport.ts";
 import { readAntigravityEditedFile, withAntigravityEditDiff } from "../acp/AntigravityEditDiff.ts";
 import {
-  type AntigravityChildWork,
   asAntigravitySubagentCall,
-  readAntigravityChildWork,
   resolveAntigravityProfile,
 } from "../acp/AntigravityChildWork.ts";
 import {
@@ -263,14 +265,7 @@ interface AntigravitySessionContext {
   readonly runningToolCallIds: Set<string>;
   /** Folders the session works in; edit diffs only read files inside them. */
   readonly workspaceRoots: ReadonlyArray<string>;
-  readonly subagentCalls: Map<
-    string,
-    {
-      readonly toolCall: AcpToolCallState;
-      readonly rawPayload: unknown;
-    }
-  >;
-  subagentChildren: ReadonlyMap<string, ReadonlyArray<AntigravityChildWork>>;
+  readonly subagentCalls: Map<string, AcpToolCallState>;
   /** Set while a turn whose prompt returned waits for background commands. */
   backgroundWaitTurnId: TurnId | undefined;
   /** Resolves once the requested model is applied; turns wait on it. */
@@ -359,16 +354,16 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
       method: "session/start" | "model/list",
       instanceId?: string,
       environment?: Readonly<Record<string, string>>,
-    ) => {
-      const homeError = (cause: unknown) =>
-        new ProviderAdapterRequestError({
-          provider: PROVIDER,
-          method,
-          detail: `Failed to prepare the private provider account home. ${cause instanceof Error ? cause.message : String(cause)}`,
-          cause,
-        });
-      return Effect.gen(function* () {
-        const baseEnvironment = yield* Effect.try({
+    ) =>
+      Effect.gen(function* () {
+        if (isUnsupportedAntigravityAccount(environment, instanceId)) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: method,
+            issue: ANTIGRAVITY_ACCOUNT_ERROR,
+          });
+        }
+        return yield* Effect.try({
           try: () =>
             buildProviderProcessEnv({
               driver: "antigravity",
@@ -377,18 +372,15 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
               homeDir: serverConfig.homeDir,
               isolationRootDir: serverConfig.stateDir,
             }),
-          catch: homeError,
+          catch: (cause) =>
+            new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method,
+              detail: "Failed to prepare the Antigravity CLI environment.",
+              cause,
+            }),
         });
-        if (environment !== undefined && baseEnvironment.HOME) {
-          // Configured homes bypass the synthetic-home preparation above.
-          // Recursive creation also verifies an existing home is a directory.
-          yield* fileSystem
-            .makeDirectory(baseEnvironment.HOME, { recursive: true, mode: 0o700 })
-            .pipe(Effect.mapError(homeError));
-        }
-        return baseEnvironment;
       });
-    };
     const makeRuntime = dependencies.makeRuntime ?? makeAntigravityAcpRuntime;
     const runHelper = dependencies.runHelper ?? runAntigravityHelperProcess;
     const backgroundQuietMs = dependencies.backgroundQuietMs ?? ANTIGRAVITY_BACKGROUND_QUIET_MS;
@@ -528,32 +520,7 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
       rawPayload: unknown,
     ) =>
       Effect.gen(function* () {
-        const children =
-          turnId === ctx.activeTurnId ? ctx.subagentChildren.get(toolCall.toolCallId) : undefined;
-        const enrichedCall =
-          children && children.length > 0
-            ? {
-                ...toolCall,
-                data: {
-                  ...toolCall.data,
-                  receiverAgents: children.map((child) => ({
-                    threadId: child.threadId,
-                    agentRole: child.role,
-                    prompt: child.prompt,
-                  })),
-                  agentStates: Object.fromEntries(
-                    children.map((child) => [
-                      child.threadId,
-                      {
-                        status: child.status ?? (child.atWork ? "running" : "unreported"),
-                        ...(child.latestUpdate ? { latestUpdate: child.latestUpdate } : {}),
-                      },
-                    ]),
-                  ),
-                },
-              }
-            : toolCall;
-        const editedCall = yield* withAntigravityEditDiff(enrichedCall, (path) =>
+        const editedCall = yield* withAntigravityEditDiff(toolCall, (path) =>
           readAntigravityEditedFile(fileSystem, path, ctx.workspaceRoots),
         );
         yield* offerRuntimeEvent(
@@ -794,45 +761,14 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
       Effect.gen(function* () {
         ctx.backgroundWaitTurnId = turnId;
         const startedAt = Date.now();
-        let nextChildScanAt = startedAt;
-        let waking = false;
         while (ctx.activeTurnId === turnId && !ctx.stopped) {
           if (ctx.pendingTurnInterrupted) return;
-          if (Date.now() >= nextChildScanAt && ctx.subagentCalls.size > 0) {
-            const children = yield* readAntigravityChildWork({
-              profile: ctx.antigravityProfile,
-              sessionId: ctx.acpSessionId,
-              toolCallIds: new Set(ctx.subagentCalls.keys()),
-            }).pipe(Effect.timeoutOption(1_000));
-            nextChildScanAt = Date.now() + 1_000;
-            if (ctx.activeTurnId !== turnId || ctx.stopped || ctx.pendingTurnInterrupted) return;
-            const observed = Option.getOrUndefined(children);
-            if (observed) {
-              if (waking !== observed.waking) ctx.lastTurnActivityAt = Date.now();
-              waking = observed.waking;
-              const previous = ctx.subagentChildren;
-              ctx.subagentChildren = observed.children;
-              for (const [id, current] of observed.children) {
-                if (JSON.stringify(current) === JSON.stringify(previous.get(id))) continue;
-                const call = ctx.subagentCalls.get(id);
-                if (call) {
-                  ctx.lastTurnActivityAt = Date.now();
-                  yield* emitToolCall(ctx, call.toolCall, turnId, call.rawPayload);
-                }
-              }
-            }
-          }
-          const childrenAtWork = [...ctx.subagentChildren.values()].some((children) =>
-            children.some((child) => child.atWork),
-          );
           const quietFor = Date.now() - (ctx.lastTurnActivityAt ?? startedAt);
           if (ctx.pendingUserInputs.size > 0 || ctx.pendingApprovals.size > 0) {
             yield* Effect.sleep(ANTIGRAVITY_BACKGROUND_POLL_MS);
             continue;
           }
           if (
-            !waking &&
-            !childrenAtWork &&
             ctx.runningToolCallIds.size === 0 &&
             ctx.activeSteerRequests === 0 &&
             quietFor >= backgroundQuietMs
@@ -910,7 +846,7 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
           const modelSelection =
             input.modelSelection?.provider === PROVIDER ? input.modelSelection : undefined;
           const providerOptions = input.providerOptions?.antigravity;
-          // A failed home preparation must leave the current session available.
+          // Validate the account before replacing the current session.
           const baseEnvironment = yield* prepareAccountEnvironment(
             "session/start",
             input.providerInstanceId,
@@ -1291,7 +1227,6 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
             runningToolCallIds: new Set(),
             workspaceRoots: [cwd, ...(input.additionalDirectories ?? [])],
             subagentCalls: new Map(),
-            subagentChildren: new Map(),
             backgroundWaitTurnId: undefined,
             sessionConfigReady,
             teardownComplete,
@@ -1386,7 +1321,7 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
                   }
                   const preparedLaunch = asAntigravitySubagentCall(
                     event.toolCall,
-                    ctx.subagentCalls.get(event.toolCall.toolCallId)?.toolCall,
+                    ctx.subagentCalls.get(event.toolCall.toolCallId),
                   );
                   const toolCall = preparedLaunch ?? event.toolCall;
                   const owner = ctx.toolCallOwners.get(toolCall.toolCallId);
@@ -1401,10 +1336,7 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
                   }
                   ctx.lastTurnActivityAt = Date.now();
                   if (preparedLaunch) {
-                    ctx.subagentCalls.set(toolCall.toolCallId, {
-                      toolCall,
-                      rawPayload: event.rawPayload,
-                    });
+                    ctx.subagentCalls.set(toolCall.toolCallId, toolCall);
                   }
                   if (settled) {
                     ctx.runningToolCallIds.delete(toolCall.toolCallId);
@@ -1779,7 +1711,6 @@ export function makeAntigravityAdapter(dependencies: AntigravityAdapterDependenc
         }
         ctx.runningToolCallIds.clear();
         ctx.subagentCalls.clear();
-        ctx.subagentChildren = new Map();
         ctx.lastPlanFingerprint = undefined;
         ctx.lastTurnActivityAt = Date.now();
         const { lastError: _lastError, ...sessionWithoutLastError } = ctx.session;
