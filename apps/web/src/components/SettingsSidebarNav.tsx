@@ -133,6 +133,7 @@ export function SettingsSidebarNav(props: {
       <div className="mb-3 px-1">
         <SearchInput
           shape="capsule"
+          className="[&>[data-slot=input]]:h-auto [&>[data-slot=input]]:self-stretch"
           value={query}
           spellCheck={false}
           autoCorrect="off"
