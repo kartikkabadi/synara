@@ -5,9 +5,8 @@ export const builtInUserAgent = `Synara/${version}`;
 
 type Api = "openai-completions" | "openai-responses" | "anthropic-messages";
 
-// Pi's OpenAI transport cannot replay the tool-call signatures required by Gemini 3.
 export function supportsGeminiTools(id: string) {
-  return /^gemini-2\.5-(flash(-lite)?|pro)$/.test(id);
+  return /^gemini-(2\.5|3(?:\.\d+)?)-(flash(-lite)?|pro)(-preview)?$/.test(id);
 }
 
 export type PiByokDiscovery =

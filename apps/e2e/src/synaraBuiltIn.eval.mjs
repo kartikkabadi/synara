@@ -26,7 +26,7 @@ const presetRoutes = {
   "opencode-go": "https://opencode.ai/inference/go/openai/v1/chat/completions",
   custom: customBase + "/chat/completions",
 };
-const attemptsPerRun = 7 + Object.keys(presetRoutes).length;
+const attemptsPerRun = 8 + Object.keys(presetRoutes).length;
 const digest = (key) => createHash("sha256").update(key).digest("hex");
 const followPrompt = "Continue this thread and acknowledge the previous tool result.";
 const freshPrompt = "Please confirm this fresh local chat.";
@@ -184,6 +184,46 @@ async function installFixture() {
             (tools[0].function?.name ?? tools[0].name) === toolName,
           "unexpected tools " + preset,
         );
+        if (preset === "google") {
+          const signature = "offline-gemini-tool-signature";
+          const result = body.messages.find((m) => m.role === "tool");
+          if (!result) {
+            const call = {
+              index: 0,
+              id: "call_google",
+              type: "function",
+              function: {
+                name: toolName,
+                arguments: JSON.stringify({
+                  code: 'return await tools.call("synara_list_projects", {});',
+                }),
+              },
+              extra_content: { google: { thought_signature: signature } },
+            };
+            const chunk = {
+              id: "chatcmpl-tool",
+              object: "chat.completion.chunk",
+              created: 1,
+              model: body.model,
+              choices: [
+                {
+                  index: 0,
+                  delta: { role: "assistant", tool_calls: [call] },
+                  finish_reason: "tool_calls",
+                },
+              ],
+            };
+            console.log("eval: verified google tool call");
+            return new Response("data: " + JSON.stringify(chunk) + "\n\ndata: [DONE]\n\n", {
+              headers: { "content-type": "text/event-stream" },
+            });
+          }
+          assert(result.content.includes(process.env.BYOK_EVAL_PROJECT));
+          const call = body.messages
+            .flatMap((m) => m.tool_calls ?? [])
+            .find((c) => c.id === result.tool_call_id);
+          assert.equal(call?.extra_content?.google?.thought_signature, signature);
+        }
         const text = "offline " + preset + " verified";
         const events =
           preset === "xai"
@@ -439,7 +479,11 @@ async function evaluate(rpc, home, accounts, project, check, issues) {
       models.length && models.every((m) => m.slug.startsWith(upstream + "/")),
       "incorrect catalog",
     );
-    const model = models[0].slug;
+    const model =
+      upstream === "google"
+        ? models.find((m) => m.slug.startsWith("google/gemini-3"))?.slug
+        : models[0].slug;
+    assert(model, "missing compatible model");
     if (upstream in presetRoutes) {
       const turn = {
         threadId: randomUUID(),

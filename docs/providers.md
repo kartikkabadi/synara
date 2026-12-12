@@ -352,7 +352,8 @@ On the computer running Synara, open **Settings → Accounts → Synara Built-in
 Choose **Connect API key** and enter a key for OpenAI, Anthropic, Google Gemini, OpenRouter,
 xAI, DeepSeek, Groq, Mistral, OpenCode, or OpenCode Go. OpenCode and Go use separate model
 catalogs and inference endpoints. Synara does not switch between them. Built-in Gemini supports
-2.5 Flash, Flash Lite and Pro. The bundled streaming client cannot yet replay Gemini 3 tool signatures.
+compatible 2.5 and 3-series Flash, Flash Lite and Pro chat models. Synara preserves tool-call
+signatures when it returns results to the same Gemini model.
 Select **Use for new chats** to make the account your default. You can also select the
 account and a compatible model in the chat picker. No separate CLI installation is required.
 

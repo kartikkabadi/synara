@@ -55,7 +55,7 @@ export async function createBuiltInRuntime(
   account: PiByokAccount,
   signal?: AbortSignal,
 ) {
-  const { InMemoryCredentialStore } =
+  const { InMemoryCredentialStore, lazyStream } =
     await importPackage<typeof import("@earendil-works/pi-ai")>("@earendil-works/pi-ai");
   const runtime = await sdk.ModelRuntime.create({
     credentials: new InMemoryCredentialStore(),
@@ -115,7 +115,90 @@ export async function createBuiltInRuntime(
     }
     runtime.registerProvider("google", { baseUrl, api: "openai-completions", models });
   }
+  if (account.provider === "google" || account.provider === "custom")
+    preserveGeminiToolCalls(runtime, lazyStream);
   return runtime;
+}
+
+// Gemini requires a signature on the original function call. Pi’s OpenAI adapter
+// drops extra_content, so retain each signature on the corresponding SDK tool
+// block and restore it only for the same provider and model on the next request.
+function preserveGeminiToolCalls(
+  runtime: ModelRuntime,
+  lazyStream: typeof import("@earendil-works/pi-ai").lazyStream,
+) {
+  const stream = runtime.streamSimple.bind(runtime);
+  runtime.streamSimple = (model, context, options) => {
+    if (model.api !== "openai-completions" || !supportsGeminiTools(model.id))
+      return stream(model, context, options);
+    const previous = new Map<string, string>();
+    for (const message of context.messages) {
+      if (
+        message.role !== "assistant" ||
+        message.provider !== model.provider ||
+        message.model !== model.id
+      )
+        continue;
+      for (const part of message.content)
+        if (part.type === "toolCall" && part.thoughtSignature)
+          previous.set(part.id, part.thoughtSignature);
+    }
+    const signatures = new Map<string, string>();
+    const ids = new Map<number, string>();
+    const source = stream(model, context, {
+      ...options,
+      async onProviderStreamEvent(data, target) {
+        await options?.onProviderStreamEvent?.(data, target);
+        const chunk = data as {
+          choices?: {
+            delta?: {
+              tool_calls?: {
+                id?: string;
+                index?: number;
+                extra_content?: { google?: { thought_signature?: string } };
+              }[];
+            };
+          }[];
+        };
+        const calls = chunk?.choices?.[0]?.delta?.tool_calls;
+        if (!Array.isArray(calls)) return;
+        for (const call of calls) {
+          const index = call.index ?? 0;
+          if (typeof call.id === "string") ids.set(index, call.id);
+          const id = ids.get(index);
+          const signature = call.extra_content?.google?.thought_signature;
+          if (id && typeof signature === "string" && signature) signatures.set(id, signature);
+        }
+      },
+      async onPayload(payload, target) {
+        const body = (await options?.onPayload?.(payload, target)) ?? payload;
+        const requests = body as {
+          messages?: { role: string; tool_calls?: { id: string; extra_content?: unknown }[] }[];
+        };
+        for (const message of requests.messages ?? []) {
+          if (message.role !== "assistant") continue;
+          for (const call of message.tool_calls ?? []) {
+            const signature = previous.get(call.id);
+            if (signature) call.extra_content = { google: { thought_signature: signature } };
+          }
+        }
+        return body;
+      },
+    });
+    async function* signed() {
+      for await (const event of source) {
+        if (event.type === "done") {
+          for (const part of event.message.content) {
+            if (part.type !== "toolCall") continue;
+            const signature = signatures.get(part.id);
+            if (signature) part.thoughtSignature = signature;
+          }
+        }
+        yield event;
+      }
+    }
+    return lazyStream(model, async () => signed());
+  };
 }
 
 export function bindBuiltInAccount(
