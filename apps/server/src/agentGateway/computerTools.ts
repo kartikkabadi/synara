@@ -8,7 +8,7 @@ import {
   computerRefNeedsScrollCoordinates,
   observedScrollViewport,
 } from "../computer/computerElementIdentity.ts";
-import { makeComputerSpaceTools } from "./computerSpaceTools.ts";
+import { makeComputerSpaceTools, readMembershipId } from "./computerSpaceTools.ts";
 import { cursorToolActivity } from "../computer/cursorActivity.ts";
 import { waitForControl } from "../computer/waitForControl.ts";
 import {
@@ -1782,11 +1782,7 @@ export function makeAgentGatewayComputerTools(
           `ref ${target.ref} is a ${entry.role}, not ${JSON.stringify(target.role)}. Observe again with computer_get_state.`,
         );
       }
-      if (
-        target.windowId !== undefined &&
-        entry.windowId !== null &&
-        target.windowId !== entry.windowId
-      ) {
+      if (target.windowId !== undefined && target.windowId !== entry.windowId) {
         throw new ToolInputError(
           `ref ${target.ref} is in window ${JSON.stringify(entry.windowId)}, not ${JSON.stringify(target.windowId)}. Observe again with computer_get_state.`,
         );
@@ -1970,11 +1966,15 @@ export function makeAgentGatewayComputerTools(
     return `${toolName}${stable(rest)}`;
   };
 
+  type CheckWindow = (index: number) => Promise<void>;
+  type ComputerToolRun = (
+    args: Record<string, unknown>,
+    context: ToolContext,
+    checkWindow: CheckWindow,
+  ) => Promise<unknown>;
+
   const handle =
-    (
-      name: string,
-      run: (args: Record<string, unknown>, context: ToolContext) => Promise<unknown>,
-    ) =>
+    (name: string, run: ComputerToolRun) =>
     (args: Record<string, unknown>, context: ToolContext) => {
       const guidance = guidanceCadence.shouldRefresh(context.callerThreadId)
         ? COMPUTER_TOOL_REFRESH_GUIDANCE
@@ -2012,6 +2012,88 @@ export function makeAgentGatewayComputerTools(
       let progressAction: ComputerProgressAction | undefined;
       return Effect.tryPromise({
         try: async (abortSignal) => {
+          // Pin the cached observation before any approval wait. No desktop reads here.
+          if (mutating && manager.agentDialect === "macos") args = structuredClone(args);
+          const batch = name === "computer_run" && Array.isArray(args.steps);
+          // Earlier steps can aim another window. Keep the identities seen before consent.
+          const originalWindows = new Map<string, ReturnType<typeof manager.observedWindow>>();
+          const rememberWindow = (raw: unknown) => {
+            if (!mutating || manager.agentDialect !== "macos" || !raw || typeof raw !== "object")
+              return undefined;
+            const step = raw as Record<string, unknown>;
+            // Frame placement takes desktop points, not screenshot pixels.
+            const pixel =
+              name !== "computer_set_window_frame" &&
+              (!batch || step.type !== "set_window_frame") &&
+              typeof step.x === "number" &&
+              typeof step.y === "number";
+            const frameId = pixel ? readScreenshotIdArg(step) : undefined;
+            const frame = pixel ? frames.resolve(context.callerThreadId, frameId) : undefined;
+            if (frame && frameId === undefined) step.screenshot_id = frame.id;
+            const refWindow =
+              typeof step.ref === "number"
+                ? elementRefTables.get(context.callerThreadId)?.entries.get(step.ref)?.windowId
+                : undefined;
+            const explicit =
+              args.window_id ??
+              args.windowId ??
+              step.window_id ??
+              step.windowId ??
+              refWindow ??
+              frame?.windowId;
+            const keyboard =
+              (["computer_type_text", "computer_press_key", "computer_paste"].includes(name) ||
+                (batch &&
+                  (step.type === "type_text" ||
+                    step.type === "press_key" ||
+                    step.type === "paste"))) &&
+              step.bundle_id == null &&
+              step.bundleId == null;
+            const implicit = keyboard && explicit == null;
+            const id = implicit ? context.codeModeKeyboard?.windowId : explicit;
+            const row = typeof id === "string" ? manager.observedWindow(id.trim()) : undefined;
+            if (row) originalWindows.set(row.id, row);
+            if (!implicit && typeof id !== "string") return undefined;
+            return { row, frame, frameId, implicit };
+          };
+          const rememberStep = (raw: unknown) => {
+            if (raw && typeof raw === "object") {
+              const step = raw as Record<string, unknown>;
+              if (name === "computer_drag" || (batch && step.type === "drag")) {
+                return [rememberWindow(step.from), rememberWindow(step.to)];
+              }
+            }
+            return [rememberWindow(raw)];
+          };
+          const observations = batch
+            ? (args.steps as unknown[]).slice(0, COMPUTER_RUN_MAX_STEPS).map(rememberStep)
+            : [rememberStep(args)];
+          const checkObservation = async (observation: ReturnType<typeof rememberWindow>) => {
+            if (!observation) return;
+            const aim = context.codeModeKeyboard?.windowId;
+            const row = observation.implicit && aim ? originalWindows.get(aim) : observation.row;
+            if (!row) {
+              throw new ComputerTargetError({
+                code: "computer_target_not_found",
+                message:
+                  "No cached observation for this window. Call computer_list_windows before input.",
+              });
+            }
+            await manager.assertObservedWindowCurrent(row);
+            if (
+              observation.frame &&
+              frames.resolve(context.callerThreadId, observation.frameId) !== observation.frame
+            ) {
+              throw new ComputerTargetError({
+                code: "computer_target_refused",
+                message: "The screenshot changed before input. Observe the window again.",
+              });
+            }
+          };
+          const checkWindow: CheckWindow = async (index) => {
+            for (const observation of observations[index] ?? [])
+              await checkObservation(observation);
+          };
           if (name === "computer_invoke_menu" && args.delivery_mode === "background") {
             throw new ToolInputError(
               "computer_invoke_menu requires foreground delivery and explicit visible-use authorization; it cannot preserve background focus.",
@@ -2136,8 +2218,8 @@ export function makeAgentGatewayComputerTools(
                 // state — are the model's observations, with the same authority
                 // to satisfy a pending observation requirement.
                 name === "computer_run"
-                  ? withModelDesktopObservation(() => run(args, context))
-                  : run(args, context),
+                  ? withModelDesktopObservation(() => run(args, context, checkWindow))
+                  : run(args, context, checkWindow),
             );
           const finishTurnTiming =
             name !== "computer_run" &&
@@ -2179,6 +2261,7 @@ export function makeAgentGatewayComputerTools(
                       signal: abortSignal,
                     });
                     abortSignal.throwIfAborted();
+                    if (!batch) await checkWindow(0);
                     const foreground =
                       args.delivery_mode === "foreground" ||
                       name === "computer_activate_window" ||
@@ -2412,7 +2495,7 @@ export function makeAgentGatewayComputerTools(
     title: string,
     description: string,
     inputSchema: Record<string, unknown>,
-    run: (args: Record<string, unknown>, context: ToolContext) => Promise<unknown>,
+    run: ComputerToolRun,
     /**
      * Overrides the write annotations for an action that is not one. Only the
      * hover uses it: it posts mouse movement, presses nothing, and never aims the
@@ -3329,6 +3412,7 @@ export function makeAgentGatewayComputerTools(
   const runComputerBatch = async (
     args: Record<string, unknown>,
     context: ToolContext,
+    checkWindow: CheckWindow,
   ): Promise<unknown> => {
     const threadId = context.callerThreadId;
     const entries = args.steps;
@@ -3342,6 +3426,18 @@ export function makeAgentGatewayComputerTools(
     }
     // Validate everything before anything dispatches: a batch that cannot
     // parse is refused whole rather than running its good half.
+    const pinnedWindowId = readWindowIdArg(args);
+    if (
+      pinnedWindowId &&
+      (dialect !== "macos" ||
+        args.form_bundle_id != null ||
+        args.delivery_mode === "foreground" ||
+        (args.windowId != null && args.windowId !== pinnedWindowId))
+    ) {
+      throw new ToolInputError(
+        "A pinned run needs one macOS window_id and background delivery. Omit form_bundle_id.",
+      );
+    }
     const form = await prepareNamedForm(args, entries);
     const rawSteps = form?.steps ?? entries;
     const prepared: PreparedRunStep[] = await Promise.all(
@@ -3349,7 +3445,7 @@ export function makeAgentGatewayComputerTools(
         if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
           throw new ToolInputError(`Step ${index} must be an object with a "type" field.`);
         }
-        const step = entry as Record<string, unknown>;
+        let step = entry as Record<string, unknown>;
         const type = readStringArg(step, "type");
         const fields = type === undefined ? undefined : RUN_STEP_FIELDS[type];
         if (type === undefined || fields === undefined) {
@@ -3380,6 +3476,37 @@ export function makeAgentGatewayComputerTools(
             `Step ${index}: require_satisfied needs an unconditional verify_state step that stops on error. Omit if_element, unless_element and continue_on_error:true.`,
           );
         }
+        if (pinnedWindowId) {
+          if (
+            !fields.includes("window_id") ||
+            [
+              "activate_window",
+              "invoke_menu",
+              "kill_app",
+              "set_window_frame",
+              "set_window_minimized",
+            ].includes(type) ||
+            continueOnError
+          ) {
+            throw new ToolInputError(
+              `Step ${index}: pinned runs require window-local steps that stop on error.`,
+            );
+          }
+          const bind = (target: Record<string, unknown>) => {
+            if (
+              (target.window_id != null && target.window_id !== pinnedWindowId) ||
+              (target.windowId != null && target.windowId !== pinnedWindowId)
+            ) {
+              throw new ToolInputError(`Step ${index}: target conflicts with the run's window_id.`);
+            }
+            return { ...target, window_id: pinnedWindowId };
+          };
+          step = bind(step);
+          for (const key of ["if_element", "unless_element"]) {
+            const condition = readRecordArg(step, key);
+            if (condition) step[key] = bind(condition);
+          }
+        }
         const run = await prepareRunStep(type, step, context, form !== undefined);
         return {
           type,
@@ -3409,7 +3536,7 @@ export function makeAgentGatewayComputerTools(
     let stopped = false;
     let stoppedReason: "no_usable_window" | undefined;
     // The window the last step touched scopes the closing state read.
-    let lastWindowId = form?.windowId;
+    let lastWindowId = pinnedWindowId ?? form?.windowId;
     let menuObservationBundle: string | undefined;
     for (const [index, preparedStep] of prepared.entries()) {
       // Between steps, not just around the batch: a revocation or a dead turn
@@ -3447,7 +3574,10 @@ export function makeAgentGatewayComputerTools(
       }
       const isMacMenu = preparedStep.type === "invoke_menu" && dialect === "macos";
       const stepMenuBundle = isMacMenu ? readStringArg(preparedStep.step, "bundle_id") : undefined;
+      let checked = false;
       try {
+        await checkWindow(index);
+        checked = true;
         const value = await manager.cursorActivity.during(
           threadId,
           cursorToolActivity(`computer_${preparedStep.type}`),
@@ -3458,7 +3588,15 @@ export function makeAgentGatewayComputerTools(
           value !== null &&
           typeof (value as { windowId?: unknown }).windowId === "string"
         ) {
-          lastWindowId = (value as { windowId: string }).windowId;
+          const resultWindowId = (value as { windowId: string }).windowId;
+          if (pinnedWindowId && resultWindowId !== pinnedWindowId) {
+            throw new ComputerTargetError({
+              code: "computer_target_invalid",
+              message:
+                "The step reported a different window. Input may have run. Inspect before continuing and never replay it.",
+            });
+          }
+          lastWindowId = resultWindowId;
           if (context.codeModeKeyboard && !READ_ONLY_RUN_STEP_TYPES.has(preparedStep.type)) {
             context.codeModeKeyboard.windowId = lastWindowId;
           }
@@ -3515,7 +3653,7 @@ export function makeAgentGatewayComputerTools(
           ok: false,
           error: runStepError(error),
         });
-        if (!preparedStep.continueOnError) {
+        if (!checked || !preparedStep.continueOnError) {
           stopped = true;
           break;
         }
@@ -3661,7 +3799,7 @@ export function makeAgentGatewayComputerTools(
       requiresActiveTurn: true,
       definition: {
         name: "computer_list_windows",
-        description: `List windows topmost-first with bounds, stackingIndex and occludedBy. Use app to avoid returning unrelated windows. Use its window_id for subsequent input without activation. ${WINDOW_FOCUS_NOTE} Use computer_activate_window within task consent when needed; never replay uncertain input.${windowListCompletenessNote(dialect)}`,
+        description: `List windows topmost-first with bounds, stackingIndex and occludedBy. Pass one observed id as window_id for background input. ${WINDOW_FOCUS_NOTE}${windowListCompletenessNote(dialect)}`,
         inputSchema: {
           type: "object",
           properties: {
@@ -3669,6 +3807,15 @@ export function makeAgentGatewayComputerTools(
               type: "string",
               description: "Filter by exact appName, ignoring case.",
             },
+            ...(dialect === "macos"
+              ? {
+                  space_id: { type: "integer", description: "Match a reported spaceIds entry." },
+                  display_id: {
+                    type: "integer",
+                    description: "Match a physical displayIds entry.",
+                  },
+                }
+              : {}),
           },
           additionalProperties: false,
         },
@@ -3679,15 +3826,19 @@ export function makeAgentGatewayComputerTools(
       },
       handler: handle("computer_list_windows", async (args) => {
         const app = readStringArg(args, "app")?.toLocaleLowerCase();
+        const spaceId = readMembershipId(args, "space_id");
+        const displayId = readMembershipId(args, "display_id");
         const result = await manager.listWindows();
-        return app
-          ? {
-              ...result,
-              windows: result.windows.filter(
-                (window) => window.appName?.toLocaleLowerCase() === app,
-              ),
-            }
-          : result;
+        const windows = result.windows.filter(
+          (window) =>
+            (app === undefined || window.appName?.toLocaleLowerCase() === app) &&
+            (spaceId === undefined || window.spaceIds?.includes(spaceId)) &&
+            (displayId === undefined ||
+              ("displayIds" in window &&
+                Array.isArray(window.displayIds) &&
+                window.displayIds.includes(displayId))),
+        );
+        return { ...result, windows };
       }),
     },
     {
@@ -4351,7 +4502,7 @@ export function makeAgentGatewayComputerTools(
       definition: {
         name: "computer_inspect",
         description:
-          "Inspect clipboard, a magnified window region, desktop inventory or cursor position. Read computer_help with the selected tool for its argument schema. Clipboard reads require task approval.",
+          "Inspect macOS Spaces, clipboard, zoom, desktop inventory or cursor. Use computer_help with tool for fields. Clipboard reads require task approval.",
         inputSchema: {
           type: "object",
           properties: {
@@ -5148,12 +5299,16 @@ export function makeAgentGatewayComputerTools(
     actionEntry(
       "computer_run",
       "Run computer actions",
-      `Up to 25 desktop steps. ${MACOS_MENU_TARGETING} Stops on error unless continue_on_error:true. Use computer_help({tool:"computer_" + type}) for step fields.`,
+      `Up to 25 steps. ${MACOS_MENU_TARGETING} Stops unless continue_on_error:true. Fields via computer_help({tool:"computer_" + type}).`,
       {
         type: "object",
         properties: {
           ...(dialect === "macos"
             ? {
+                window_id: {
+                  type: "string",
+                  description: "Pin all steps to this background window. Stop on error.",
+                },
                 form_bundle_id: {
                   type: "string",
                   description: "Running macOS app bundle.",
@@ -5180,8 +5335,7 @@ export function makeAgentGatewayComputerTools(
           },
           include_screenshot: {
             type: "boolean",
-            description:
-              "Final screenshot of the affected window for a visual receipt. Defaults to false.",
+            description: "Final window screenshot. Default false.",
           },
         },
         required: ["steps"],
@@ -5278,7 +5432,7 @@ function launchAppArgumentNote(dialect: ComputerAgentDialect): string {
  */
 function windowListCompletenessNote(dialect: ComputerAgentDialect): string {
   return dialect === "macos"
-    ? " If the result carries a setupRequired note about a screen-capture grant, this list is also incomplete: without that grant macOS withholds window titles, and an untitled off-screen window cannot be addressed and is left out — so minimized and other-Space windows disappear from it. What it does report is accurate."
+    ? " On macOS, displayIds are physical display numbers. spaceIds are memberships. Filters require reported matches. For fullscreen and per-display Spaces use computer_help({topic:'spaces'}). Missing screen-capture permission can omit titles and offscreen windows."
     : "";
 }
 

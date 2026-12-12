@@ -17,11 +17,16 @@ interface SpaceToolsOptions {
   readonly resolveSpaceDesignation?: (context: ToolContext) => Promise<readonly number[]>;
 }
 
-function spaceId(value: unknown, required: boolean): number | undefined {
+export function readMembershipId(
+  args: Record<string, unknown>,
+  key: "space_id" | "display_id",
+  required = false,
+): number | undefined {
+  const value = args[key];
   if (value === undefined && !required) return undefined;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
     throw new ToolInputError(
-      '"space_id" must be a positive safe integer from the current Space inventory.',
+      `"${key}" must be a positive safe integer from the current inventory.`,
     );
   }
   return value;
@@ -45,7 +50,7 @@ export function makeComputerSpaceTools(options: SpaceToolsOptions): readonly Too
       definition: {
         name: "computer_spaces",
         description:
-          "Observe managed macOS Spaces, including empty Spaces, or reserve an existing user-designated noncurrent Space for this task. Selection returns an exact window_id to drive in place; it never activates or moves anything. No native Space create/move/switch/follow is supported. Read computer_help topic spaces for designation and limits.",
+          "Inspect managed macOS Spaces by id, kind (desktop/fullscreen/unknown), displayId and current status. Join windows by spaceIds. Reserve only a user-designated noncurrent Space. Fullscreen requires one exact window on a single display. Pass reservation.selectedWindowId as window_id. No activation, creation, move, switch or follow. See computer_help topic spaces.",
         inputSchema: {
           type: "object",
           properties: {
@@ -62,7 +67,7 @@ export function makeComputerSpaceTools(options: SpaceToolsOptions): readonly Too
             window_id: {
               type: "string",
               description:
-                "Exact existing window in the reserved Space; required for select, optional with reserve or peek. Selection changes only the task's logical target.",
+                "Exact observed window. Required for select and fullscreen reserve. Optional for desktop reserve and peek. Never activates it.",
             },
           },
           additionalProperties: false,
@@ -91,7 +96,7 @@ export function makeComputerSpaceTools(options: SpaceToolsOptions): readonly Too
         }
         if (!["list", "reserve", "release", "select", "peek"].includes(operation))
           throw new ToolInputError("Unknown Space operation.");
-        const id = spaceId(args.space_id, operation === "reserve");
+        const id = readMembershipId(args, "space_id", operation === "reserve");
         const windowId = args.window_id;
         if (
           windowId !== undefined &&
@@ -129,9 +134,9 @@ export function makeComputerSpaceTools(options: SpaceToolsOptions): readonly Too
             changedDesktop: false,
           };
         }
-        const snapshot = await broker.inspect(id);
         if (operation === "list" && windowId !== undefined)
           throw new ToolInputError("Use peek to inspect one exact window.");
+        const snapshot = await broker.inspect(id);
         const target =
           windowId === undefined
             ? undefined
@@ -150,11 +155,24 @@ export function makeComputerSpaceTools(options: SpaceToolsOptions): readonly Too
               }),
             )
           : undefined;
+        const current = state?.windows.find((window) => window.id === windowId);
+        if (
+          target &&
+          (!current ||
+            current.pid !== target.pid ||
+            (id !== undefined && !current.spaceIds?.includes(id)))
+        ) {
+          throw new ComputerSpaceError(
+            "computer_space_target_membership_unproven",
+            "The window or Space changed during peek. List windows again before input.",
+          );
+        }
         return {
           operation,
-          ...snapshot,
+          inventory: snapshot.inventory,
+          windows: current ? [current] : snapshot.windows,
           reservation: publicReservation(broker.reservationFor(owner)),
-          ...(state ? { state } : {}),
+          ...(state && current ? { state: { ...state, windows: [current] } } : {}),
           changedDesktop: false,
         };
       }),
