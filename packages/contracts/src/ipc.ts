@@ -432,6 +432,7 @@ import type {
   ServerRefreshProvidersResult,
   ServerStopLocalServerInput,
   ServerStopLocalServerResult,
+  ServerSetPiByokKeyInput,
   ServerUpdateSettingsInput,
   ServerUpdateSettingsResult,
   ServerEditKeybindingsInput,
@@ -1493,6 +1494,7 @@ export interface NativeApi {
     getConfig: () => Promise<ServerConfig>;
     getEnvironment: () => Promise<ServerGetEnvironmentResult>;
     getSettings: () => Promise<ServerGetSettingsResult>;
+    setPiByokKey: (input: ServerSetPiByokKeyInput) => Promise<void>;
     updateSettings: (input: ServerUpdateSettingsInput) => Promise<ServerUpdateSettingsResult>;
     getAuthSession: () => Promise<AuthSessionState>;
     bootstrapAuth: (input: AuthBootstrapInput) => Promise<AuthBootstrapResult>;

@@ -6,17 +6,34 @@
 // Layer: Shared provider UI
 // Exports: ProviderGuidedSignIn
 
+import { piByokProvider } from "@synara/contracts";
 import { useEffect, useLayoutEffect, useRef } from "react";
 
 import { useAppSettings } from "~/appSettings";
 
+import { BuiltInKeyDialog } from "./SynaraBuiltIn";
 import { type ProviderSignInAccount, useProviderAccountSignIn } from "./providerAccountShared";
 
-export function ProviderGuidedSignIn(props: {
+type GuidedSignInProps = {
   readonly account: ProviderSignInAccount;
   /** Runs when the sign-in window closes or could not open. */
   readonly onClosed: () => void;
-}) {
+};
+
+export function ProviderGuidedSignIn(props: GuidedSignInProps) {
+  const vendor = piByokProvider(props.account.instanceId);
+  return vendor ? (
+    <BuiltInKeyDialog
+      initialVendor={vendor}
+      instanceId={props.account.instanceId}
+      onClosed={props.onClosed}
+    />
+  ) : (
+    <ProviderCliSignIn {...props} />
+  );
+}
+
+function ProviderCliSignIn(props: GuidedSignInProps) {
   const { updateSettingsAndWait } = useAppSettings();
   const onClosedRef = useRef(props.onClosed);
   useLayoutEffect(() => {

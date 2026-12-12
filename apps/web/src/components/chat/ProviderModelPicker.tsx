@@ -4,6 +4,7 @@
 // Depends on: provider availability metadata, shared menu primitives, and picker trigger styling.
 
 import {
+  piByokProvider,
   type ModelSlug,
   type ProviderInstanceId,
   ProviderKind,
@@ -796,7 +797,9 @@ export const ProviderModelMenuItems = function ProviderModelMenuItems(
           // Several accounts: each is its own entry, like another provider would be.
           return accounts.map((account) => {
             const accountAvailability = resolveInstanceAvailability(account);
-            const accountLabel = providerAccountQualifiedLabel(option.label, account.label);
+            const accountLabel = piByokProvider(account.instanceId)
+              ? account.label
+              : providerAccountQualifiedLabel(option.label, account.label);
             const accountIcon = (
               <span className="relative flex shrink-0">
                 <OptionIcon

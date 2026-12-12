@@ -18,7 +18,7 @@ import type {
   ServerProviderStatusState,
   ServerProviderUpdateState,
 } from "@synara/contracts";
-import { ProviderKind, ServerProviderUpdateError } from "@synara/contracts";
+import { piByokProvider, ProviderKind, ServerProviderUpdateError } from "@synara/contracts";
 import { parseCodexConfigModelProvider } from "@synara/shared/codexConfig";
 import { envPathKeyFor } from "@synara/shared/executable";
 import { isPathName, mergePathEntries } from "@synara/shared/shell";
@@ -106,6 +106,7 @@ import {
   type CommandResult,
 } from "../providerCliOutput";
 import { probeProviderCliVersion } from "../providerCliVersionProbe";
+import { PiByokCredentials } from "../piByokCredentials";
 import { ProviderHealth, type ProviderHealthShape } from "../Services/ProviderHealth";
 import {
   orderProviderStatuses,
@@ -3011,6 +3012,7 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
       const path = yield* Path.Path;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const serverConfig = yield* ServerConfig;
+      const builtInKeys = Option.getOrUndefined(yield* Effect.serviceOption(PiByokCredentials));
       const serverSettings = yield* ServerSettingsService;
       const changesPubSub = yield* Effect.acquireRelease(
         PubSub.unbounded<ReadonlyArray<ServerProviderStatus>>(),
@@ -3040,7 +3042,10 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
       const initialSettings = yield* serverSettings.ready.pipe(
         Effect.flatMap(() => serverSettings.getSettings),
       );
-      const initialInstances = deriveProviderInstances(initialSettings);
+      // Built-in readiness is projected from this server session, never from a CLI or disk.
+      const initialInstances = deriveProviderInstances(initialSettings).filter(
+        (instance) => !piByokProvider(instance.instanceId),
+      );
       const cachedStatuses: ProviderStatuses = yield* Effect.forEach(
         initialInstances,
         (instance) =>
@@ -3172,7 +3177,7 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
         }) {
           const settings = yield* serverSettings.getSettings;
           const instance = resolveProviderInstanceTarget(settings, target);
-          if (!instance || !instance.enabled) {
+          if (!instance || !instance.enabled || piByokProvider(instance.instanceId)) {
             return makeManualProviderMaintenanceCapabilities(target.provider);
           }
           if (target.provider === "opencode" && readInstanceConfigString(instance, "serverUrl")) {
@@ -3235,6 +3240,26 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
       const applyVolatileProviderState = Effect.fn("applyVolatileProviderState")(function* (
         status: ServerProviderStatus,
       ) {
+        if (status.enabled !== false && piByokProvider(status.instanceId)) {
+          const storage = builtInKeys?.storage(status.instanceId);
+          const configured = storage !== undefined;
+          return {
+            ...status,
+            installed: true,
+            available: configured,
+            status: configured ? "ready" : "warning",
+            authStatus: configured ? "unknown" : "unauthenticated",
+            ...(configured
+              ? { authType: "apiKey", authLabel: "API key", apiKeyStorage: storage }
+              : {}),
+            message:
+              storage === "protected"
+                ? "API key saved on this computer."
+                : configured
+                  ? "API key configured for this session."
+                  : "Enter an API key on this computer.",
+          } satisfies ServerProviderStatus;
+        }
         const updateStates = yield* Ref.get(updateStatesRef);
         const updateState = updateStates.get(providerStatusIdentityKey(status));
         if (!updateState) {
@@ -3268,6 +3293,13 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
         yield* PubSub.publish(changesPubSub, projectedStatuses);
         return projectedStatuses;
       });
+
+      if (builtInKeys) {
+        yield* builtInKeys.changes.pipe(
+          Stream.runForEach(() => publishProjectedStatuses()),
+          Effect.forkIn(refreshScope),
+        );
+      }
 
       const publishProjectedStatusesForSettings = Effect.fn(
         "publishProjectedProviderStatusesForSettings",
@@ -3515,9 +3547,9 @@ export function makeProviderHealthLive(options?: { readonly providerUpdateTimeou
           Effect.flatMap(() => serverSettings.getSettings),
           Effect.flatMap((settings) =>
             runProviderHealthProbes(
-              deriveProviderInstances(settings).map((instance) =>
-                checkProviderInstanceStatus(instance),
-              ),
+              deriveProviderInstances(settings)
+                .filter((instance) => !piByokProvider(instance.instanceId))
+                .map((instance) => checkProviderInstanceStatus(instance)),
             ),
           ),
         )

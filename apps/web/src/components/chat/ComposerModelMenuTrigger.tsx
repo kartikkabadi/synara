@@ -4,7 +4,8 @@
 // Layer: Chat composer presentation
 // Depends on: menu/tooltip primitives, provider icons, and composer picker text tokens.
 
-import type { ProviderKind } from "@synara/contracts";
+import { piByokProvider, type ProviderKind } from "@synara/contracts";
+import { SynaraLogo } from "@synara/profile-ui/logo";
 import { useState } from "react";
 
 import type { FastModeNotice } from "~/lib/fastModeState";
@@ -33,6 +34,7 @@ const TRIGGER_TRAIT_LABEL_CLASS_NAME = cn("shrink-0", COMPOSER_MUTED_ACCENT_TEXT
 // it. The model and effort names always stay visible; the model name ellipsizes instead.
 export function ComposerModelMenuTrigger(props: {
   provider: ProviderKind;
+  instanceId?: string;
   /** Set while the provider has several accounts, to tell which one the composer runs in. */
   accountLabel?: string | null | undefined;
   /** The account's own name, written before the model while the provider has several. */
@@ -85,7 +87,9 @@ export function ComposerModelMenuTrigger(props: {
   if (!hasStatusLabelChanged && label.statusLabel !== initialStatusLabel) {
     setHasStatusLabelChanged(true);
   }
-  const ProviderIcon = PROVIDER_ICON_COMPONENT_BY_PROVIDER[props.provider];
+  const ProviderIcon = piByokProvider(props.instanceId)
+    ? SynaraLogo
+    : PROVIDER_ICON_COMPONENT_BY_PROVIDER[props.provider];
   const hiddenTriggerTitle = [
     props.accountLabel,
     props.hideContextWindowLabel ? props.contextWindowLabel : null,

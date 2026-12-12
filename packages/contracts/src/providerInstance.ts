@@ -5,6 +5,7 @@
 
 import { Schema, SchemaTransformation } from "effect";
 import { TrimmedNonEmptyString } from "./baseSchemas";
+import { isPiByokProvider, type PiByokProvider } from "./desktopByok";
 
 const PROVIDER_SLUG_MAX_CHARS = 64;
 const PROVIDER_SLUG_PATTERN = /^[A-Za-z][A-Za-z0-9_-]*$/;
@@ -37,6 +38,17 @@ export const isProviderDriverKind = (value: unknown): value is ProviderDriverKin
 // Instance id is the routing key: multiple ids may share the same driver.
 export const ProviderInstanceId = ProviderSlug;
 export type ProviderInstanceId = typeof ProviderInstanceId.Type;
+
+const PI_BYOK_INSTANCE =
+  /^synara-byok-([a-z-]+)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export function piByokProvider(instanceId?: string): PiByokProvider | undefined {
+  if (typeof instanceId !== "string" || instanceId.length > PROVIDER_SLUG_MAX_CHARS) {
+    return undefined;
+  }
+  const provider = PI_BYOK_INSTANCE.exec(instanceId)?.[1];
+  return isPiByokProvider(provider) ? provider : undefined;
+}
 
 export const ProviderInstanceRef = Schema.Struct({
   instanceId: ProviderInstanceId,

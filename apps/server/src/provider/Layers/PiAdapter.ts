@@ -22,7 +22,10 @@ import {
   ApprovalRequestId,
   type ChatAttachment,
   EventId,
+  DEFAULT_MODEL_BY_PROVIDER,
+  MODEL_OPTIONS_BY_PROVIDER,
   type PiModelSelection,
+  piByokProvider,
   type ProviderComposerCapabilities,
   type ProviderListCommandsResult,
   type ProviderListModelsResult,
@@ -43,6 +46,7 @@ import {
   spawnProcess as spawnPlatformProcess,
   type RuntimeSpawnOptions,
 } from "@synara/shared/processRuntime";
+import { isPiByokApiKey } from "@synara/shared/providerInstances";
 import { stripTerminalControlSequences } from "@synara/shared/text";
 import { Effect, FileSystem, Layer, Option, Queue, Stream } from "effect";
 
@@ -73,7 +77,21 @@ import {
 } from "../../agentGateway/sessionLease.ts";
 import { resolveProviderAttachmentPath } from "../providerAttachmentPaths.ts";
 import { ServerConfig } from "../../config.ts";
-import { resolvePiInstallation, type PiPackageImporter } from "../piSdkImports.ts";
+import { PiByokCredentials } from "../piByokCredentials.ts";
+import {
+  bindBuiltInAccount,
+  builtInModels,
+  builtInSessionManager,
+  builtInSessionOptions,
+  createBuiltInRuntime,
+  requireBuiltInTools,
+  type PiByokAccount,
+} from "../piByokRuntime.ts";
+import {
+  resolveBundledPiSdk,
+  resolvePiInstallation,
+  type PiPackageImporter,
+} from "../piSdkImports.ts";
 import { buildProviderChildEnvironment } from "../../providerChildEnvironment.ts";
 import {
   ProviderAdapterRequestError,
@@ -428,6 +446,7 @@ export function makePiBashProcessSupervisor(
 }
 
 interface PiSessionContext {
+  readonly builtIn?: PiByokAccount;
   harnessPolicyDelivered?: boolean;
   readonly enableComputerControl?: boolean;
   /**
@@ -2063,6 +2082,26 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
     const agentGatewayCredentials = Option.getOrUndefined(
       yield* Effect.serviceOption(AgentGatewayCredentials),
     );
+    const keys = Option.getOrUndefined(yield* Effect.serviceOption(PiByokCredentials));
+    const builtInAccount = (instanceId?: string): PiByokAccount | undefined => {
+      const provider = piByokProvider(instanceId);
+      if (!provider || !instanceId) return undefined;
+      const baseUrl = keys?.baseUrl(instanceId);
+      return {
+        baseUrl,
+        provider,
+        instanceId,
+        readKey: async () => {
+          if (keys) {
+            const value = await Effect.runPromise(
+              keys.read(instanceId, baseUrl).pipe(Effect.orElseSucceed(() => undefined)),
+            );
+            if (value && isPiByokApiKey(provider, value)) return value;
+          }
+          throw new Error("Add an API key to this Synara Built-in account.");
+        },
+      };
+    };
     const runtimeEventQueue = yield* Queue.bounded<ProviderRuntimeEvent>(
       PROVIDER_ADAPTER_RUNTIME_EVENT_BUFFER_CAPACITY,
     );
@@ -2094,6 +2133,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       readonly environment?: Readonly<Record<string, string>> | undefined;
       readonly instanceId?: string | undefined;
     }) => {
+      if (piByokProvider(input.instanceId)) return resolveBundledPiSdk();
       const { importPackage } = await resolvePiInstallation({
         binaryPath: input.binaryPath,
         env: buildProviderProcessEnv({
@@ -2165,6 +2205,11 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
     const makeEventBase = makePiRuntimeEventBase;
 
     const offerRuntimeEvent = (event: ProviderRuntimeEvent) => {
+      if (event.raw && event.threadId && sessions.get(event.threadId)?.builtIn) {
+        const { raw: _raw, ...safe } = event;
+        runtimeEventIngress.offer(compactProviderRuntimeEventForIngress(safe));
+        return;
+      }
       runtimeEventIngress.offer(compactProviderRuntimeEventForIngress(event));
     };
 
@@ -2677,7 +2722,8 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           // reads the new rotation's availability, never the retired one. The
           // reinstall tail corrects this once the fresh catalog is known.
           context.gatewayControlAvailable = true;
-          reinstallPiGatewayTools(context);
+          // Built-in sessions pin the single gateway tool and verify it before every request.
+          if (!context.builtIn) reinstallPiGatewayTools(context);
         } else {
           delete context.gatewaySessionLease;
           delete context.gatewayConnection;
@@ -2758,6 +2804,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       void context.runtime.session
         .prompt(text, {
           ...(images.length > 0 ? { images } : {}),
+          ...(context.builtIn ? { expandPromptTemplates: false } : {}),
           // Release a waiting dispatch once prompt() either commits its own
           // run or handles the input without a run. A rejected preflight is
           // released by the promise rejection path below.
@@ -2772,7 +2819,13 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           },
           (cause) => {
             settled();
-            completePrompt(context, turnId, toMessage(cause, "Pi turn failed."), cause);
+            if (context.builtIn)
+              completePrompt(
+                context,
+                turnId,
+                "Synara Built-in request failed. Check the selected account and tools connection.",
+              );
+            else completePrompt(context, turnId, toMessage(cause, "Pi turn failed."), cause);
           },
         );
     };
@@ -2815,12 +2868,20 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
 
     const applyPiModelSelection = (context: PiSessionContext, selection: PiModelSelection) =>
       Effect.gen(function* () {
-        const model = findModelInRegistry(context.modelRegistry, selection.model);
+        const model = context.builtIn
+          ? context.builtIn.instanceId === selection.instanceId
+            ? builtInModels(context.runtime.services.modelRuntime, context.builtIn.provider).find(
+                (entry) => selection.model === entry.provider + "/" + entry.id,
+              )
+            : undefined
+          : findModelInRegistry(context.modelRegistry, selection.model);
         if (!model) {
           return yield* new ProviderAdapterValidationError({
             provider: PROVIDER,
             operation: "model/set",
-            issue: `Pi model '${selection.model}' is not available. Use a discovered model or a provider-qualified custom model slug like 'openai/gpt-5.5'.`,
+            issue: context.builtIn
+              ? "Select a model from this Synara Built-in account."
+              : `Pi model '${selection.model}' is not available. Use a discovered model or a provider-qualified custom model slug like 'openai/gpt-5.5'.`,
           });
         }
         yield* Effect.tryPromise({
@@ -3291,7 +3352,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
               itemType: "context_compaction",
               status: event.aborted ? "failed" : "completed",
               title: "Context compacted",
-              data: event,
+              ...(context.builtIn ? {} : { data: event }),
             },
             raw: { source: "pi.sdk.event", messageType: event.type, payload: event },
           } satisfies ProviderRuntimeEvent);
@@ -3301,7 +3362,10 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           // Capture this run's outcome without settling its retries/continuations.
           // A handled extension command may resolve without running the agent.
           const errorMessage = context.runtime.session.agent.state.errorMessage;
-          if (errorMessage) context.activeTurnErrorMessage = errorMessage;
+          if (errorMessage)
+            context.activeTurnErrorMessage = context.builtIn
+              ? "Synara Built-in request failed. Check your API key and model access."
+              : errorMessage;
           else delete context.activeTurnErrorMessage;
           return;
         }
@@ -3340,18 +3404,27 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
       thinkingLevel?: ThinkingLevel;
       processSupervisor: PiBashProcessSupervisor;
       gatewayTools?: ReadonlyArray<ToolDefinition>;
+      builtIn?: PiByokAccount & { checkGateway: () => Promise<void> };
       signal?: AbortSignal;
       noExtensions?: boolean;
     }) => {
-      const modelRuntime = await createPiModelRuntime(
-        input.agentDir,
-        input.sdk,
-        input.importPackage,
-        input.signal,
-        input.environment,
-        input.instanceId,
-        { stateDir: serverConfig.stateDir, homeDir: serverConfig.homeDir },
-      );
+      const builtIn = input.builtIn;
+      const modelRuntime = builtIn
+        ? await createBuiltInRuntime(input.sdk, input.importPackage, builtIn, input.signal)
+        : await createPiModelRuntime(
+            input.agentDir,
+            input.sdk,
+            input.importPackage,
+            input.signal,
+            input.environment,
+            input.instanceId,
+            { stateDir: serverConfig.stateDir, homeDir: serverConfig.homeDir },
+          );
+      if (builtIn) {
+        requireBuiltInTools(input.gatewayTools ?? []);
+        isolatePiModelRuntimeFromAmbientEnvironment(modelRuntime, {});
+        bindBuiltInAccount(modelRuntime, builtIn, builtIn.checkGateway);
+      }
       input.signal?.throwIfAborted();
       const createRuntime: CreateAgentSessionRuntimeFactory = async ({
         cwd,
@@ -3363,14 +3436,19 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           cwd,
           agentDir,
           modelRuntime,
-          resourceLoaderOptions: {
-            extensionFactories: makePiBuiltInExtensionFactories(input.sdk),
-            ...(input.noExtensions ? { noExtensions: true } : {}),
-          },
+          ...(builtIn
+            ? builtInSessionOptions(input.sdk)
+            : {
+                resourceLoaderOptions: {
+                  extensionFactories: makePiBuiltInExtensionFactories(input.sdk),
+                  ...(input.noExtensions ? { noExtensions: true } : {}),
+                },
+              }),
         });
         const registry = modelRegistryFacade(services.modelRuntime, input.sdk);
         const requested = parseModelReference(input.modelId);
         if (
+          !builtIn &&
           requested?.provider === "openrouter" &&
           !registry.find(requested.provider, requested.id)
         ) {
@@ -3379,7 +3457,12 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             instanceId: input.instanceId,
           });
         }
-        const model = findModelInRegistry(registry, input.modelId);
+        const model = builtIn
+          ? builtInModels(modelRuntime, builtIn.provider).find(
+              (entry) => input.modelId === entry.provider + "/" + entry.id,
+            )
+          : findModelInRegistry(registry, input.modelId);
+        if (builtIn && !model) throw new Error("Select a model from this Synara Built-in account.");
         if (input.modelId && !model) {
           throw new Error(
             `Pi model '${input.modelId}' is not available. Use a discovered model or a provider-qualified custom model slug like 'openai/gpt-5.5'.`,
@@ -3395,16 +3478,24 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             ...(sessionStartEvent ? { sessionStartEvent } : {}),
             ...(model ? { model } : {}),
             thinkingLevel: input.thinkingLevel ?? DEFAULT_PI_THINKING_LEVEL,
-            customTools: [
-              input.sdk.defineTool(
-                input.sdk.createBashToolDefinition(cwd, {
-                  operations: input.processSupervisor.operations,
-                  ...(commandPrefix === undefined ? {} : { commandPrefix }),
-                  ...(shellPath === undefined ? {} : { shellPath }),
+            ...(builtIn
+              ? {
+                  noTools: "builtin" as const,
+                  tools: [RUN_CODE_TOOL_NAME],
+                  customTools: [...(input.gatewayTools ?? [])],
+                }
+              : {
+                  customTools: [
+                    input.sdk.defineTool(
+                      input.sdk.createBashToolDefinition(cwd, {
+                        operations: input.processSupervisor.operations,
+                        ...(commandPrefix === undefined ? {} : { commandPrefix }),
+                        ...(shellPath === undefined ? {} : { shellPath }),
+                      }),
+                    ),
+                    ...(input.gatewayTools ?? []),
+                  ],
                 }),
-              ),
-              ...(input.gatewayTools ?? []),
-            ],
           })),
           services,
           diagnostics: services.diagnostics,
@@ -3415,6 +3506,17 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         agentDir: input.agentDir,
         sessionManager: input.sessionManager,
       });
+      if (builtIn) {
+        const tools = runtime.session.getActiveToolNames();
+        if (
+          tools.length !== 1 ||
+          tools[0] !== RUN_CODE_TOOL_NAME ||
+          runtime.session.resourceLoader.getExtensions().extensions.length !== 0
+        ) {
+          await runtime.dispose();
+          throw new Error("Synara Built-in could not isolate its tools.");
+        }
+      }
       return {
         runtime,
         modelRegistry: modelRegistryFacade(runtime.services.modelRuntime, input.sdk),
@@ -3428,7 +3530,23 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
     ) =>
       Effect.gen(function* () {
         const cwd = trimToUndefined(input.cwd) ?? serverConfig.cwd;
+        const builtIn = builtInAccount(providerInstanceId);
         const piOptions = input.providerOptions?.pi;
+        if (
+          builtIn &&
+          (input.modelSelection?.provider !== "pi" ||
+            input.modelSelection.instanceId !== builtIn.instanceId ||
+            !input.modelSelection.model.startsWith(builtIn.provider + "/") ||
+            piOptions?.environment ||
+            piOptions?.binaryPath ||
+            piOptions?.agentDir)
+        ) {
+          return yield* new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation: "session/start",
+            issue: "Select a Synara Built-in account and a matching model.",
+          });
+        }
         const piEnvironment = piOptions?.environment;
         const isolatedAccount =
           piEnvironment !== undefined ||
@@ -3495,9 +3613,31 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           sdkAgentDir: piSdk.getAgentDir(),
         });
         const agentDir = storagePaths.agentDir;
-        const sessionManager = sessionFile
-          ? piSdk.SessionManager.open(sessionFile, undefined, cwd)
-          : piSdk.SessionManager.create(cwd, storagePaths.sessionDir);
+        const bound = builtIn
+          ? yield* Effect.tryPromise({
+              try: () =>
+                builtInSessionManager({
+                  sdk: piSdk,
+                  account: builtIn,
+                  agentDir,
+                  threadId: input.threadId,
+                  cwd,
+                  sessionFile,
+                }),
+              catch: () =>
+                new ProviderAdapterValidationError({
+                  provider: PROVIDER,
+                  operation: "session/start",
+                  issue:
+                    "This chat needs its original Synara Built-in key. Restore it or start a new chat.",
+                }),
+            })
+          : undefined;
+        const sessionManager =
+          bound?.manager ??
+          (sessionFile
+            ? piSdk.SessionManager.open(sessionFile, undefined, cwd)
+            : piSdk.SessionManager.create(cwd, storagePaths.sessionDir));
         const agentGatewaySessionLease = acquireAgentGatewaySessionLease(
           agentGatewayCredentials,
           input.threadId,
@@ -3505,12 +3645,13 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           input,
         );
         const agentGatewayConnection = agentGatewaySessionLease?.connection;
-        if (input.enableComputerControl === true && !agentGatewayConnection) {
+        if ((builtIn || input.enableComputerControl === true) && !agentGatewayConnection) {
           return yield* new ProviderAdapterRequestError({
             provider: PROVIDER,
             method: "session/start",
-            detail:
-              "Computer Use could not start because Pi did not receive a thread-scoped Synara gateway connection.",
+            detail: builtIn
+              ? "Synara Built-in needs the Synara tools gateway."
+              : "Computer Use could not start because Pi did not receive a thread-scoped Synara gateway connection.",
           });
         }
         const gatewayTools = agentGatewayConnection
@@ -3533,12 +3674,14 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
               Effect.catch((cause) =>
                 Effect.sync(() => agentGatewaySessionLease?.release()).pipe(
                   Effect.andThen(
-                    input.enableComputerControl === true
+                    builtIn || input.enableComputerControl === true
                       ? Effect.fail(
                           new ProviderAdapterRequestError({
                             provider: PROVIDER,
                             method: "session/start",
-                            detail: `Computer Use could not start because Pi could not install Synara gateway tools: ${toMessage(cause, "Gateway setup failed.")}`,
+                            detail: builtIn
+                              ? "Synara Built-in could not connect to the tools gateway."
+                              : `Computer Use could not start because Pi could not install Synara gateway tools: ${toMessage(cause, "Gateway setup failed.")}`,
                             cause,
                           }),
                         )
@@ -3562,6 +3705,23 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             try: (signal) =>
               createSdkRuntime({
                 signal,
+                ...(bound && agentGatewayConnection
+                  ? {
+                      builtIn: {
+                        ...bound.account,
+                        checkGateway: async () => {
+                          const tools = await listAgentGatewayMcpTools({
+                            connection: agentGatewayConnection,
+                            ...(options?.agentGatewayFetch
+                              ? { fetch: options.agentGatewayFetch }
+                              : {}),
+                            signal: AbortSignal.timeout(5000),
+                          });
+                          requireBuiltInTools(tools);
+                        },
+                      },
+                    }
+                  : {}),
                 sdk: piSdk,
                 importPackage,
                 cwd,
@@ -3608,6 +3768,7 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
           ...(resumeCursor ? { resumeCursor } : {}),
         };
         const context: PiSessionContext = {
+          ...(bound ? { builtIn: bound.account } : {}),
           enableComputerControl: input.enableComputerControl === true,
           gatewayCapabilityInput: captureAgentGatewayCapabilityInput(input),
           ...(input.lifecycleGeneration !== undefined
@@ -3709,7 +3870,10 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         offerRuntimeEvent({
           ...makeEventBase(context),
           type: "session.started",
-          payload: { message: "Pi session started", resume: session.resumeCursor },
+          payload: {
+            message: builtIn ? "Synara Built-in session started" : "Pi session started",
+            resume: session.resumeCursor,
+          },
         } satisfies ProviderRuntimeEvent);
         offerRuntimeEvent({
           ...makeEventBase(context),
@@ -3810,6 +3974,27 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         };
       });
 
+    const checkBuiltInAccess = (context: PiSessionContext, operation: "sendTurn" | "steerTurn") =>
+      Effect.tryPromise({
+        try: async () => {
+          if (!context.builtIn) return;
+          if (
+            !context.gatewayConnection ||
+            !context.gatewaySessionLease ||
+            !(await context.runtime.services.modelRuntime.checkAuth(context.builtIn.provider))
+          ) {
+            throw new Error("Synara Built-in is unavailable.");
+          }
+        },
+        catch: () =>
+          new ProviderAdapterValidationError({
+            provider: PROVIDER,
+            operation,
+            issue:
+              "Check this Synara Built-in account. If the key changed, restore the original key or start a new chat.",
+          }),
+      });
+
     const sendTurn: PiAdapterShape["sendTurn"] = (input) =>
       dispatchLock.withLock(
         input.threadId,
@@ -3829,10 +4014,29 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             return yield* sendTurnBusyError();
           }
           yield* awaitPromptCommit(context);
+          if (context.builtIn) yield* checkBuiltInAccess(context, "sendTurn");
+          if (
+            context.builtIn &&
+            input.modelSelection &&
+            (input.modelSelection.provider !== "pi" ||
+              input.modelSelection.instanceId !== context.builtIn.instanceId)
+          ) {
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "sendTurn",
+              issue: "This conversation uses another Synara Built-in account.",
+            });
+          }
           if (input.modelSelection?.provider === "pi") {
             yield* applyPiModelSelection(context, input.modelSelection);
           }
           const payload = yield* buildPromptPayload(input);
+          if (context.builtIn && isPiReloadPayload(payload))
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "sendTurn",
+              issue: "Synara Built-in does not load extensions.",
+            });
           if (context.stopped) {
             return yield* new ProviderAdapterSessionClosedError({
               provider: PROVIDER,
@@ -3889,7 +4093,14 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             });
           }
           yield* awaitPromptCommit(context);
+          if (context.builtIn) yield* checkBuiltInAccess(context, "steerTurn");
           const payload = yield* buildPromptPayload(input);
+          if (context.builtIn && isPiReloadPayload(payload))
+            return yield* new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "steerTurn",
+              issue: "Synara Built-in does not load extensions.",
+            });
           if (context.stopped) {
             return yield* new ProviderAdapterSessionClosedError({
               provider: PROVIDER,
@@ -4081,8 +4292,10 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
               new ProviderAdapterRequestError({
                 provider: PROVIDER,
                 method: "thread/compact",
-                detail: toMessage(cause, "Failed to compact Pi thread."),
-                cause,
+                detail: context.builtIn
+                  ? "Synara Built-in could not compact this chat."
+                  : toMessage(cause, "Failed to compact Pi thread."),
+                ...(context.builtIn ? {} : { cause }),
               }),
           }),
         ),
@@ -4097,6 +4310,38 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
         try: (signal) =>
           withPiDiscoveryReservation(input, async (noExtensions, loadSdk) => {
             const { codingAgent: piSdk, importPackage } = await loadSdk();
+            const builtIn = builtInAccount(input.instanceId);
+            if (builtIn) {
+              await builtIn.readKey();
+              const runtime = await createBuiltInRuntime(piSdk, importPackage, builtIn, signal);
+              const models = builtInModels(runtime, builtIn.provider).flatMap((model) => {
+                const descriptor = toPiProviderModelDescriptor(
+                  model,
+                  (provider) => runtime.getProvider(provider)?.name ?? provider,
+                );
+                return descriptor ? [descriptor] : [];
+              });
+              // The SDK's order starts with legacy models. Prefer Synara's default
+              // when available, then the first compatible entry in the app catalog.
+              if (builtIn.provider !== "openai" && builtIn.provider !== "anthropic")
+                return {
+                  models,
+                  source: "pi.sdk",
+                  cached: false,
+                } satisfies ProviderListModelsResult;
+              const vendor = builtIn.provider === "openai" ? "codex" : "claudeAgent";
+              const preferred = [
+                DEFAULT_MODEL_BY_PROVIDER[vendor],
+                ...MODEL_OPTIONS_BY_PROVIDER[vendor].map(({ slug }) => slug),
+              ];
+              const match = preferred
+                .map((id) =>
+                  models.findIndex((model) => model.slug === builtIn.provider + "/" + id),
+                )
+                .find((index) => index >= 0);
+              if (match !== undefined && match > 0) models.unshift(...models.splice(match, 1));
+              return { models, source: "pi.sdk", cached: false } satisfies ProviderListModelsResult;
+            }
             const { agentDir } = makePiStoragePaths({
               agentDir: input.agentDir,
               environment: input.environment,
@@ -4159,6 +4404,8 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             const active = input.threadId
               ? sessions.get(ThreadId.makeUnsafe(input.threadId))
               : undefined;
+            if (piByokProvider(input.instanceId) || active?.builtIn)
+              return { skills: [], source: "pi.sdk", cached: false };
             const loader = active?.runtime.session.resourceLoader;
             if (active && input.forceReload) {
               await active.runtime.session.reload();
@@ -4232,6 +4479,8 @@ const makePiAdapter = (options?: PiAdapterLiveOptions) =>
             const active = input.threadId
               ? sessions.get(ThreadId.makeUnsafe(input.threadId))
               : undefined;
+            if (piByokProvider(input.instanceId) || active?.builtIn)
+              return { commands: [], source: "pi.sdk", cached: false };
             const session = active?.runtime.session;
             const reloadCommand = {
               name: "reload",

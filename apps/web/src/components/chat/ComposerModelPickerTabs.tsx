@@ -4,8 +4,10 @@
 // Layer: Chat composer presentation
 // Depends on: provider icons/availability helpers and tooltip primitives.
 
+import { SynaraLogo } from "@synara/profile-ui/logo";
 import { providerAccountNeedsSignIn } from "~/lib/providerSetupStatus";
 import {
+  piByokProvider,
   type ProviderInstanceId,
   type ProviderKind,
   type ServerProviderStatus,
@@ -145,6 +147,14 @@ function resolveAccountTabState(input: {
       needsSignIn: false,
     };
   }
+  if (piByokProvider(status.instanceId)) {
+    return {
+      unavailableLabel: describeUnavailableAccount(label, status),
+      blocked: false,
+      setupMessage: status.message ?? label,
+      needsSignIn: true,
+    };
+  }
   const needsSignIn = providerAccountNeedsSignIn({ status, enabled: status.enabled !== false });
   return {
     unavailableLabel: describeUnavailableAccount(label, status),
@@ -177,12 +187,18 @@ export function resolveComposerModelPickerProviderTabs(input: {
       accounts.length > 0
         ? accounts.map((account) => ({
             instanceId: account.instanceId,
-            label: hasSiblingAccounts
-              ? providerAccountQualifiedLabel(option.label, account.label)
-              : account.isDefault
-                ? option.label
-                : account.label,
-            name: hasSiblingAccounts ? account.label : null,
+            label: piByokProvider(account.instanceId)
+              ? account.label
+              : hasSiblingAccounts
+                ? providerAccountQualifiedLabel(option.label, account.label)
+                : account.isDefault
+                  ? option.label
+                  : account.label,
+            name: piByokProvider(account.instanceId)
+              ? (account.label.split(" · ").at(-1) ?? account.label)
+              : hasSiblingAccounts
+                ? account.label
+                : null,
             dotted: hasSiblingAccounts && !account.isDefault,
             accentColor: account.accentColor,
           }))
@@ -252,7 +268,9 @@ export function ComposerModelPickerTabs(props: {
           <StarFilledIcon aria-hidden="true" className="size-3.5" />
         </PickerTabButton>
         {props.providerTabs.map((providerTab) => {
-          const TabIcon = PROVIDER_ICON_COMPONENT_BY_PROVIDER[providerTab.provider];
+          const TabIcon = piByokProvider(providerTab.instanceId)
+            ? SynaraLogo
+            : PROVIDER_ICON_COMPONENT_BY_PROVIDER[providerTab.provider];
           return (
             <PickerTabButton
               key={providerTab.instanceId}

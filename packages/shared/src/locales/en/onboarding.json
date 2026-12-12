@@ -62,7 +62,7 @@
   "agentsReadyComputer_one": "One is ready on this computer",
   "agentsReadyComputer_other": "{{amount}} are ready on this computer",
   "agentsSetUp": "Set up the ones you use",
-  "agentsDescription": "Synara runs the agents installed here, each with its own login, models and limits. Sign in to any that need it, or set up the rest later from Settings.",
+  "agentsDescription": "Connect an API key or sign in to an installed agent. You can also do this later in Settings.",
   "providerSummary": "{{connected}} connected · {{needsSignIn}} need sign-in · {{notInstalled}} not installed",
   "providerSummaryUnavailable_one": "{{count}} needs attention",
   "providerSummaryUnavailable_other": "{{count}} need attention",

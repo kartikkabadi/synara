@@ -1,5 +1,6 @@
 import { t } from "~/i18n";
 import {
+  piByokProvider,
   PROVIDER_DISPLAY_NAMES,
   type ProviderInstanceId,
   type ProviderKind,
@@ -153,7 +154,12 @@ export function findProviderStatus(
       ) ?? null
     );
   }
-  return statuses.find((status) => (status.driver ?? status.provider) === provider) ?? null;
+  return (
+    statuses.find(
+      (status) =>
+        (status.driver ?? status.provider) === provider && !piByokProvider(status.instanceId),
+    ) ?? null
+  );
 }
 
 /** Prefer the requested account when usable, then an enabled sibling of the same provider. */
@@ -169,6 +175,8 @@ export function findUsableProviderStatus(
   const usable = statuses.filter(
     (status) =>
       (status.driver ?? status.provider) === provider &&
+      // Billing is account-specific. Never substitute a key for a CLI or another key.
+      (!piByokProvider(status.instanceId) || status.instanceId === preferredInstanceId) &&
       isProviderUsable(status) &&
       (!configuredInstances ||
         configuredInstances.some(
@@ -178,7 +186,10 @@ export function findUsableProviderStatus(
             instance.instanceId === providerStatusInstanceKey(status),
         )),
   );
-  return findProviderStatus(usable, provider, preferredInstanceId) ?? usable[0] ?? null;
+  return (
+    findProviderStatus(usable, provider, preferredInstanceId) ??
+    (piByokProvider(preferredInstanceId) ? null : (usable[0] ?? null))
+  );
 }
 
 const providerForStatus = (status: ServerProviderStatus): ProviderKind | null => {
@@ -202,15 +213,17 @@ export function resolveAvailableProviderPreference(input: {
 
   const hiddenProviders = new Set(input.hiddenProviders ?? []);
   const providerOrder = input.providerOrder ?? [];
-  const orderedStatuses = input.statuses.toSorted((left, right) => {
-    const leftProvider = providerForStatus(left);
-    const rightProvider = providerForStatus(right);
-    const leftIndex = leftProvider ? providerOrder.indexOf(leftProvider) : -1;
-    const rightIndex = rightProvider ? providerOrder.indexOf(rightProvider) : -1;
-    const normalizedLeft = leftIndex >= 0 ? leftIndex : Number.MAX_SAFE_INTEGER;
-    const normalizedRight = rightIndex >= 0 ? rightIndex : Number.MAX_SAFE_INTEGER;
-    return normalizedLeft - normalizedRight;
-  });
+  const orderedStatuses = input.statuses
+    .filter((status) => !piByokProvider(status.instanceId))
+    .toSorted((left, right) => {
+      const leftProvider = providerForStatus(left);
+      const rightProvider = providerForStatus(right);
+      const leftIndex = leftProvider ? providerOrder.indexOf(leftProvider) : -1;
+      const rightIndex = rightProvider ? providerOrder.indexOf(rightProvider) : -1;
+      const normalizedLeft = leftIndex >= 0 ? leftIndex : Number.MAX_SAFE_INTEGER;
+      const normalizedRight = rightIndex >= 0 ? rightIndex : Number.MAX_SAFE_INTEGER;
+      return normalizedLeft - normalizedRight;
+    });
   const visibleInstalled = orderedStatuses.filter((status) => {
     const provider = providerForStatus(status);
     return (

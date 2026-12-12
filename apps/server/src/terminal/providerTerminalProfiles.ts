@@ -4,7 +4,7 @@
 
 import path from "node:path";
 
-import type { ProviderKind, ServerSettings } from "@synara/contracts";
+import { piByokProvider, type ProviderKind, type ServerSettings } from "@synara/contracts";
 import {
   PROVIDER_CLI_COMMAND_BY_KIND,
   providerCliCommandName,
@@ -117,6 +117,7 @@ export async function deriveManagedTerminalProfiles(input: {
   for (const instance of deriveProviderInstances(input.settings)) {
     if (!instance.enabled || (input.onlyInstanceId && instance.instanceId !== input.onlyInstanceId))
       continue;
+    if (piByokProvider(instance.instanceId)) continue;
     const commandName = providerCliCommandName({
       provider: instance.driver,
       instanceId: instance.instanceId,

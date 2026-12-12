@@ -489,6 +489,7 @@ import {
   ServerRefreshProvidersResult,
   ServerStopLocalServerInput,
   ServerStopLocalServerResult,
+  ServerSetPiByokKeyInput,
   ServerUpdateSettingsInput,
   ServerUpdateSettingsResult,
   ServerEditKeybindingsInput,
@@ -1600,6 +1601,12 @@ export const WsServerGetSettingsRpc = Rpc.make(WS_METHODS.serverGetSettings, {
 export const WsServerUpdateSettingsRpc = Rpc.make(WS_METHODS.serverUpdateSettings, {
   payload: ServerUpdateSettingsInput,
   success: ServerUpdateSettingsResult,
+  error: WsRpcError,
+});
+
+export const WsServerSetPiByokKeyRpc = Rpc.make(WS_METHODS.serverSetPiByokKey, {
+  payload: ServerSetPiByokKeyInput,
+  success: Schema.Void,
   error: WsRpcError,
 });
 
@@ -2741,6 +2748,7 @@ export type WsFeatureRpc =
   | typeof WsServerDesktopUpdateRpc
   | typeof WsServerGetSettingsRpc
   | typeof WsServerUpdateSettingsRpc
+  | typeof WsServerSetPiByokKeyRpc
   | typeof WsServerRefreshProvidersRpc
   | typeof WsServerUpdateProviderRpc
   | typeof WsServerListExternalMcpIntegrationsRpc
@@ -2982,6 +2990,7 @@ const wsApplicationRpcGroup = RpcGroup.make(
   WsServerDesktopUpdateRpc,
   WsServerGetSettingsRpc,
   WsServerUpdateSettingsRpc,
+  WsServerSetPiByokKeyRpc,
   WsServerRefreshProvidersRpc,
   WsServerUpdateProviderRpc,
   WsServerListExternalMcpIntegrationsRpc,

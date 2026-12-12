@@ -6,7 +6,11 @@
 // Layer: Settings panel
 // Exports: AccountsSettingsPanel, AccountsSettingsPanelProps
 
-import { PROVIDER_DISPLAY_NAMES, type ServerProviderUsageSnapshot } from "@synara/contracts";
+import {
+  piByokProvider,
+  PROVIDER_DISPLAY_NAMES,
+  type ServerProviderUsageSnapshot,
+} from "@synara/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 
@@ -27,6 +31,7 @@ import { ProviderUsageCard } from "../ProviderUsageSettingsPanel";
 import { PROVIDER_INSTALL_SETTINGS } from "../providers/providerInstallSettings";
 import { SettingsEmptyState } from "../SettingsPanelPrimitives";
 import { ProviderAccountEditor } from "./ProviderAccountEditor";
+import { BuiltInKeyDialog, SynaraBuiltInRow } from "./SynaraBuiltIn";
 import { ProviderAccountsList } from "./ProviderAccountsList";
 
 export type AccountsSettingsPanelProps = AppSettingsBinding & {
@@ -68,7 +73,8 @@ export function AccountsSettingsPanel({
     isProviderOnAccountsPage(config.provider, settings.disabledProviders),
   );
 
-  if (accountId !== null) {
+  const builtIn = piByokProvider(accountId ?? undefined);
+  if (accountId !== null && !builtIn) {
     const account = getProviderInstanceOptions(settings).find(
       (option) => String(option.instanceId) === accountId,
     );
@@ -115,10 +121,6 @@ export function AccountsSettingsPanel({
     );
   }
 
-  if (enabledConfigs.length === 0) {
-    return <SettingsEmptyState>{t("settings:accounts_noProviders")}</SettingsEmptyState>;
-  }
-
   const accounts = getProviderInstanceOptions(settings);
   const isListed = (provider: (typeof enabledConfigs)[number]["provider"]) =>
     isProviderListedOnAccounts(provider, statusByInstance, accounts);
@@ -127,6 +129,17 @@ export function AccountsSettingsPanel({
 
   return (
     <div className="space-y-6">
+      <SynaraBuiltInRow />
+      {builtIn && accountId ? (
+        <BuiltInKeyDialog
+          initialVendor={builtIn}
+          instanceId={accountId}
+          onClosed={() => onOpenAccount(null)}
+        />
+      ) : null}
+      {enabledConfigs.length === 0 ? (
+        <SettingsEmptyState>{t("settings:accounts_noProviders")}</SettingsEmptyState>
+      ) : null}
       {listedConfigs.map((config) => (
         <ProviderAccountsList
           key={config.provider}

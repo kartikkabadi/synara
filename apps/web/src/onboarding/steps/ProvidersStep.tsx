@@ -9,6 +9,7 @@ import type { ProviderKind } from "@synara/contracts";
 import { useEffect, useRef, useState } from "react";
 
 import { ProviderIcon } from "~/components/ProviderIcon";
+import { SynaraBuiltInRow } from "~/components/settings/accounts/SynaraBuiltIn";
 import { ProviderGuidedSignIn } from "~/components/settings/accounts/ProviderGuidedSignIn";
 import { Button } from "~/components/ui/button";
 import { Skeleton } from "~/components/ui/skeleton";
@@ -93,6 +94,7 @@ export function ProvidersStep(props: {
         </button>
       </div>
 
+      <SynaraBuiltInRow />
       <div className="grid auto-rows-[176px] grid-cols-2 sm:grid-cols-3 xl:grid-cols-5">
         {rows.map(({ descriptor, status, state }) => {
           const presentation = STATE_PRESENTATION[state];

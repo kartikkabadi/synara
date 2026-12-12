@@ -17,7 +17,7 @@ import {
 } from "./desktopUpdateRpc";
 import { QueuedTurnPromotionRepository } from "./persistence/Services/QueuedTurnPromotions";
 import { AutomationRepository } from "./persistence/Services/AutomationRepository";
-import { RemoteAgentResult } from "@synara/contracts";
+import { piByokProvider, RemoteAgentResult } from "@synara/contracts";
 import { parseComputerInvocation } from "@synara/shared/computerInvocation";
 import { superviseHostConnections } from "./hostConnections/supervisor";
 import { remoteConnectionsUnavailableReason } from "./remoteFeaturePolicy";
@@ -42,6 +42,7 @@ import {
   refreshReopenedThreadPullRequest,
 } from "./git/gitActionPullRequest";
 import { AgentGatewaySessionRegistry } from "./agentGateway/Services/AgentGatewaySessionRegistry";
+import { isDeepStrictEqual } from "node:util";
 import { execFile } from "node:child_process";
 
 import {
@@ -254,6 +255,7 @@ import { ProviderDiscoveryService } from "./provider/Services/ProviderDiscoveryS
 import { discoverSkillsCatalog, synaraSkillsDir } from "./provider/skillsCatalog";
 import { recoverUnregisteredGitHubCheckout } from "./project/githubProjectRegistration";
 import { ProviderAdapterRegistry } from "./provider/Services/ProviderAdapterRegistry";
+import { PiByokCredentials } from "./provider/piByokCredentials";
 import { ProviderHealth } from "./provider/Services/ProviderHealth";
 import { ProviderService } from "./provider/Services/ProviderService";
 import { consumeCodexResetCreditEffect, listProviderUsage } from "./providerUsage";
@@ -752,6 +754,9 @@ const makeWsRpcHandlersLayer = () =>
 
       const providerAdapterRegistry = yield* ProviderAdapterRegistry;
       const providerDiscoveryService = yield* ProviderDiscoveryService;
+      const piByokCredentials = Option.getOrUndefined(
+        yield* Effect.serviceOption(PiByokCredentials),
+      );
       const providerHealth = yield* ProviderHealth;
       const providerService = yield* ProviderService;
       const keepAwake = yield* KeepAwakeService;
@@ -1772,6 +1777,18 @@ const makeWsRpcHandlersLayer = () =>
           if (!isLoopbackHost(config.host) || config.publicUrl !== undefined) {
             return yield* Effect.fail(new WsRpcError({ message }));
           }
+        });
+      const localByokCredentials = (headers: Headers.Headers) =>
+        Effect.gen(function* () {
+          const message = "Manage Synara Built-in API keys on this computer.";
+          yield* requireLoopbackOwner(message);
+          const session = connectionSessions.lookup(
+            Headers.get(headers, WS_CONNECTION_SESSION_HEADER),
+          );
+          if (!session?.localOwner || !piByokCredentials) {
+            return yield* Effect.fail(new WsRpcError({ message }));
+          }
+          return piByokCredentials;
         });
       const requireOwner = requireLoopbackOwner(
         "External MCP management is available only on a loopback-only instance.",
@@ -2955,13 +2972,39 @@ const makeWsRpcHandlersLayer = () =>
         [WS_METHODS.serverDesktopUpdate]: (input) => desktopUpdates.action(input),
         [WS_METHODS.serverGetSettings]: () =>
           rpcEffect(serverSettings.getSettingsView, "Failed to load server settings"),
-        [WS_METHODS.serverUpdateSettings]: (input) =>
+        [WS_METHODS.serverUpdateSettings]: (input, { headers }) =>
           rpcEffect(
-            (input.legacyProviders === undefined && input.legacyProviderInstances === undefined
-              ? Effect.void
-              : requireWsOwnerSession
-            ).pipe(Effect.andThen(serverSettings.updateSettingsView(input))),
+            Effect.gen(function* () {
+              if (
+                input.legacyProviders !== undefined ||
+                input.legacyProviderInstances !== undefined
+              )
+                yield* requireWsOwnerSession;
+              // Deleting an account also deletes its protected key. An ordinary settings
+              // edit must not let a paired device bypass the local credential boundary.
+              if (input.providerInstances) {
+                const current = (yield* serverSettings.getSettings).providerInstances;
+                const next = input.providerInstances;
+                const ids = new Set([...Object.keys(current), ...Object.keys(next)]);
+                if (
+                  [...ids].some(
+                    (id) => piByokProvider(id) && !isDeepStrictEqual(current[id], next[id]),
+                  )
+                )
+                  yield* localByokCredentials(headers);
+              }
+              if (Object.keys(input.legacyProviderInstances ?? {}).some(piByokProvider))
+                yield* localByokCredentials(headers);
+              return yield* serverSettings.updateSettingsView(input);
+            }),
             "Failed to update server settings",
+          ),
+        [WS_METHODS.serverSetPiByokKey]: (input, { headers }) =>
+          rpcEffect(
+            localByokCredentials(headers).pipe(
+              Effect.flatMap((credentials) => credentials.set(input)),
+            ),
+            "Failed to change the Synara Built-in API key.",
           ),
         [WS_METHODS.serverRefreshProviders]: () =>
           rpcEffect(
@@ -4277,6 +4320,7 @@ export function makeWebsocketRpcRouteLayer<R>(
           if (!authenticatedSession) {
             return yield* runWithConnectionSession(request, {
               role: "owner",
+              localOwner: true,
               attachmentPrincipal: LOCAL_LOOPBACK_ATTACHMENT_PRINCIPAL,
             });
           }
@@ -4285,6 +4329,9 @@ export function makeWebsocketRpcRouteLayer<R>(
           const connection = sessions.runAuthenticatedConnection(
             authenticatedSession.sessionId,
             runWithConnectionSession(request, {
+              localOwner:
+                authenticatedSession.accessOrigin === "local" &&
+                authenticatedSession.role === "owner",
               role: authenticatedSession.role,
               attachmentPrincipal,
               desktopUpdateAuthority: desktopUpdateAuthorityForSession(

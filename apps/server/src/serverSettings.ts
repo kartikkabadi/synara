@@ -26,6 +26,7 @@ import {
 } from "@synara/contracts";
 import type { DeepPartial } from "@synara/shared/Struct";
 import {
+  hasInvalidPiByokConfig,
   deriveProviderInstances,
   type ResolvedProviderInstance,
   resolveModelSelectionInstanceId,
@@ -583,6 +584,19 @@ function normalizeSettings(
   current: ServerSettings,
   patch: ServerSettingsPatch,
 ): Effect.Effect<ServerSettings, ServerSettingsError> {
+  if (
+    patch.providerInstances &&
+    Object.entries(patch.providerInstances).some(([id, instance]) =>
+      hasInvalidPiByokConfig(id, instance),
+    )
+  ) {
+    return Effect.fail(
+      new ServerSettingsError({
+        settingsPath,
+        detail: "Synara Built-in accounts do not accept provider overrides.",
+      }),
+    );
+  }
   const preservedPatch = enforceProviderEnvironmentSensitivity(
     preserveRedactedProviderInstanceEnvironment(current, patch),
   );

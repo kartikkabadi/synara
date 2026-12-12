@@ -5,6 +5,7 @@
 
 import type {
   ModelSelection,
+  PiByokProvider,
   ProviderDriverKind,
   ProviderInstanceConfig,
   ProviderInstanceConfigMap,
@@ -13,7 +14,12 @@ import type {
   ProviderStartOptions,
   ServerSettings,
 } from "@synara/contracts";
-import { ProviderKind as ProviderKindSchema } from "@synara/contracts";
+import {
+  isPiByokProvider,
+  piByokProvider,
+  ProviderKind as ProviderKindSchema,
+  SECRET_VALUE_MAX_LENGTH,
+} from "@synara/contracts";
 import { Schema } from "effect";
 
 export const BUILT_IN_PROVIDER_KINDS = [
@@ -168,6 +174,7 @@ export function inferLegacyProviderKindFromInstanceId(
   instanceId: string | null | undefined,
 ): ProviderKind | undefined {
   if (!instanceId) return undefined;
+  if (piByokProvider(instanceId)) return "pi";
   if (isProviderKind(instanceId)) return instanceId;
 
   const lowerInstanceId = instanceId.toLowerCase();
@@ -372,6 +379,43 @@ function mergeDerivedProviderInstanceConfig(
   };
 }
 
+// Screen credential families only. A match does not establish that a key works.
+export function isPiByokApiKey(provider: PiByokProvider, key: string): boolean {
+  if (
+    !isPiByokProvider(provider) ||
+    typeof key !== "string" ||
+    key.length > SECRET_VALUE_MAX_LENGTH ||
+    !/^[!-~]+$/.test(key) ||
+    key.includes("sk-ant-oat") ||
+    key.startsWith("sk-admin-")
+  ) {
+    return false;
+  }
+  if (provider === "anthropic") return /^sk-ant-api.+$/.test(key);
+  if (provider === "openai") return /^sk-(?!(?:ant|admin|or)-).+$/.test(key);
+  if (provider === "custom") return true;
+  if (provider === "openrouter") return /^sk-or-.+$/.test(key);
+  return !/^sk-(?:ant|or|proj|svcacct)-/.test(key);
+}
+
+// A reserved id cannot be redirected to a CLI, a different driver, or a user profile.
+export function hasInvalidPiByokConfig(
+  instanceId: string,
+  instance: ProviderInstanceConfig,
+): boolean {
+  if (!instanceId.startsWith("synara-byok-")) return false;
+  return (
+    !piByokProvider(instanceId) ||
+    instance.driver !== "pi" ||
+    instance.environment !== undefined ||
+    (instance.config !== undefined &&
+      (!instance.config ||
+        typeof instance.config !== "object" ||
+        Array.isArray(instance.config) ||
+        Object.keys(instance.config).length > 0))
+  );
+}
+
 export function deriveProviderInstanceConfigMap(
   settings: ServerSettings,
 ): ProviderInstanceConfigMap {
@@ -383,6 +427,7 @@ export function deriveProviderInstanceConfigMap(
 
   Object.assign(merged, deriveLegacyCodexAccountInstances(settings));
   for (const [instanceId, explicit] of Object.entries(settings.providerInstances)) {
+    if (hasInvalidPiByokConfig(instanceId, explicit)) continue;
     const derived = merged[instanceId];
     const builtInDriver = BUILT_IN_PROVIDER_KINDS.find(
       (provider) => defaultInstanceIdForProvider(provider) === instanceId,

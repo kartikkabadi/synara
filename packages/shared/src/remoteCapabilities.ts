@@ -6,6 +6,7 @@ export const REMOTE_NATIVE_UNAVAILABLE =
 const unavailableMethods = new Set<string>([
   ...Object.values(COMPUTER_WS_METHODS),
   ...Object.values(DEVICE_WS_METHODS),
+  WS_METHODS.serverSetPiByokKey,
   WS_METHODS.projectsRunDevServer,
   WS_METHODS.projectsStopDevServer,
   WS_METHODS.projectsListDevServers,

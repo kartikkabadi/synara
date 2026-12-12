@@ -1,8 +1,7 @@
 # Providers
 
-Synara does not host models or sell a separate model subscription. It operates supported
-coding-agent runtimes installed and authenticated on your machine, then presents them through one
-consistent workspace.
+Synara connects to your model provider through its built-in runtime or a coding agent
+installed on your machine. Synara does not host models or sell a separate model subscription.
 
 ## Turn inactivity
 
@@ -22,6 +21,7 @@ keeps it.
 
 | Provider                                                                | What Synara connects to                                        |
 | ----------------------------------------------------------------------- | -------------------------------------------------------------- |
+| [Synara Built-in](#synara-built-in)                                     | A supported API key or custom endpoint                         |
 | [Claude Code](https://www.trysynara.com/docs/providers/claude-code)     | Your installed Claude Code runtime and authenticated account   |
 | [Codex](https://www.trysynara.com/docs/providers/codex)                 | Your installed and authenticated Codex CLI                     |
 | [OpenCode](https://www.trysynara.com/docs/providers/opencode)           | Your local OpenCode runtime and configured model providers     |
@@ -345,6 +345,32 @@ A provider working in its own terminal is an important prerequisite, but not a g
 provider feature is supported through Synara.
 
 ## Connect a provider
+
+### Synara Built-in
+
+On the computer running Synara, open **Settings → Accounts → Synara Built-in**.
+Choose **Connect API key** and enter a key for OpenAI, Anthropic, Google Gemini, OpenRouter,
+xAI, DeepSeek, Groq, Mistral, OpenCode, or OpenCode Go. OpenCode and Go use separate model
+catalogs and inference endpoints. Synara does not switch between them. Built-in Gemini supports
+compatible 2.5 and 3-series Flash, Flash Lite and Pro chat models. Synara preserves tool-call
+signatures when it returns results to the same Gemini model.
+Select **Use for new chats** to make the account your default. You can also select the
+account and a compatible model in the chat picker. No separate CLI installation is required.
+
+For a custom provider, enter a trusted HTTPS base URL, such as `https://example.org/v1`.
+HTTP is only available on loopback. Synara sends the key to this address to read its model
+catalog. It rejects redirects and ambiguous protocols. For a provider that serves several
+protocols, specify the full chat endpoint, such as `/v1/responses` or `/v1/chat/completions`.
+A custom provider needs a compatible model catalog and streaming tool support.
+
+Your provider's billing terms apply. A saved key does not prove you have access to a model.
+
+The desktop app uses protected storage when available. If the account shows **This session
+only**, enter the key again after restarting the server. Replacing a key requires a new chat.
+To continue a previous chat, restore its original key on the same account. Removing a key
+from Synara does not revoke it at the provider.
+
+### Installed agents
 
 1. **Install the official runtime.** Use the provider's official installation instructions.
 2. **Open Settings → Providers.** Confirm that the provider is detected and enabled, then select

@@ -5,6 +5,7 @@
 // Exports: ProviderAccountsList
 
 import {
+  piByokProvider,
   PROVIDER_DISPLAY_NAMES,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
@@ -117,7 +118,9 @@ export function ProviderAccountsList(props: {
   const providerLabel = PROVIDER_DISPLAY_NAMES[provider];
   const allAccounts = getProviderInstanceOptions(props.settings);
   // Default first, then the provider's other accounts by name.
-  const accounts = allAccounts.filter((account) => account.provider === provider);
+  const accounts = allAccounts.filter(
+    (account) => account.provider === provider && !piByokProvider(account.instanceId),
+  );
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const { startSignIn, startingSignIn, signInDialog } = useProviderAccountSignIn(
     props.updateSettingsAndWait,

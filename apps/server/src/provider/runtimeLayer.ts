@@ -10,6 +10,7 @@ import {
   ProviderCredentialsLive,
 } from "../providerCredentials";
 import { ServerSettingsService } from "../serverSettings";
+import { PiByokCredentialsLive } from "./piByokCredentials";
 import { makeClaudeAdapterLive } from "./Layers/ClaudeAdapter";
 import { makeCodexAdapterLive } from "./Layers/CodexAdapter";
 import { makeCursorAdapterLive } from "./Layers/CursorAdapter";
@@ -71,6 +72,7 @@ export function makeServerProviderLayer(
     const agentGatewayCredentialsLayer =
       options.agentGatewayCredentialsLayer ?? AgentGatewayCredentialsWithSecretsLive;
     const settingsLayer = Layer.succeed(ServerSettingsService, serverSettings);
+    const piByokLayer = PiByokCredentialsLive.pipe(Layer.provide(settingsLayer));
     const timedAdapterOptions = {
       ...watchdogOptions,
       ...(nativeEventLogger ? { nativeEventLogger } : {}),
@@ -87,7 +89,9 @@ export function makeServerProviderLayer(
         ...(nativeEventLogger ? { nativeEventLogger } : {}),
         resolveServerPassword: resolveProviderServerPassword,
       }),
-      makePiAdapterLive(nativeEventLogger ? { nativeEventLogger } : undefined),
+      makePiAdapterLive(nativeEventLogger ? { nativeEventLogger } : undefined).pipe(
+        Layer.provide(piByokLayer),
+      ),
       makeOmpAdapterLive({}, timedAdapterOptions),
     ).pipe(Layer.provide(agentGatewayCredentialsLayer));
     const adapterRegistryLayer = ProviderAdapterRegistryLive.pipe(
@@ -112,12 +116,13 @@ export function makeServerProviderLayer(
       Layer.provide(
         Layer.mergeAll(
           adapterRegistryLayer,
-          ProviderHealthLive.pipe(Layer.provide(settingsLayer)),
+          ProviderHealthLive.pipe(Layer.provide(Layer.mergeAll(settingsLayer, piByokLayer))),
           settingsLayer,
         ),
       ),
     );
     return Layer.mergeAll(
+      piByokLayer,
       providerServiceLayer,
       providerDiscoveryLayer,
       adapterRegistryLayer,

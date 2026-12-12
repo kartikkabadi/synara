@@ -4,7 +4,7 @@
 // Layer: Settings UI
 // Depends on: provider instance options, resolveNewChatDefault, shared settings controls.
 
-import { PROVIDER_DISPLAY_NAMES } from "@synara/contracts";
+import { piByokProvider, PROVIDER_DISPLAY_NAMES } from "@synara/contracts";
 import { useMemo } from "react";
 
 import {
@@ -39,8 +39,9 @@ function listNewChatAccountOptions(
     return providerAccounts.map((account) => ({
       account,
       // A lone default account is just the agent; otherwise name the account too.
-      label:
-        account.isDefault && providerAccounts.length === 1
+      label: piByokProvider(account.instanceId)
+        ? account.label
+        : account.isDefault && providerAccounts.length === 1
           ? providerLabel
           : providerAccountQualifiedLabel(providerLabel, account.label),
     }));
