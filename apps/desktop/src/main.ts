@@ -1,3 +1,5 @@
+import { DESKTOP_BYOK_IPC_ENV } from "@synara/contracts";
+import { DesktopByokVault } from "./desktopByokVault";
 import { importElectronUpdater } from "./electronUpdaterModule";
 import {
   attachDesktopUpdateControl,
@@ -685,6 +687,7 @@ const browserOsKeyStore = {
   encrypt: (value: string) => safeStorage.encryptString(value),
   decrypt: (value: Buffer) => safeStorage.decryptString(value),
 };
+const byokVault = new DesktopByokVault(BASE_DIR, desktopIdentity.bundleId, browserOsKeyStore);
 const browserVault = new BrowserVault(Path.join(BASE_DIR, "browser-vault"), browserOsKeyStore);
 let browserSessionRestore: BrowserSessionRestore | undefined;
 const browserVaultCapture = new BrowserVaultCapture(browserVault);
@@ -5299,6 +5302,7 @@ function startBackend(trigger: BackendStartTrigger = "lifecycle"): void {
       ELECTRON_RUN_AS_NODE: "1",
       SYNARA_SERVER_ENTRY: backendEntry,
       SYNARA_DESKTOP_PARENT_STDIN: "1",
+      [DESKTOP_BYOK_IPC_ENV]: "1",
       [DESKTOP_UPDATE_IPC_ENV]: supportsDesktopUpdateControl(app.isPackaged, process.platform)
         ? "1"
         : "0",
@@ -5343,6 +5347,7 @@ function startBackend(trigger: BackendStartTrigger = "lifecycle"): void {
   attachBackendReliability(child, {
     report: (issue) => productAnalytics.trackReliability(issue),
   });
+  byokVault.attach(child, () => backendProcess === child && !isQuitting);
   attachDesktopUpdateControl(child, {
     isPackaged: app.isPackaged,
     platform: process.platform,
