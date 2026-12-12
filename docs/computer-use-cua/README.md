@@ -357,13 +357,32 @@ inventory.
 `computer_inspect({tool: "computer_spaces", arguments: {...}})`; its schema is
 returned by `computer_help({tool: "computer_spaces"})`. It adds no idle schema.
 
-| Operation        | Behavior                                                                                                                                    |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list` (default) | Read the managed-Space inventory and observed windows, optionally filtered by Space ID.                                                     |
-| `reserve`        | Reserve an existing, noncurrent desktop Space explicitly designated by the user for this turn; optionally select one exact existing window. |
-| `select`         | Change the task's logical target to an exact existing window in its reservation.                                                            |
-| `peek`           | Read inventory metadata and, when an exact window is specified, its semantic text without a screenshot or activation.                       |
-| `release`        | Remove this task's reservation without changing the desktop.                                                                                |
+On macOS, `computer_list_windows({app, display_id, space_id})` accepts any
+combination of the three filters. Use a numeric physical display ID from
+`window.displayIds` and a Space ID from `window.spaceIds`. A spanning window can
+match multiple displays. A filter excludes windows with unknown membership.
+The managed Space's `displayId` is a separate identifier. Read `kind` and
+`current` per Space, including fullscreen Spaces. For a noncurrent
+fullscreen Space, pass its exact `space_id` and `window_id` together when
+reserving. The server must confirm that the window is on one display. If the
+driver cannot establish membership, stop. A desktop Space can be reserved
+without a selected window.
+
+In one `synara_run_code` program, select one matching window and pass its
+`id` as `window_id` to `computer_get_state` and `computer_run`. A top-level
+`window_id` on macOS binds the batch, its element conditions and the closing
+read to that window. Use background window actions only. Conflicting targets,
+app-wide operations and `continue_on_error` are refused before dispatch.
+Check each step and the closing state. On stale targets stop and rediscover
+without replaying input. Off-Space pixels can be stale.
+
+| Operation        | Behavior                                                                                                              |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `list` (default) | Read the managed-Space inventory and observed windows, optionally filtered by Space ID.                               |
+| `reserve`        | Reserve a user-designated noncurrent Space for this turn. Fullscreen requires one exact window on a single display.   |
+| `select`         | Change the task's logical target to an exact existing window in its reservation.                                      |
+| `peek`           | Read inventory metadata and, when an exact window is specified, its semantic text without a screenshot or activation. |
+| `release`        | Remove this task's reservation without changing the desktop.                                                          |
 
 Designation uses an explicit current user instruction such as **Use Space ID
 42 for this task.** Replace 42 with the actual ID from the inventory, not a
