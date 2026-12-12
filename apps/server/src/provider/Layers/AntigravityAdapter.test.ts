@@ -848,38 +848,6 @@ describe("Antigravity ACP adapter", () => {
       });
       await runWithAdapter({ makeRuntime: fake.makeRuntime }, (adapter) =>
         Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          const profileHome = yield* fs.makeTempDirectoryScoped({
-            prefix: "synara-antigravity-child-",
-          });
-          const childId = "acc10000-0000-0000-0000-000000000001";
-          const unrelatedChild = "acc10000-0000-0000-0000-000000000002";
-          const metadata = (id: string) =>
-            join(profileHome, ".gemini", "antigravity-cli", "brain", id, ".system_generated");
-          const writeRecord = (dir: string, name: string, value: unknown) =>
-            fs
-              .makeDirectory(dir, { recursive: true })
-              .pipe(Effect.andThen(fs.writeFileString(join(dir, name), JSON.stringify(value))));
-          for (const [id, callId] of [
-            [childId, "native-child-a"],
-            [unrelatedChild, "native-child-b"],
-          ] as const) {
-            yield* writeRecord(join(metadata(sessionId), "subagents"), `${id}.json`, {
-              conversationId: id,
-              subagentDescriptor: { role: `role-${callId}` },
-              state: "SUBAGENT_STATE_ALIVE",
-            });
-            yield* writeRecord(join(metadata(id), "messages"), "launch.json", {
-              sender: sessionId,
-              content: `prompt-${callId}`,
-              sourceMetadata: {
-                tool: {
-                  conversationId: sessionId,
-                  toolCall: { id: callId, name: "invoke_subagent" },
-                },
-              },
-            });
-          }
           harness.listSessions.mockImplementation(adapter.listSessions);
           harness.steerTurn.mockImplementation((input, opts) => adapter.steerTurn!(input, opts));
           harness.respondToUserInput.mockImplementation(({ threadId, requestId, answers }) =>
@@ -898,19 +866,7 @@ describe("Antigravity ACP adapter", () => {
             ),
             Effect.forkChild,
           );
-          yield* adapter.startSession(
-            startInput(threadId, {
-              providerOptions: {
-                antigravity: {
-                  environment: {
-                    HOME: profileHome,
-                    USERPROFILE: profileHome,
-                    GEMINI_HOME: join(profileHome, "unrelated-gemini-home"),
-                  },
-                },
-              },
-            }),
-          );
+          yield* adapter.startSession(startInput(threadId));
           const turn = yield* adapter.sendTurn({
             threadId,
             input: "Launch two research tasks",
@@ -926,7 +882,7 @@ describe("Antigravity ACP adapter", () => {
           fake.emit(
             toolCall(
               "native-child-a",
-              "completed",
+              "inProgress",
               { _toolName: "invoke_subagent", Role: "Research", Prompt: "Read the guide" },
               "other",
             ),
@@ -934,7 +890,7 @@ describe("Antigravity ACP adapter", () => {
           fake.emit(
             toolCall(
               "native-child-b",
-              "completed",
+              "inProgress",
               {
                 _toolName: "start_subagent",
                 Subagents: [
@@ -959,14 +915,14 @@ describe("Antigravity ACP adapter", () => {
               () =>
                 events.filter(
                   (event) =>
-                    event.type === "item.completed" &&
-                    event.payload.itemType === "collab_agent_tool_call" &&
-                    JSON.stringify(event.payload.data).includes("receiverAgents"),
+                    (event.type === "item.started" || event.type === "item.updated") &&
+                    event.payload.itemType === "collab_agent_tool_call",
                 ).length === 2,
             ),
           );
           const childPayloads = events.flatMap((event) =>
-            event.type === "item.completed" && event.payload.itemType === "collab_agent_tool_call"
+            (event.type === "item.started" || event.type === "item.updated") &&
+            event.payload.itemType === "collab_agent_tool_call"
               ? [event.payload.data]
               : [],
           );
@@ -975,12 +931,10 @@ describe("Antigravity ACP adapter", () => {
               expect.objectContaining({
                 providerToolCallId: "native-child-a",
                 prompt: "Read the guide",
-                receiverAgents: [expect.objectContaining({ threadId: childId })],
               }),
               expect.objectContaining({
                 providerToolCallId: "native-child-b",
                 prompt: "Inspect\nRead tests\n\nInspect again\nRead config",
-                receiverAgents: [expect.objectContaining({ threadId: unrelatedChild })],
               }),
             ]),
           );
@@ -1051,11 +1005,8 @@ describe("Antigravity ACP adapter", () => {
             expect(yield* Fiber.join(response)).toEqual({
               outcome: { outcome: "selected", optionId: " planner-b " },
             });
-            for (const id of [childId, unrelatedChild])
-              yield* writeRecord(join(metadata(sessionId), "messages"), `${id}.json`, {
-                sender: id,
-                content: "Complete",
-              });
+            for (const id of ["native-child-a", "native-child-b"])
+              fake.emit(toolCall(id, "completed", {}, "other"));
             fake.emit(assistantText("Research finished"));
             fake.finishPrompt("end_turn", 1);
           }
@@ -1089,7 +1040,7 @@ describe("Antigravity ACP adapter", () => {
             ).toContainEqual(
               expect.objectContaining({
                 providerToolCallId: "native-child-a",
-                agentStates: { [childId]: { status: "unreported", latestUpdate: "Complete" } },
+                prompt: "Read the guide",
               }),
             );
           }
@@ -1148,73 +1099,70 @@ describe("Antigravity ACP adapter", () => {
     ]);
   });
 
-  it.each(["derived", "configured"])("rejects a bad %s replacement home", async (homeKind) => {
-    const fake = makeControllableRuntime();
-    let helperCalls = 0;
-    const runHelper = async () => {
-      helperCalls += 1;
-      return { stdout: "", stderr: "", code: 0 };
-    };
+  it.each(["derived", "configured"])(
+    "rejects a %s replacement home before stopping the active account",
+    async (homeKind) => {
+      const fake = makeControllableRuntime();
+      let helperCalls = 0;
+      const runHelper = async () => {
+        helperCalls += 1;
+        return { stdout: "", stderr: "", code: 0 };
+      };
 
-    await runWithAdapter({ makeRuntime: fake.makeRuntime, runHelper }, (adapter) =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const config = yield* ServerConfig;
-        const threadId = ThreadId.makeUnsafe("thread-agy-obstructed-home");
-        const instanceId = "agy_work";
-        const activeHome = join(config.stateDir, "active-account");
-        const home = providerIsolatedHomePath({
-          driver: "antigravity",
-          instanceId,
-          isolationRootDir: config.stateDir,
-        });
-        const environment = homeKind === "configured" ? { HOME: home } : undefined;
-        const replacement = {
-          providerInstanceId: instanceId,
-          ...(environment ? { providerOptions: { antigravity: { environment } } } : {}),
-        };
-        yield* fs.makeDirectory(activeHome, { recursive: true });
-        yield* fs.makeDirectory(dirname(home), { recursive: true });
-        yield* fs.writeFileString(home, "This file prevents creation of the account directory.");
+      await runWithAdapter({ makeRuntime: fake.makeRuntime, runHelper }, (adapter) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const config = yield* ServerConfig;
+          const threadId = ThreadId.makeUnsafe("thread-agy-obstructed-home");
+          const instanceId = homeKind === "configured" ? "antigravity" : "agy_work";
+          const home = providerIsolatedHomePath({
+            driver: "antigravity",
+            instanceId,
+            isolationRootDir: config.stateDir,
+          });
+          const environment = homeKind === "configured" ? { HOME: home } : undefined;
+          const replacement = {
+            providerInstanceId: instanceId,
+            ...(environment ? { providerOptions: { antigravity: { environment } } } : {}),
+          };
+          yield* fs.makeDirectory(dirname(home), { recursive: true });
+          yield* fs.writeFileString(home, "This file prevents creation of the account directory.");
 
-        yield* adapter.startSession(
-          startInput(threadId, {
-            providerOptions: { antigravity: { environment: { HOME: activeHome } } },
-          }),
-        );
-        const failure = yield* adapter
-          .startSession(startInput(threadId, replacement))
-          .pipe(Effect.flip);
-        expect(failure).toMatchObject({
-          _tag: "ProviderAdapterRequestError",
-          method: "session/start",
-          detail: expect.stringContaining("Failed to prepare the private provider account home."),
-        });
-        expect(yield* adapter.hasSession(threadId)).toBe(true);
-        expect(fake.runtimeInputs).toHaveLength(1);
+          yield* adapter.startSession(startInput(threadId));
+          const failure = yield* adapter
+            .startSession(startInput(threadId, replacement))
+            .pipe(Effect.flip);
+          expect(failure).toMatchObject({
+            _tag: "ProviderAdapterValidationError",
+            operation: "session/start",
+            issue: expect.stringContaining("default account"),
+          });
+          expect(yield* adapter.hasSession(threadId)).toBe(true);
+          expect(fake.runtimeInputs).toHaveLength(1);
 
-        const discoveryFailure = yield* adapter.listModels!({
-          provider: "antigravity",
-          instanceId,
-          ...(environment ? { environment } : {}),
-        }).pipe(Effect.flip);
-        expect(discoveryFailure).toMatchObject({
-          _tag: "ProviderAdapterRequestError",
-          method: "model/list",
-        });
-        expect(fake.runtimeInputs).toHaveLength(1);
-        expect(helperCalls).toBe(0);
+          const discoveryFailure = yield* adapter.listModels!({
+            provider: "antigravity",
+            instanceId,
+            ...(environment ? { environment } : {}),
+          }).pipe(Effect.flip);
+          expect(discoveryFailure).toMatchObject({
+            _tag: "ProviderAdapterValidationError",
+            operation: "model/list",
+          });
+          expect(fake.runtimeInputs).toHaveLength(1);
+          expect(helperCalls).toBe(0);
 
-        yield* fs.remove(home);
-        yield* adapter.startSession(startInput(threadId, replacement));
-        expect(fake.runtimeInputs).toHaveLength(2);
-        expect(fake.runtimeInputs[1]?.antigravitySettings?.baseEnvironment).toMatchObject({
-          HOME: home,
-          AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true",
-        });
-      }),
-    );
-  });
+          yield* fs.remove(home);
+          const retry = yield* adapter
+            .startSession(startInput(threadId, replacement))
+            .pipe(Effect.flip);
+          expect(retry._tag).toBe("ProviderAdapterValidationError");
+          expect(fake.runtimeInputs).toHaveLength(1);
+          expect(yield* adapter.hasSession(threadId)).toBe(true);
+        }),
+      );
+    },
+  );
 
   it("attaches the Synara gateway and every granted connector as session MCP servers", async () => {
     const fake = makeControllableRuntime({ sessionSetupMethod: "resume" });
@@ -1652,11 +1600,10 @@ describe("Antigravity ACP adapter", () => {
           Stream.runCollect,
           Effect.forkChild,
         );
-        yield* adapter.startSession(
-          startInput(threadId, {
-            providerOptions: { antigravity: { environment: { HOME: home, USERPROFILE: home } } },
-          }),
-        );
+        yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+        vi.stubEnv("HOME", home);
+        vi.stubEnv("USERPROFILE", home);
+        yield* adapter.startSession(startInput(threadId));
         const turn = yield* adapter.sendTurn({
           threadId,
           input: "fixture prompt",

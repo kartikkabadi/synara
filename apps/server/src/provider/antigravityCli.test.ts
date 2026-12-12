@@ -1,6 +1,6 @@
 // FILE: antigravityCli.test.ts
 // Purpose: Background agy commands run as real processes, never reach the user's browser, and
-//          keep an additional account on its own sign-in file.
+//          preserve real SSH sessions without inventing one.
 
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -8,7 +8,7 @@ import path from "node:path";
 
 import { afterEach, expect, it } from "vitest";
 
-import { runAntigravityHelperProcess, withAntigravityFileTokenStore } from "./antigravityCli";
+import { runAntigravityHelperProcess, isAntigravitySshSession } from "./antigravityCli";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -58,9 +58,9 @@ if (require('node:fs').fstatSync(0).isCharacterDevice()) {
 );
 
 it.skipIf(process.platform === "win32").each([
-  ["an account on agy's file store", { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" }, true],
+  ["an account on agy's file store", { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" }, false],
   ["the default account", {}, false],
-])("runs agy as if over SSH only for %s", async (_name, account, ssh) => {
+])("does not synthesize an SSH session for %s", async (_name, account, ssh) => {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "synara-agy-helper-")));
   roots.push(root);
   const agy = path.join(root, "agy");
@@ -80,22 +80,12 @@ it.skipIf(process.platform === "win32").each([
   expect(result.stdout !== "").toBe(ssh);
 });
 
-it("keeps a real SSH session and leaves Windows and the keychain account alone", () => {
+it("recognizes native SSH sessions independently of key storage", () => {
   const fileStore = { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" };
-  expect(withAntigravityFileTokenStore(fileStore, "linux").SSH_CONNECTION).toBeTruthy();
-  expect(
-    withAntigravityFileTokenStore(
-      { ...fileStore, SSH_CONNECTION: "10.0.0.2 5 10.0.0.1 22" },
-      "darwin",
-    ),
-  ).toEqual({
-    ...fileStore,
-    SSH_CONNECTION: "10.0.0.2 5 10.0.0.1 22",
-  });
-  expect(withAntigravityFileTokenStore(fileStore, "win32")).toEqual(fileStore);
-  expect(
-    withAntigravityFileTokenStore({ AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "false" }, "darwin"),
-  ).toEqual({
-    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "false",
-  });
+  expect(isAntigravitySshSession(fileStore)).toBe(false);
+  expect(isAntigravitySshSession({ ...fileStore, SSH_CONNECTION: "10.0.0.2 5 10.0.0.1 22" })).toBe(
+    true,
+  );
+  expect(isAntigravitySshSession({ SSH_TTY: "/dev/pts/1" })).toBe(true);
+  expect(isAntigravitySshSession({ SSH_CLIENT: "10.0.0.2 5 22" })).toBe(true);
 });

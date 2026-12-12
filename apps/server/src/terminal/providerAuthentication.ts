@@ -14,8 +14,12 @@ import {
   providerCredentialKeysFor,
 } from "../providerChildEnvironment";
 import { expandProviderAccountHomePath } from "../providerAccountHomePath";
-import { isAntigravitySshSession, withAntigravityFileTokenStore } from "../provider/antigravityCli";
-import { providerHomeEnvironment } from "../provider/providerProcessEnv";
+import { isAntigravitySshSession } from "../provider/antigravityCli";
+import {
+  providerHomeEnvironment,
+  ANTIGRAVITY_ACCOUNT_ERROR,
+  isUnsupportedAntigravityAccount,
+} from "../provider/providerProcessEnv";
 import { ensurePrivateDirectorySync } from "../privatePathPermissions";
 import { runProcess } from "../processRunner";
 import { buildProviderProfileProcessEnv } from "./managedTerminalWrappers";
@@ -102,16 +106,10 @@ async function withUserHomeBrowserOpeners(input: {
   };
 }
 
-// agy prints its sign-in link instead of opening a browser when it believes it runs over SSH.
-// Over SSH it also keeps the sign-in in a file, so the switch is only used on accounts already
-// on agy's file store; the default account keeps the OS keychain, and its login opens the page
-// itself in the server's own environment. A login that only prints its link gets no display
-// either: when the server itself runs over SSH with a forwarded display, agy on Linux could
-// still open a browser there, next to the one Synara opens.
+// Real SSH sessions print the link. Avoid opening a second browser on a forwarded display.
 function antigravityPrintOnlySignIn(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv | null {
-  const session = withAntigravityFileTokenStore(env);
-  if (!isAntigravitySshSession(session)) return null;
-  const printOnly = { ...session };
+  if (!isAntigravitySshSession(env)) return null;
+  const printOnly = { ...env };
   delete printOnly.DISPLAY;
   delete printOnly.WAYLAND_DISPLAY;
   return printOnly;
@@ -132,19 +130,25 @@ export function prepareProviderAuthenticationSettings(input: {
       "This account uses an external OpenCode server. Authenticate on that server, then refresh status.",
     );
   }
+  if (
+    instance.driver === "antigravity" &&
+    (instance.config.profileDir ||
+      isUnsupportedAntigravityAccount(instance.environment, instance.instanceId))
+  ) {
+    throw new Error(ANTIGRAVITY_ACCOUNT_ERROR);
+  }
   // These native adapters consume the configured environment directly. Save
   // their account roots before login so probes and later sessions read the same
   // credentials, rather than logging into a terminal-only synthetic home.
   if (
     (instance.isDefault && !instance.config.profileDir && instance.raw.environment === undefined) ||
-    !["devin", "antigravity", "droid"].includes(instance.driver)
+    (instance.driver !== "devin" && instance.driver !== "droid")
   ) {
     return null;
   }
   const profileDir =
     typeof instance.config.profileDir === "string" ? instance.config.profileDir.trim() : "";
-  const directoryKind =
-    instance.driver === "antigravity" ? "gemini" : instance.driver === "droid" ? "kilo" : "devin";
+  const directoryKind = instance.driver === "droid" ? "kilo" : "devin";
   const platform = process.platform;
   const normalizeName = (name: string) =>
     platform === "win32" ? name.trim().toUpperCase() : name.trim();
@@ -161,11 +165,10 @@ export function prepareProviderAuthenticationSettings(input: {
       directoryKind,
       `instance-${Buffer.from(input.instanceId).toString("hex")}`,
     );
-  const nativeDriver =
-    instance.driver === "devin" ? "devin" : instance.driver === "droid" ? "droid" : "antigravity";
+  const nativeDriver = instance.driver;
   const defaults = {
     ...providerHomeEnvironment(expandProviderAccountHomePath(home, input.homeDir), platform),
-    ...(instance.driver === "antigravity" ? { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" } : {}),
+
     // Block ambient API credentials in the native adapters as well as in the
     // terminal. Explicitly configured credentials continue to take precedence.
     ...Object.fromEntries(providerCredentialKeysFor(nativeDriver).map((name) => [name, ""])),
@@ -202,6 +205,13 @@ export async function resolveProviderAuthenticationLaunch(input: {
     (candidate) => candidate.instanceId === input.instanceId,
   );
   if (!instance?.enabled) throw new Error("This provider account is missing or disabled.");
+  if (
+    instance.driver === "antigravity" &&
+    (instance.config.profileDir ||
+      isUnsupportedAntigravityAccount(instance.environment, instance.instanceId))
+  ) {
+    throw new Error(ANTIGRAVITY_ACCOUNT_ERROR);
+  }
   const profile = (
     await deriveManagedTerminalProfiles({
       ...input,

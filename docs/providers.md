@@ -567,10 +567,9 @@ Google documents personal Google sign-in for interactive, single-user developmen
 with eligible Gemini models. For automated Gemini workflows, use a Gemini API key
 or Gemini Enterprise. [Google ACP guidance](https://antigravity.google/docs/ide/extensions/acp/)
 
-Additional AGY accounts use the CLI's file credential store in each account's private home.
-Login, chat, model discovery and background usage checks use the same account directory.
-The ordinary default account keeps the CLI's normal credential store. An account whose
-credentials exist only in the OS keychain may need to sign in once inside its own profile.
+Only the default Antigravity account can use the CLI's sign-in. Synara blocks additional
+profiles and settings that override the account home or token store. Existing profiles and
+saved credentials stay in place.
 
 Antigravity's step checklist (`update_steps`) shows as the turn's plan instead of tool rows; steps
 it skipped or failed count as finished and say so. A command that exits with a non-zero code
@@ -581,6 +580,8 @@ background task".
 Antigravity shows native questions in the composer, including in Full Access. For ACP
 sessions that identify Antigravity 1.5.0 or newer, steering sends the message to the active
 session and lets its child work continue. Older or unidentified runtimes use interrupt and queue.
+Synara tracks subagent calls through ACP tool updates. Child identities and progress that
+the CLI omits from these updates are unavailable. Synara does not inspect the CLI's private inbox.
 
 Antigravity gives the model only the smallest MCP tools that fit its per-session budget, so
 large Synara tools such as `synara_create_threads` can be left out. Antigravity sessions
@@ -894,16 +895,7 @@ code instead, paste the code, or the address of the page it lands on, into the s
 **Antigravity** row in **Settings → Agents** offers **Sign in** while agy has no confirmed login, and
 **Install** while agy is missing.
 
-An additional Antigravity account keeps its sign-in in agy's file store. Its login, chats and
-background checks all run as if over SSH: agy also picks its file store over SSH, so each account
-keeps its own sign-in even on agy releases that ignore Synara's file-store setting. Over SSH agy
-prints the sign-in link instead of opening a browser, and Synara opens it for you. Tools a chat
-runs see the same SSH session, so they may print sign-in links instead of opening a browser.
-
-The default account keeps the OS keychain, which agy leaves for a file over SSH, so agy opens its
-page itself, with your own home. When the Synara server itself runs over SSH, agy prints the link
-for this account too, Synara opens it, and the login gets no forwarded display, so no second
-browser opens on it. Windows is unchanged.
+Use the default account to sign in. The CLI chooses its own credential store.
 
 When another provider's account has its own home directory, its login still opens the sign-in
 page in your browser with your own home. Synara puts a small opener ahead of `open` and
@@ -937,23 +929,15 @@ same account as the login. Imported directories and explicit environment values 
 These account environments block ambient API credentials; explicitly configured secrets remain
 available to managed sessions and the selected login process, and are never written into terminal shims.
 
-Antigravity account limits appear in **Settings → Usage**. Synara runs the official CLI quota
-report in the background with the selected account, using the sign-in already managed by Antigravity:
-`agy usage --json` on agy 1.5.22 or newer, and `/usage` in print mode on older releases.
+**Settings → Usage** shows the default Antigravity account's live limits from
+[`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) on CLI 1.5.22 or later.
+Older versions, unsupported account configurations and reports without usable percentages
+leave limits unavailable. Synara never sends a prompt to obtain quota.
 
-**Settings → Usage → Analytics** counts Antigravity from the conversation databases agy keeps
-under `~/.gemini/antigravity-cli/conversations`, read-only, including the homes Synara keeps for
-other accounts. Each request's input, cache-read and output tokens and its model come from there:
-agy only reports its context size to Synara, which undercounts. Both scopes count Synara's own
-Antigravity chats this way; a chat whose conversation is not on this machine, such as one from an
-account with a custom home folder, keeps Synara's figure. **This Mac** also adds the agy sessions
-Synara did not start, such as ones run in a terminal. agy reports no cost, so tokens are priced at
-Google's API list prices (LiteLLM) and shown as estimated; a model without a list price shows
-**No price** in the Cost view. The database format is agy's own and undocumented; a format Synara
-cannot read leaves Synara's own figures in place. When Synara purges a chat, its archived usage
-keeps only a local digest to avoid counting the same agy conversation twice. For date ranges
-with older archives that lack this association, This Mac keeps Synara's Antigravity counts and
-omits additional standalone agy sessions to avoid counting the same work twice.
+**Settings → Usage → Analytics** uses Synara's saved Antigravity counts in both scopes.
+These can be incomplete when the provider reports only context size. **This Mac** does
+not import independent Antigravity terminal sessions or scan the CLI's private databases.
+Existing Synara records and archives stay in place.
 
 On macOS, managed Claude accounts keep the system home and username for Keychain access.
 Separate `CLAUDE_CONFIG_DIR` and `CLAUDE_SECURESTORAGE_CONFIG_DIR` values isolate each account;
