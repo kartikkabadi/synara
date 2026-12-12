@@ -4,7 +4,7 @@
 // Exports: provider environment driver types, key mappings, and buildProviderProcessEnv
 
 import { defaultInstanceIdForDriver, type ProviderInstanceId } from "@synara/contracts";
-import { expandProviderAccountHomePath } from "../providerAccountHomePath.ts";
+
 import { chmodSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import NodePath from "node:path";
@@ -387,6 +387,36 @@ function isProviderAccountEnvKey(driver: ProviderProcessEnvDriver, rawKey: strin
   }
 }
 
+export const ANTIGRAVITY_ACCOUNT_ERROR =
+  "Antigravity uses the CLI's own sign-in. Use the default account without a separate profile or token store.";
+
+export function isUnsupportedAntigravityAccount(
+  environment?: Readonly<Record<string, string>>,
+  instanceId?: string,
+): boolean {
+  if (instanceId !== undefined && instanceId.trim() !== defaultInstanceIdForDriver("antigravity"))
+    return true;
+  if (environment === undefined) return false;
+  // Explicit Google API and Cloud options on the default account remain usable.
+  // A separate home cannot isolate the CLI's system credential store.
+  return Object.keys(environment).some((key) => {
+    const name = key.trim().toUpperCase();
+    return (
+      PROVIDER_OWNED_PATH_ENV_KEYS.has(name) ||
+      [
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "SSH_CONNECTION",
+        "SSH_CLIENT",
+        "SSH_TTY",
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+      ].includes(name)
+    );
+  });
+}
+
 export function buildProviderProcessEnv(input: {
   readonly driver: ProviderProcessEnvDriver;
   readonly environment?: Readonly<Record<string, string>> | undefined;
@@ -404,11 +434,18 @@ export function buildProviderProcessEnv(input: {
   const instanceId = input.instanceId?.trim();
   const hasNonDefaultInstance =
     instanceId !== undefined && instanceId !== defaultInstanceIdForDriver(input.driver);
-  const isolatesAccount = input.environment !== undefined || hasNonDefaultInstance;
+  if (
+    input.driver === "antigravity" &&
+    isUnsupportedAntigravityAccount(input.environment, instanceId)
+  ) {
+    throw new Error(ANTIGRAVITY_ACCOUNT_ERROR);
+  }
+  const isolatesAccount =
+    input.driver !== "antigravity" && (input.environment !== undefined || hasNonDefaultInstance);
 
   // Preserve the historical/default path exactly when no instance account
   // boundary or mandatory child-process overlay is present.
-  if (!isolatesAccount && input.overlay === undefined) {
+  if (!isolatesAccount && input.environment === undefined && input.overlay === undefined) {
     return baseEnv as NodeJS.ProcessEnv;
   }
 
@@ -420,15 +457,7 @@ export function buildProviderProcessEnv(input: {
   const selectedEnvironment =
     input.environment === undefined
       ? undefined
-      : sanitizedSelectedEnvironment(
-          input.driver === "antigravity" && input.environment.HOME
-            ? {
-                ...input.environment,
-                HOME: expandProviderAccountHomePath(input.environment.HOME, input.homeDir),
-              }
-            : input.environment,
-          platform,
-        );
+      : sanitizedSelectedEnvironment(input.environment, platform);
   if (isolatesAccount) {
     for (const key of Object.keys(env)) {
       if (isProviderAccountEnvKey(input.driver, key)) {
@@ -468,9 +497,6 @@ export function buildProviderProcessEnv(input: {
       // Nondefault Cursor accounts must never fall back to the user's global
       // Keychain credential entry, even if a selected environment requests it.
       env.AGENT_CLI_CREDENTIAL_STORE = "file";
-    } else if (input.driver === "antigravity") {
-      // AGY uses its own switch; the Gemini CLI setting does not disable its OS keyring.
-      env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "true";
     } else if (input.driver === "gemini") {
       env.GEMINI_FORCE_FILE_STORAGE = "true";
       delete env.GEMINI_ENCRYPTED_FILE_STORAGE;

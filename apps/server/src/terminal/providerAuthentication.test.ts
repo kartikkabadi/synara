@@ -67,7 +67,7 @@ process.stdin.once('data', () => { fs.mkdirSync(home, { recursive: true }); fs.w
 `,
     { mode: 0o755 },
   );
-  const instanceId = `${provider}_work`;
+  const instanceId = provider === "antigravity" ? provider : `${provider}_work`;
   const settings: ServerSettings = {
     ...DEFAULT_SERVER_SETTINGS,
     providerInstances: {
@@ -160,9 +160,21 @@ fs.renameSync(${JSON.stringify(`${record}.tmp`)}, ${JSON.stringify(record)});
 );
 
 it.skipIf(process.platform === "win32")(
-  "has an isolated Antigravity account print its sign-in link for Synara to open",
+  "rejects isolated Antigravity and opens the default SSH link only in the client",
   async () => {
     const input = fixture("antigravity");
+    const isolated = {
+      ...input,
+      instanceId: "antigravity_work",
+      settings: {
+        ...input.settings,
+        providerInstances: {
+          antigravity_work: input.settings.providerInstances[input.instanceId]!,
+        },
+      },
+    };
+    expect(() => prepareProviderAuthenticationSettings(isolated)).toThrow(/default account/);
+    await expect(resolveProviderAuthenticationLaunch(isolated)).rejects.toThrow(/default account/);
     const patch = prepareProviderAuthenticationSettings(input);
     const settings = patch ? applyServerSettingsPatch(input.settings, patch) : input.settings;
     // The platform opener on PATH records any attempt to open a browser.
@@ -178,9 +190,14 @@ it.skipIf(process.platform === "win32")(
       ...input.baseEnv,
       PATH: `${realOpeners}${path.delimiter}${input.baseEnv.PATH}`,
     };
-    const resolved = await resolveProviderAuthenticationLaunch({ ...input, settings, baseEnv });
-    expect(resolved.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true");
-    expect(resolved.env.SSH_CONNECTION).toBeTruthy();
+    const ssh = "10.0.0.2 51000 10.0.0.1 22";
+    const resolved = await resolveProviderAuthenticationLaunch({
+      ...input,
+      settings,
+      baseEnv: { ...baseEnv, SSH_CONNECTION: ssh },
+    });
+    expect(resolved.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined();
+    expect(resolved.env.SSH_CONNECTION).toBe(ssh);
     expect(resolved.env.PATH).not.toContain("browser-openers");
     expect(resolved.clientOpensSignInLink).toBe(true);
     // Like agy 1.5: on a desktop it opens the page from PATH; over SSH it only prints the link.
@@ -249,7 +266,7 @@ it("lets agy open the default Antigravity account's page in the server's own hom
     baseEnv: { ...input.baseEnv, DISPLAY: ":0" },
   });
 
-  // This account keeps the OS keychain, which agy leaves for a file over SSH.
+  // Native sign-in chooses its own credential store.
   expect(launch.env.HOME).toBe(input.homeDir);
   expect(launch.env.SSH_CONNECTION).toBeUndefined();
   expect(launch.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined();
@@ -319,7 +336,7 @@ it.skipIf(process.platform === "win32").each([
     const settings = patch ? applyServerSettingsPatch(input.settings, patch) : input.settings;
     const launch = await resolveProviderAuthenticationLaunch({ ...input, settings });
     // Native providers must persist exactly the roots later managed sessions receive.
-    if (["devin", "antigravity", "droid"].includes(provider)) {
+    if (["devin", "droid"].includes(provider)) {
       const instance = deriveProviderInstances(settings).find(
         (entry) => entry.instanceId === input.instanceId,
       )!;
@@ -329,11 +346,6 @@ it.skipIf(process.platform === "win32").each([
       >;
       expect(options[provider]?.environment.HOME).toBe(launch.env.HOME);
       expect(options[provider]?.environment.XDG_DATA_HOME).toBe(launch.env.XDG_DATA_HOME);
-      if (provider === "antigravity") {
-        expect(launch.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true");
-        expect(launch.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
-        expect(options[provider]?.environment.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true");
-      }
       if (provider === "droid") expect(options[provider]?.environment.FACTORY_API_KEY).toBe("");
       if (provider === "devin")
         expect(
@@ -371,8 +383,17 @@ it.skipIf(process.platform === "win32").each([
             expect(output.argv).toEqual(argv);
             expect(output.cwd).toBe(launch.cwd);
             expect(output.home.startsWith(input.root)).toBe(true);
-            expect(output.home).not.toBe(input.homeDir);
-            expect(output.ambient).toBe("");
+            if (provider === "antigravity") {
+              expect(output.home).toBe(input.homeDir);
+              expect(launch.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined();
+              expect(launch.env.SSH_CONNECTION).toBeUndefined();
+              expect(launch.env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true");
+              expect(launch.env.GEMINI_API_KEY).toBe(input.baseEnv.GEMINI_API_KEY);
+              expect(output.ambient).toBe("ambient-fixture");
+            } else {
+              expect(output.home).not.toBe(input.homeDir);
+              expect(output.ambient).toBe("");
+            }
             expect(output.authority).toBe("");
             expect(output.nativeFlag).toBe("");
             expect(output.user).toBe("fixture-user");

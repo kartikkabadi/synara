@@ -6,39 +6,29 @@ import { join } from "node:path";
 import { buildProviderProcessEnv, providerIsolatedHomePath } from "./providerProcessEnv.ts";
 
 describe("buildProviderProcessEnv", () => {
-  it("preserves the default AGY login and reopens the existing isolated account home", () => {
+  it("preserves native AGY login and refuses unsafe account overrides", () => {
     const base = { HOME: "/host/home", GEMINI_API_KEY: "ambient-fixture" };
     expect(
       buildProviderProcessEnv({ driver: "antigravity", instanceId: "antigravity", env: base }),
     ).toBe(base);
-    const isolated = buildProviderProcessEnv({
+    for (const config of [
+      { instanceId: "antigravity_work" },
+      { environment: { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" } },
+      { environment: { HOME: "~/imported" } },
+      { environment: { SSH_CONNECTION: "synthetic" } },
+    ]) {
+      expect(() =>
+        buildProviderProcessEnv({ driver: "antigravity", env: base, ...config }),
+      ).toThrow(/default account/);
+    }
+    const selected = buildProviderProcessEnv({
       driver: "antigravity",
-      instanceId: "antigravity_work",
       env: base,
-      platform: "darwin",
-      isolationRootDir: "/state",
-      skipHomePreparation: true,
-      environment: { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "false" },
+      environment: { GEMINI_API_KEY: "selected-fixture" },
     });
-    expect(isolated.HOME).toBe(
-      providerIsolatedHomePath({
-        driver: "gemini",
-        instanceId: "antigravity_work",
-        platform: "darwin",
-        isolationRootDir: "/state",
-      }),
-    );
-    expect(isolated.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true");
-    expect(isolated.GEMINI_API_KEY).toBeUndefined();
-    const imported = buildProviderProcessEnv({
-      driver: "antigravity",
-      environment: { HOME: "~/imported" },
-      homeDir: "/host/home",
-      platform: "darwin",
-      skipHomePreparation: true,
-    });
-    expect(imported.HOME).toBe("/host/home/imported");
-    expect(imported.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true");
+    expect(selected.HOME).toBe(base.HOME);
+    expect(selected.GEMINI_API_KEY).toBe("selected-fixture");
+    expect(selected.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined();
   });
 
   it("scrubs ambient Grok aliases before applying a selected instance environment", () => {

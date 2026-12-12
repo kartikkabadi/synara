@@ -18,7 +18,10 @@ import { buildCodexProcessEnv } from "../codexProcessEnv.ts";
 import { resolveExecutable } from "../executableLookup.ts";
 import { expandProviderAccountHomePath } from "../providerAccountHomePath.ts";
 import { buildClaudeInstanceProcessEnv } from "../provider/claudeEnvironment.ts";
-import { buildProviderProcessEnv } from "../provider/providerProcessEnv.ts";
+import {
+  buildProviderProcessEnv,
+  isUnsupportedAntigravityAccount,
+} from "../provider/providerProcessEnv.ts";
 import type { ManagedTerminalProfile } from "./managedTerminalWrappers.ts";
 
 const GENERIC_DRIVER_BY_PROVIDER = {
@@ -34,7 +37,7 @@ const GENERIC_DRIVER_BY_PROVIDER = {
 const PROFILE_ENVIRONMENT_KEYS = new Set([
   "APPDATA",
   "AGENT_CLI_CREDENTIAL_STORE",
-  "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+
   "GEMINI_FORCE_FILE_STORAGE",
   "CLAUDE_CONFIG_DIR",
   "CLAUDE_SECURESTORAGE_CONFIG_DIR",
@@ -117,6 +120,12 @@ export async function deriveManagedTerminalProfiles(input: {
   for (const instance of deriveProviderInstances(input.settings)) {
     if (!instance.enabled || (input.onlyInstanceId && instance.instanceId !== input.onlyInstanceId))
       continue;
+    if (
+      instance.driver === "antigravity" &&
+      (instance.config.profileDir ||
+        isUnsupportedAntigravityAccount(instance.environment, instance.instanceId))
+    )
+      continue;
     const commandName = providerCliCommandName({
       provider: instance.driver,
       instanceId: instance.instanceId,
@@ -145,7 +154,8 @@ export async function deriveManagedTerminalProfiles(input: {
       "agentDir",
     ].some((key) => readConfigString(instance.config, key) !== undefined);
     const isolated =
-      !instance.isDefault || instance.raw.environment !== undefined || hasConfiguredProfilePath;
+      instance.driver !== "antigravity" &&
+      (!instance.isDefault || instance.raw.environment !== undefined || hasConfiguredProfilePath);
     let environment: Record<string, string> = configuredEnvironment;
 
     if (instance.driver === "codex") {
@@ -201,7 +211,9 @@ export async function deriveManagedTerminalProfiles(input: {
       const generated = buildProviderProcessEnv({
         driver: genericDriver,
         env: input.baseEnv,
-        ...(isolated ? { environment: configuredEnvironment } : {}),
+        ...(isolated || instance.driver === "antigravity"
+          ? { environment: configuredEnvironment }
+          : {}),
         ...(instance.isDefault ? {} : { instanceId: instance.instanceId }),
         homeDir: input.homeDir,
         isolationRootDir: input.stateDir,
