@@ -35,6 +35,7 @@ import {
 import { stageCloudflared } from "./lib/cloudflared.ts";
 import { preserveDependencyDiagnostics } from "./lib/desktop-bundle-files.ts";
 import { stageDesktopRuntimeResources } from "./lib/desktop-runtime-resources.ts";
+import { stageDesktopPiSdk } from "./lib/desktop-pi-sdk.ts";
 import { minifyStagedDesktopDependencies } from "./lib/desktop-stage-minify.ts";
 import {
   SYNARA_PACKAGED_DESKTOP_FLAVORS,
@@ -258,6 +259,7 @@ interface StagePackageJson {
   readonly description: string;
   readonly author: string;
   readonly main: string;
+  readonly imports: Record<string, string>;
   readonly build: Record<string, unknown>;
   readonly dependencies: Record<string, unknown>;
   readonly devDependencies: {
@@ -1493,6 +1495,11 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
     options.flavor,
   );
 
+  const piSdk = yield* Effect.tryPromise({
+    try: () => stageDesktopPiSdk(stageAppDir),
+    catch: (cause) =>
+      new BuildScriptError({ message: "Could not bundle the built-in Pi SDK.", cause }),
+  });
   const stagePackageJson: StagePackageJson = {
     ...artifactIdentity.packageMetadata,
     version: appVersion,
@@ -1506,8 +1513,11 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
     author: "Emanuele Di Pietro",
     main: "apps/desktop/dist-electron/main.js",
     build: resolvedBuildConfig.buildConfig,
+    imports: piSdk.imports,
     dependencies: {
-      ...resolvedServerDependencies,
+      ...Object.fromEntries(
+        Object.entries(resolvedServerDependencies).filter(([name]) => !piSdk.packages.has(name)),
+      ),
       ...resolvedDesktopRuntimeDependencies,
     },
     devDependencies: {

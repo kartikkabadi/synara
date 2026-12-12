@@ -22,6 +22,7 @@
     "@electron/asar": "3.4.1",
     "@types/bun": "catalog:",
     "electron-builder": "26.15.3",
+    "rolldown": "1.1.5",
     "typescript": "catalog:",
     "vitest": "catalog:"
   }

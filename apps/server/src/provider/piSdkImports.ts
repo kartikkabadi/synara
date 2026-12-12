@@ -1,5 +1,5 @@
 // FILE: piSdkImports.ts
-// Purpose: Loads the SDK from the Pi CLI selected for a provider instance.
+// Purpose: Load the app SDK or the SDK from an explicitly selected Pi installation.
 // Layer: Provider runtime support
 
 import { readFile, realpath, stat } from "node:fs/promises";
@@ -23,6 +23,21 @@ export function makePiPackageImporter(agentEntry: string): PiPackageImporter {
     (await import(
       specifier === PI_AGENT_PACKAGE ? agentEntry : resolveImport(specifier, agentEntry)
     )) as M;
+}
+
+// The server package maps these imports to its pinned SDK. Desktop maps the
+// same names to the compact SDK in app.asar. Neither path consults the CLI.
+const importBundledPiPackage: PiPackageImporter = <M>(specifier: string) =>
+  import(import.meta.resolve(specifier.replace("@earendil-works/", "#synara-pi/"))) as Promise<M>;
+
+export async function resolveBundledPiSdk() {
+  return {
+    codingAgent:
+      await importBundledPiPackage<typeof import("@earendil-works/pi-coding-agent")>(
+        PI_AGENT_PACKAGE,
+      ),
+    importPackage: importBundledPiPackage,
+  };
 }
 
 async function readPiManifest(packageDir: string): Promise<string | undefined> {

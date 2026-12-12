@@ -142,6 +142,11 @@ const buildCmd = Command.make(
         })`bun tsdown`,
       );
 
+      yield* fs.copyFile(
+        path.join(serverDir, "PI-LICENSE"),
+        path.join(serverDir, "dist/PI-LICENSE"),
+      );
+
       // The device backend compiles this helper against the user's installed
       // Xcode on first attach. tsdown bundles JavaScript only, and desktop/CLI
       // packaging stage only `dist`, so leaving the sources under `native`
@@ -199,6 +204,7 @@ const stageDistributionPackage = Effect.fn("stageDistributionPackage")(function*
     repository: serverPackageJson.repository,
     bin: serverPackageJson.bin,
     type: serverPackageJson.type,
+    imports: serverPackageJson.imports,
     version,
     engines: serverPackageJson.engines,
     files: serverPackageJson.files,

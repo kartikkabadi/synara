@@ -45,8 +45,8 @@ export default defineConfig({
   outDir: "dist",
   // Bun builtins only resolve at runtime under Bun; MigrationBackup.ts guards
   // the import behind a `process.versions.bun` check.
-  // The Pi SDK stays out of the bundle: the provider resolves it from the
-  // user's `pi` CLI install at runtime (piSdkImports.ts).
+  // Keep the SDK lazy. Built-in accounts use the package import map, while
+  // external Pi accounts resolve their selected installation independently.
   external: [/^bun:/u, /^@earendil-works\//u],
   minify: true,
   sourcemap: buildSourcemap,
