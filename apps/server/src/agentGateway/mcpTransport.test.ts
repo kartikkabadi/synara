@@ -21,6 +21,8 @@ import { vi } from "vitest";
 import type { ProjectionSnapshotQueryShape } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { buildPiAgentGatewayCustomTools } from "../provider/Layers/PiAdapter.ts";
 import { makeAgentGatewayBrowserTools } from "./browserTools.ts";
+import { BROWSER_EXTENSION_TOOL_NAMES } from "@synara/shared/browserExtensionTools";
+import { makeBrowserExtensionTools } from "./browserExtensionTools.ts";
 import { BrowserHostRpcError } from "../browserAutomation/browserHostRpcClient.ts";
 import { makeAgentGatewayKanbanTools } from "./kanbanTools.ts";
 import { makeAgentGatewaySessionRegistry } from "./Layers/AgentGatewaySessionRegistry.ts";
@@ -1988,6 +1990,54 @@ describe("makeAgentGatewayMcpTransport code mode ownership", () => {
         replyText(response.body),
         "Use tools.find or call a catalog operation directly",
       );
+    }),
+  );
+});
+
+describe("Synara Browser through the shared code-mode catalog", () => {
+  it.effect("finds and calls every operation straight from BROWSER_EXTENSION_TOOL_NAMES", () =>
+    Effect.gen(function* () {
+      registerProEntitlement({
+        current: () => ({ pro: true, reason: "pro", validUntil: null }),
+        refresh: async () => undefined,
+        signedOut: () => undefined,
+        observe: () => undefined,
+      });
+      try {
+        const calls: Array<{ name: string; threadId: string }> = [];
+        const transport = makeTransport({
+          threads: [makeThread("thread-browser")],
+          tools: makeBrowserExtensionTools({
+            available: true,
+            execute: () => Effect.fail(new BrowserHostRpcError("unavailable", "not used")),
+            executeExtension: (input) =>
+              Effect.sync(() => {
+                calls.push({ name: input.name, threadId: String(input.threadId) });
+                return { tabId: 7, url: "https://example.test/" };
+              }),
+          }),
+          agentCodeMode: true,
+        });
+        // The program never names a tool: it walks the family list it is served.
+        const code = `const results = [];
+for (const name of ${JSON.stringify(BROWSER_EXTENSION_TOOL_NAMES)}) {
+  const found = await tools.find(name);
+  if (found.name !== name) { results.push("missing:" + name); continue; }
+  const called = await tools.call(name, {});
+  if (!called.ok) results.push("refused:" + name);
+}
+return results;`;
+        yield* post(transport, "token-1", toolCallBody(RUN_CODE_TOOL_NAME, { code }));
+        // Discovery and invocation agree, name for name, in the family's own order.
+        assert.deepEqual(
+          calls.map((call) => call.name),
+          [...BROWSER_EXTENSION_TOOL_NAMES],
+        );
+        // Every call kept the caller's thread: the same attribution path as any other tool.
+        assert.deepEqual([...new Set(calls.map((call) => call.threadId))], ["thread-browser"]);
+      } finally {
+        registerProEntitlement(undefined);
+      }
     }),
   );
 });
