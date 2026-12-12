@@ -30,6 +30,7 @@ import { expandProviderAccountHomePath } from "../providerAccountHomePath";
 import { buildClaudeInstanceProcessEnv } from "../provider/claudeEnvironment";
 import {
   buildProviderProcessEnv,
+  isUnsupportedAntigravityAccount,
   type ProviderProcessEnvDriver,
 } from "../provider/providerProcessEnv";
 import { consumeCodexResetCredit } from "./codexResetCredits";
@@ -332,6 +333,12 @@ function instanceUsageContext(
         );
   let env = { ...ctx.env, ...selectedEnvironment };
   let isolateCredentials = !instance.isDefault || selectedEnvironment !== undefined;
+  if (instance.driver === "antigravity") {
+    isolateCredentials =
+      !instance.isDefault ||
+      isUnsupportedAntigravityAccount(selectedEnvironment, instance.instanceId);
+    if (isolateCredentials) return { ...ctx, instanceId: instance.instanceId, isolateCredentials };
+  }
   let localUsageHomePath: string | undefined;
   let skipLocalUsage = !instance.isDefault;
   let disableResetCredits = !instance.isDefault;

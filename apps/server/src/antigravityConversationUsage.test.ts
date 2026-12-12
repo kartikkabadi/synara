@@ -317,7 +317,7 @@ describe("antigravityRateModel", () => {
 });
 
 describe("makeTranscriptUsageReader with agy conversations", () => {
-  it("reads the user's home and every account home Synara keeps", async () => {
+  it("leaves native conversation stores outside Synara's transcript scan", async () => {
     const root = tempRoot();
     const home = path.join(root, "home");
     const stateDir = path.join(root, "state");
@@ -335,20 +335,14 @@ describe("makeTranscriptUsageReader with agy conversations", () => {
       path.join(antigravityConversationsDirectory(accountHome), "conv-empty.db"),
       STEPS.slice(0, 1),
     ).close();
-    const reader = makeTranscriptUsageReader(
-      defaultTranscriptRoots(home, stateDir).filter((root) => root.provider === "antigravity"),
+    const roots = defaultTranscriptRoots(home, stateDir).filter(
+      (root) => root.provider === "antigravity",
     );
-
+    expect(roots).toEqual([]);
+    const reader = makeTranscriptUsageReader(roots);
     const scan = await reader.scan(0);
-    const found = await reader.readAntigravityConversations?.(
-      new Set(["conv-b", "conv-empty", "conv-missing"]),
-    );
-
-    expect(scan.files.map((records) => tokensOf(records).length).toSorted()).toEqual([0, 1, 3]);
-    expect(scan.sessionIds?.toSorted()).toEqual(["conv-a", "conv-b", "conv-empty"]);
-    expect([...(found?.keys() ?? [])]).toEqual(["conv-b"]);
-    expect(tokensOf(found?.get("conv-b") ?? null).map((record) => record.key)).toEqual([
-      "antigravity:r1",
-    ]);
+    expect(scan.files).toEqual([]);
+    expect(scan.sessionIds ?? []).toEqual([]);
+    expect(reader.readAntigravityConversations).toBeUndefined();
   });
 });

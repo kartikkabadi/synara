@@ -1,5 +1,5 @@
 // FILE: providerUsage/providers/antigravity.test.ts
-// Purpose: Protect the official quota report boundary (`agy usage`, or `/usage` on older CLIs)
+// Purpose: Protect the official quota report boundary (`agy usage`)
 //          and honest signed-out/error states.
 
 import { defaultInstanceIdForProvider } from "@synara/shared/providerInstances";
@@ -14,7 +14,7 @@ vi.mock("../../provider/antigravityCli", () => ({ runAntigravityHelperProcess: v
 const run = vi.mocked(runAntigravityHelperProcess);
 const ctx = { homeDir: "/unused", env: {}, platform: process.platform, nowMs: 0 };
 
-const supportedVersion = { code: 0, stderr: "", stdout: "agy 1.1.11" };
+const supportedVersion = { code: 0, stderr: "", stdout: "agy 1.5.22" };
 
 function nativeOutput(groups: unknown[], numTurns = 0) {
   return JSON.stringify({
@@ -157,7 +157,7 @@ describe("Antigravity live limits", () => {
       code: 0,
       stdout: nativeOutput([]),
       stderr: "",
-      status: "ok",
+      status: "error",
     },
     {
       name: "a process failure",
@@ -213,14 +213,15 @@ describe("Antigravity live limits from `agy usage`", () => {
     });
   });
 
-  it("keeps `/usage` in print mode before 1.5.22", async () => {
+  it("never launches a prompt before usage is supported in 1.5.22", async () => {
     run
       .mockResolvedValueOnce({ code: 0, stderr: "", stdout: "1.5.21" })
       .mockResolvedValueOnce({ code: 0, stderr: "", stdout: nativeOutput([]) });
 
     const snapshot = await antigravityUsageFetcher.fetch(ctx);
 
-    expect(run.mock.calls[1]?.[1]?.slice(0, 2)).toEqual(["--print", "/usage"]);
-    expect(snapshot.status).toBe("ok");
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0]?.[1]).toEqual(["--version"]);
+    expect(snapshot.status).toBe("error");
   });
 });
