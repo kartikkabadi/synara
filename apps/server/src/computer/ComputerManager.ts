@@ -103,6 +103,7 @@ import {
   ComputerTargetError,
   activationPointForNode,
   computerTargetCandidates,
+  registerSelectedSpaceControls,
   resolveComputerPoint,
   resolveComputerSemanticTarget,
   resolveComputerUniqueTextTarget,
@@ -1320,6 +1321,16 @@ export class ComputerManager {
     return windows;
   }
 
+  private isSelectedSpaceWindow(windowId: string): boolean {
+    const task = currentComputerTask();
+    if (!task || !this.backend.exactTargetBackgroundInput) return false;
+    const reservation = this.spaceBroker.reservationFor({
+      threadId: task.threadId,
+      turnId: task.turnId ?? null,
+    });
+    return reservation?.invalidReason === null && reservation.selectedWindowId === windowId;
+  }
+
   /** No IPC before approval. Keep the observed identity across the wait. */
   observedWindow(windowId: string): ComputerWindow | undefined {
     const row = this.lastKnownWindows.get(windowId);
@@ -1422,6 +1433,23 @@ export class ComputerManager {
       }),
       this.backend.availability(),
     ]);
+    const windowId = options.windowId;
+    if (
+      windowId &&
+      state.root?.windowId === windowId &&
+      !state.root.onScreen &&
+      this.isSelectedSpaceWindow(windowId) &&
+      state.windows.some((window) => window.id === windowId && window.onCurrentSpace === false)
+    ) {
+      registerSelectedSpaceControls(
+        state.root,
+        (node) =>
+          this.backend.supportsAction?.(
+            { node, target: { windowId }, point: activationPointForNode(node) },
+            "AXPress",
+          ) === true,
+      );
+    }
     // A fresh, scoped observation is the recovery boundary. Merely capturing
     // pixels or waiting does not establish that input is possible again.
     if (options.windowId) await this.refreshInputPause(options.windowId, state.windows);
@@ -5230,6 +5258,11 @@ export class ComputerManager {
           message: "The observed element and target name different windows; nothing was sent.",
         });
       }
+      if (!observedNode.onScreen && !this.isSelectedSpaceWindow(observedNode.windowId))
+        throw new ComputerSpaceError(
+          "computer_space_window_not_selected",
+          "Select this exact window again before using its background control.",
+        );
       // The backend revalidates this original native token's window ancestry
       // and freshness at dispatch. Re-resolving a label/ordinal here could
       // silently give a stale ref the token of a different control.

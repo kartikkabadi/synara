@@ -25,7 +25,7 @@ import {
   type UiTreeTargetSpec,
 } from "@synara/shared/uiTreeTargeting";
 import { clampTextToLength } from "./utf8Truncation.ts";
-import { retainComputerElementRef } from "./computerElementIdentity.ts";
+import { hasNativeComputerElement, retainComputerElementRef } from "./computerElementIdentity.ts";
 
 export interface ComputerTargetCandidate {
   readonly label: string;
@@ -221,6 +221,24 @@ const SEMANTIC_TEXT_ROLES = new Set([
   "text area",
   "textarea",
 ]);
+
+// Only exact native handles can be listed for a selected noncurrent window.
+// Keep onScreen false so ordinary label and coordinate resolution stay unchanged.
+const selectedSpaceControls = new WeakSet<ComputerUiNode>();
+
+export function registerSelectedSpaceControls(
+  root: ComputerUiNode,
+  supportsPress: (node: ComputerUiNode) => boolean,
+): void {
+  for (const node of root.children) {
+    if (
+      node.windowId === root.windowId &&
+      hasNativeComputerElement(node) &&
+      (SEMANTIC_TEXT_ROLES.has(node.role) || supportsPress(node))
+    )
+      selectedSpaceControls.add(node);
+  }
+}
 
 export function resolveComputerUniqueTextTarget(
   root: ComputerUiNode,
@@ -464,10 +482,9 @@ export interface ComputerActionableElementFilter {
  *
  * Only labeled elements are listed, because targeting is by label: an
  * unlabeled control cannot be addressed semantically, and listing it would
- * push the caller back toward coordinates. Off-screen elements are excluded
- * too — semantic resolution refuses off-screen targets, so naming them would
- * invite a refused action; scrolling brings them on screen and they appear in
- * the next digest. Duplicate labels are kept: two same-labeled controls is
+ * push the caller back toward coordinates. An explicitly selected noncurrent
+ * window may also list retained native controls for exact background input.
+ * Duplicate labels are kept: two same-labeled controls is
  * real ambiguity the caller should see rather than have silently resolved.
  */
 export function actionableElements(
@@ -491,7 +508,7 @@ export function actionableElements(
     const label = matchableLabel(node);
     const collectible =
       ACTIONABLE_ROLES.has(node.role) &&
-      node.onScreen &&
+      (node.onScreen || (filter.windowId === node.windowId && selectedSpaceControls.has(node))) &&
       node.windowId !== null &&
       label !== "" &&
       (filter.windowId === undefined || node.windowId === filter.windowId) &&
