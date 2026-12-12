@@ -1,4 +1,4 @@
-import type { ProviderKind, ServerProviderStatus } from "@synara/contracts";
+import { piByokProvider, type ProviderKind, type ServerProviderStatus } from "@synara/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -39,7 +39,7 @@ export interface ProviderSetup {
  * in. The agents step must keep showing "installed" for a provider the user just
  * unchecked, otherwise the card appears to lose its CLI.
  */
-function useDetectedProviderStatuses(): readonly ServerProviderStatus[] {
+function useDetectedProviderStatuses() {
   const { settings } = useAppSettings();
   const serverConfigQuery = useQuery(serverConfigQueryOptions());
   const providers = serverConfigQuery.data?.providers ?? EMPTY_STATUSES;
@@ -66,7 +66,7 @@ function useDetectedProviderStatuses(): readonly ServerProviderStatus[] {
     for (const { provider, status } of enabledProviders) next.set(provider, status);
     setLastEnabled(next);
   }
-  return useMemo(
+  const statuses = useMemo(
     () =>
       defaultProviders.flatMap(({ provider, status: reported }) => {
         const status =
@@ -80,6 +80,13 @@ function useDetectedProviderStatuses(): readonly ServerProviderStatus[] {
       }),
     [defaultProviders, lastEnabled, settings],
   );
+  const builtInReady = providers.some(
+    (status) =>
+      piByokProvider(status.instanceId) &&
+      status.status === "ready" &&
+      status.authType === "apiKey",
+  );
+  return { statuses, builtInReady };
 }
 
 /**
@@ -130,7 +137,7 @@ function useDisabledProvidersDraft(): {
 }
 
 export function useProviderSetup(detection: ProviderDetection): ProviderSetup {
-  const statuses = useDetectedProviderStatuses();
+  const { statuses, builtInReady } = useDetectedProviderStatuses();
   const { disabled, setProviderDisabled } = useDisabledProvidersDraft();
   const rows = VISIBLE_PROVIDER_DESCRIPTORS.map((descriptor) => {
     const status = findProviderStatus(statuses, descriptor.kind);
@@ -145,5 +152,12 @@ export function useProviderSetup(detection: ProviderDetection): ProviderSetup {
   const summary = summarizeProviderSetup(
     rows.map((row) => ({ provider: row.descriptor.kind, state: row.state })),
   );
+  if (builtInReady && !disabled.has("pi")) {
+    return {
+      rows,
+      summary: { ...summary, enabled: summary.enabled + 1, connected: summary.connected + 1 },
+      setProviderDisabled,
+    };
+  }
   return { rows, summary, setProviderDisabled };
 }

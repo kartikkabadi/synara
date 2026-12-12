@@ -6,6 +6,7 @@
 //   model storage, and shared menu primitives.
 
 import {
+  piByokProvider,
   type ModelSlug,
   type ProviderAgentDescriptor,
   type ProviderInstanceId,
@@ -375,6 +376,7 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
   // A tab that is no longer offered falls back to the first visible account.
   const openProviderTab = providerTabs.find((providerTab) => providerTab.instanceId === tab);
   const tabAccount = tab === STARRED_TAB ? null : (openProviderTab ?? providerTabs[0] ?? null);
+  const builtIn = piByokProvider(openProviderTab?.instanceId);
   const setupMessage = tab === STARRED_TAB ? null : (tabAccount?.setupMessage ?? null);
   // Load only the accounts represented in Starred, after the picker opens.
   const starredAccounts =
@@ -570,6 +572,7 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
     >
       <ComposerModelMenuTrigger
         provider={activeProvider}
+        instanceId={activeInstanceId}
         accountLabel={activeProviderTab?.name ? activeProviderTab.label : null}
         // The default account is implied; only another one is worth the room.
         accountName={activeProviderTab?.dotted ? activeProviderTab.name : null}
@@ -669,16 +672,18 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
             ) : null}
             {setupMessage !== null ? (
               <div className="flex flex-col items-center gap-2 px-3 py-4 text-center">
-                {openProviderTab ? (
+                {openProviderTab && !builtIn ? (
                   <ProviderAccountAvatar
                     provider={openProviderTab.provider}
                     accentColor={openProviderTab.accentColor}
                   />
                 ) : null}
                 <span className="text-ui font-medium text-foreground">
-                  {openProviderTab?.needsSignIn
-                    ? t("settings:signInTo2", { value0: openProviderTab.label })
-                    : `${openProviderTab?.label ?? t("chat:thisAccount")} ${t("chat:needsSetup")}`}
+                  {builtIn
+                    ? openProviderTab?.label
+                    : openProviderTab?.needsSignIn
+                      ? t("settings:signInTo2", { value0: openProviderTab.label })
+                      : `${openProviderTab?.label ?? t("chat:thisAccount")} ${t("chat:needsSetup")}`}
                 </span>
                 <span className="text-ui-sm leading-snug text-muted-foreground">
                   {setupMessage}
@@ -696,7 +701,7 @@ export function ComposerModelPicker(props: ComposerModelPickerProps) {
                       });
                     }}
                   >
-                    {t("chat:providerModelPicker_signIn")}
+                    {t(builtIn ? "settings:builtIn_connect" : "chat:providerModelPicker_signIn")}
                   </Button>
                 ) : (
                   <Button type="button" size="xs" variant="outline" onClick={openProviderSettings}>

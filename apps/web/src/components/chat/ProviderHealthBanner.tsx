@@ -4,7 +4,11 @@
 // Layer: Chat status presentation
 // Exports: ProviderHealthBanner
 
-import { PROVIDER_DISPLAY_NAMES, type ServerProviderStatus } from "@synara/contracts";
+import {
+  piByokProvider,
+  PROVIDER_DISPLAY_NAMES,
+  type ServerProviderStatus,
+} from "@synara/contracts";
 import { useState } from "react";
 import { providerAccountNeedsSignIn } from "~/lib/providerSetupStatus";
 import { ProviderGuidedSignIn } from "../settings/accounts/ProviderGuidedSignIn";
@@ -54,17 +58,22 @@ export const ProviderHealthBanner = function ProviderHealthBanner({
       ? t("chat:providerIsUnavailable", { value0: providerLabel })
       : t("chat:providerHasLimitedAvailability", { value0: providerLabel });
   const driver = status.driver ?? status.provider;
+  const builtIn = piByokProvider(status.instanceId);
   const signInProvider =
     isProviderKind(driver) &&
-    providerAccountNeedsSignIn({ status, enabled: status.enabled !== false })
+    (builtIn || providerAccountNeedsSignIn({ status, enabled: status.enabled !== false }))
       ? driver
       : null;
-  const title = signInProvider
-    ? t("settings:signInTo2", { value0: providerLabel })
-    : t("chat:providerStatus", { value0: providerLabel });
-  const message = signInProvider
-    ? t("chat:providerHealthBanner_signInBody", { provider: providerLabel })
-    : (status.message ?? defaultMessage);
+  const title = builtIn
+    ? providerLabel
+    : signInProvider
+      ? t("settings:signInTo2", { value0: providerLabel })
+      : t("chat:providerStatus", { value0: providerLabel });
+  const message = builtIn
+    ? (status.message ?? defaultMessage)
+    : signInProvider
+      ? t("chat:providerHealthBanner_signInBody", { provider: providerLabel })
+      : (status.message ?? defaultMessage);
   const Icon = status.status === "error" ? CircleAlertIcon : TriangleAlertIcon;
 
   return (
@@ -96,7 +105,7 @@ export const ProviderHealthBanner = function ProviderHealthBanner({
                   })
                 }
               >
-                {t("chat:providerModelPicker_signIn")}
+                {t(builtIn ? "settings:builtIn_connect" : "chat:providerModelPicker_signIn")}
               </Button>
             </div>
           ) : null}

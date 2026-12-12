@@ -1,4 +1,9 @@
-import { type ProjectId, type ProviderInstanceId, ThreadId } from "@synara/contracts";
+import {
+  piByokProvider,
+  type ProjectId,
+  type ProviderInstanceId,
+  ThreadId,
+} from "@synara/contracts";
 import { getDefaultModel } from "@synara/shared/model";
 import { useNavigate, useRouter } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -245,6 +250,7 @@ export function useHandleNewThread() {
         : null;
       if (
         !stickyProvider ||
+        piByokProvider(stickyProviderInstanceId ?? undefined) ||
         isProviderUsable(
           findProviderStatus(providerStatuses, stickyProvider, stickyProviderInstanceId),
         )

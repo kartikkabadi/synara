@@ -8,6 +8,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Option, Schema, SchemaTransformation } from "effect";
 import {
+  piByokProvider,
   type AssistantDeliveryMode,
   TurnIdleTimeout,
   CodexAccountConfig,
@@ -1524,6 +1525,10 @@ export function resolveSelectableProviderInstanceId(
   const instances = getProviderInstanceOptions(settings).filter(
     (instance) => instance.provider === provider,
   );
+  // A deleted or disabled built-in account must never fall back to CLI credentials.
+  if (provider === "pi" && requestedInstanceId && piByokProvider(requestedInstanceId)) {
+    return requestedInstanceId;
+  }
   const requested = requestedInstanceId
     ? instances.find((instance) => instance.instanceId === requestedInstanceId)
     : undefined;
@@ -1537,7 +1542,9 @@ export function resolveSelectableProviderInstanceId(
     return defaultInstance.instanceId;
   }
 
-  const enabledInstance = instances.find((instance) => instance.enabled);
+  const enabledInstance = instances.find(
+    (instance) => instance.enabled && !piByokProvider(instance.instanceId),
+  );
   if (enabledInstance) {
     return enabledInstance.instanceId;
   }

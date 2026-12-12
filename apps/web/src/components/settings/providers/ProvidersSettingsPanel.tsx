@@ -78,6 +78,7 @@ import {
   SettingsSection,
   SettingsSectionShell,
 } from "../SettingsPanelPrimitives";
+import { SynaraBuiltInRow } from "../accounts/SynaraBuiltIn";
 import { ProviderAgentRow } from "./ProviderAgentRow";
 import { ProviderSetupGuideButton } from "./ProviderDocsLinks";
 import {
@@ -419,6 +420,7 @@ export function ProvidersSettingsPanel({
 
   return (
     <div className="space-y-6">
+      <SynaraBuiltInRow />
       <div id={SETTINGS_TARGETS.providerInstalls}>
         <SettingsSectionShell
           id="setting-providers"

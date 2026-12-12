@@ -6,6 +6,7 @@
 // Exports: summarizeProviderAccounts, isProviderOnAccountsPage, isProviderListedOnAccounts
 
 import {
+  piByokProvider,
   PROVIDER_DISPLAY_NAMES,
   type ProviderKind,
   type ServerProviderStatus,
@@ -51,7 +52,10 @@ export function isProviderListedOnAccounts(
 ): boolean {
   return (
     statusByInstance.get(provider)?.available !== false ||
-    accounts.some((account) => account.provider === provider && !account.isDefault)
+    accounts.some(
+      (account) =>
+        account.provider === provider && !account.isDefault && !piByokProvider(account.instanceId),
+    )
   );
 }
 
@@ -65,7 +69,8 @@ export function summarizeProviderAccounts(
   const accounts = allAccounts.filter(
     (account) =>
       isProviderOnAccountsPage(account.provider, settings.disabledProviders) &&
-      isProviderListedOnAccounts(account.provider, statusByInstance, allAccounts),
+      (piByokProvider(account.instanceId) ||
+        isProviderListedOnAccounts(account.provider, statusByInstance, allAccounts)),
   );
   let needingSignIn = 0;
   const searchAccounts = accounts.map((account) => {
@@ -74,7 +79,9 @@ export function summarizeProviderAccounts(
     return {
       instanceId: String(account.instanceId),
       label: account.label,
-      providerLabel: PROVIDER_DISPLAY_NAMES[account.provider],
+      providerLabel: piByokProvider(account.instanceId)
+        ? account.label
+        : PROVIDER_DISPLAY_NAMES[account.provider],
       identity: providerAccountIdentityLabel(status),
     };
   });
